@@ -249,14 +249,14 @@ def _run_endpoint_health_cycle_sync():
 
                 for iface in ("eth0", "wlan0"):
                     try:
-                        retries = "3" if iface == "wlan0" else "2"
-                        t_out = "800" if iface == "wlan0" else "600"
+                        retries = "1"
+                        t_out = "300"
                         res = subprocess.run(
                             ["arp-scan", "--interface", iface, "--localnet", f"--retry={retries}", f"--timeout={t_out}"],
                             capture_output=True,
                             text=True,
                             check=False,
-                            timeout=8,
+                            timeout=2.0,
                         )
                         for line in res.stdout.splitlines():
                             parts = line.strip().split()
@@ -373,16 +373,17 @@ def _run_endpoint_health_cycle_sync():
                             # Prioritize the device's recorded interface, then fall back to others
                             preferred_iface = getattr(d, "network_interface", None) or "eth0"
                             ifaces_to_try = [preferred_iface]
-                            for alt in ("eth0", "wlan0"):
-                                if alt not in ifaces_to_try:
-                                    ifaces_to_try.append(alt)
+                            if d.status == "online":
+                                for alt in ("eth0", "wlan0"):
+                                    if alt not in ifaces_to_try:
+                                        ifaces_to_try.append(alt)
                             for iface in ifaces_to_try:
                                 try:
                                     res = subprocess.run(
-                                        ["arping", "-c", "2", "-w", "2", "-i", iface, d.ip_address],
+                                        ["arping", "-c", "1", "-w", "1", "-i", iface, d.ip_address],
                                         capture_output=True,
                                         check=False,
-                                        timeout=3,
+                                        timeout=1.0,
                                     )
                                     if res.returncode == 0:
                                         is_active = True
@@ -398,7 +399,7 @@ def _run_endpoint_health_cycle_sync():
                                             ["ping", "-I", iface, "-c", "1", "-W", "1", d.ip_address],
                                             capture_output=True,
                                             check=False,
-                                            timeout=2,
+                                            timeout=1.0,
                                         )
                                         if res.returncode == 0:
                                             is_active = True

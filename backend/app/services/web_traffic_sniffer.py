@@ -18,6 +18,7 @@ from .web_categorizer import categorize_domain, clean_domain, is_prohibited_duri
 from .websocket_manager import manager
 
 logger = logging.getLogger(__name__)
+_recent_dns_dedup: dict[tuple[str, str], float] = {}
 
 # Global sniffer process control
 _sniffer_process: subprocess.Popen | None = None
@@ -207,6 +208,19 @@ def _sniffer_loop():
 
                     # Filter out local DNS queries to standard resolvers or Kali itself
                     if raw_domain and not raw_domain.endswith(".arpa") and not raw_domain.endswith(".local"):
+                        # Debounce / deduplicate repetitive DNS queries from the same IP within 15 seconds
+                        # to prevent connection pool exhaustion during rapid burst lookups
+                        now_ts = time.time()
+                        query_key = (src_ip, raw_domain.lower())
+                        last_seen = _recent_dns_dedup.get(query_key, 0.0)
+                        if now_ts - last_seen < 15.0:
+                            continue
+                        _recent_dns_dedup[query_key] = now_ts
+                        if len(_recent_dns_dedup) > 1000:
+                            # Prune old cache entries
+                            cutoff = now_ts - 30.0
+                            _recent_dns_dedup = {k: v for k, v in _recent_dns_dedup.items() if v > cutoff}
+
                         try:
                             with SessionLocal() as db:
                                 record_web_activity(db, src_ip, raw_domain, protocol="DNS")

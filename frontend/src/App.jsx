@@ -129,6 +129,41 @@ const getDefaultWsUrl = () => {
 const API_URL = getDefaultApiUrl();
 const WS_URL = getDefaultWsUrl();
 
+export const fetchWithRetry = async (
+  url,
+  options = {},
+  retries = 2,
+  backoffMs = 800,
+  timeoutMs = 15000
+) => {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, { ...options, signal: controller.signal });
+      clearTimeout(timeoutId);
+      return resp;
+    } catch (err) {
+      clearTimeout(timeoutId);
+      const isLastAttempt = attempt === retries;
+      const isNetworkError =
+        err.name === 'AbortError' ||
+        err.message?.includes('fetch') ||
+        err.message?.includes('NetworkError') ||
+        err.message?.includes('Failed to fetch');
+
+      if (isLastAttempt || !isNetworkError) {
+        throw err;
+      }
+      console.warn(
+        `[NETOPS] Action fetch to ${url} failed (attempt ${attempt + 1}/${retries + 1}), retrying in ${backoffMs}ms...`,
+        err
+      );
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+};
+
 export const getDeviceIcon = (type, size = 16) => {
   switch (type) {
     case "phone":
@@ -496,6 +531,7 @@ function App() {
   const [highlightedDeviceId, setHighlightedDeviceId] =
     useState(null);
   const highlightTimeoutRef = useRef(null);
+  const loadingDevicesRef = useRef(false);
   const [automationResult, setAutomationResult] = useState(null);
   const [accessSchedules, setAccessSchedules] = useState({});
   const [scheduleLoading, setScheduleLoading] = useState(null);
@@ -1421,6 +1457,8 @@ function App() {
   ).length;
 
   const loadDevices = async (networkOverride) => {
+    if (loadingDevicesRef.current) return;
+    loadingDevicesRef.current = true;
     try {
       const net = networkOverride !== undefined ? networkOverride : selectedNetwork;
       const params = new URLSearchParams();
@@ -1449,6 +1487,7 @@ function App() {
     } catch (error) {
       console.error("Device loading error:", error);
     } finally {
+      loadingDevicesRef.current = false;
       setLoading(false);
     }
   };
@@ -1684,7 +1723,7 @@ const loadEvents = async () => {
 
     let cycle = 0;
     const timer = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || actionLoading) return;
       cycle += 1;
       // Core devices & patch jobs refresh every 3 seconds
       loadDevices();
@@ -2191,9 +2230,12 @@ const loadEvents = async () => {
       options.body = body;
     }
 
-    const response = await fetch(
+    const response = await fetchWithRetry(
       url,
-      options
+      options,
+      2,
+      800,
+      15000
     );
 
     const responseText =

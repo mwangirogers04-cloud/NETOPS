@@ -35,8 +35,6 @@ def _run_schedule_enforcement_sync() -> list[tuple[str, str, str | None]]:
                     db,
                     current_datetime=current_datetime,
                 )
-                db.commit()
-
                 if (
                     device.ip_address
                     and device.mac_address
@@ -47,18 +45,12 @@ def _run_schedule_enforcement_sync() -> list[tuple[str, str, str | None]]:
                     quarantined_online_targets.append(
                         (device.ip_address, device.mac_address, clean_iface)
                     )
-                    if not _is_cloud_host():
-                        quarantine_device_l2(
-                            device.ip_address,
-                            device.mac_address,
-                            burst=2,
-                            interface=clean_iface,
-                        )
             except Exception as dev_err:
-                db.rollback()
                 print(
                     f"[SCHEDULE] Error enforcing device #{device.id}: {dev_err}"
                 )
+
+        db.commit()
 
     except Exception as error:
         db.rollback()

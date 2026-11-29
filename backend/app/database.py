@@ -3,7 +3,6 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
 
-
 import os
 
 db_url = (
@@ -27,21 +26,21 @@ if db_url.startswith("sqlite"):
     )
 else:
     # PostgreSQL with psycopg (psycopg3):
-    # pool_size=20, max_overflow=20 (up to 40 connections max) with pool_timeout=30s
+    # pool_size=35, max_overflow=25 (up to 60 connections max), pool_timeout=20s
     # pool_pre_ping=True ensures dead connections are dropped before checkout
-    # pool_recycle=300 refreshes pooled connections every 5 minutes to avoid stale cloud sockets
+    # pool_recycle=300 refreshes pooled connections every 5 minutes to avoid stale sockets
     engine_kwargs = {
         "pool_pre_ping": True,
-        "pool_size": 20,
-        "max_overflow": 20,
+        "pool_size": 35,
+        "max_overflow": 25,
         "pool_recycle": 300,
-        "pool_timeout": 30,
+        "pool_timeout": 20,
     }
 
     # Only pass server-side statement options if not running on external managed pooler
     if "pooler" not in db_url and "pgbouncer" not in db_url:
         engine_kwargs["connect_args"] = {
-            "options": "-c idle_in_transaction_session_timeout=60000 -c statement_timeout=30000"
+            "options": "-c idle_in_transaction_session_timeout=30000 -c statement_timeout=30000"
         }
 
     engine = create_engine(db_url, **engine_kwargs)
@@ -83,8 +82,12 @@ def get_db():
         raise
     finally:
         try:
-            if db.is_active:
+            # Cleanly roll back any open transaction (including read-only queries) before closing
+            if db.in_transaction():
                 db.rollback()
         except Exception:
             pass
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            pass
