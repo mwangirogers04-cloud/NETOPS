@@ -13,41 +13,8 @@ databases:
     plan: free # Change to 'starter' ($7/mo) for persistent, unpaused production storage
     region: frankfurt # Choose frankfurt, oregon, ohio, or singapore
 
-services:
-  # ---------------------------------------------------------------------------
-  # NETOPS FastAPI Backend Web Service
-  # ---------------------------------------------------------------------------
-  - type: web
-    name: netops-api
-    runtime: python
-    region: frankfurt # Must match the database region for minimal latency
-    plan: free # Change to 'starter' ($7/mo) for production SLA
-    buildCommand: "pip install --upgrade pip && pip install -r backend/requirements.txt"
-    startCommand: "python run.py"
-    healthCheckPath: /health
-    autoDeploy: true
-    envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.3
-      - key: PYTHONUNBUFFERED
-        value: "1"
-      - key: APP_NAME
-        value: NETOPS
-      - key: APP_ENV
-        value: production
-      - key: DEBUG
-        value: "false"
-      - key: CLOUD_MODE
-        value: "true"
-      - key: DATABASE_URL
-        fromDatabase:
-          name: netops-db
-          property: connectionString
-      - key: CORS_ORIGINS
-        value: "https://www.netops.co.ke,https://netops.co.ke,https://net-ops.ac.ke,https://www.net-ops.ac.ke,http://localhost:5173"
-      - key: JWT_SECRET_KEY
-        generateValue: true
-      - key: JWT_ALGORITHM
-        value: HS256
-      - key: JWT_ACCESS_TOKEN_EXPIRE_MINUTES
-        value: "1440"
+# NOTE: The backend web service is NOT managed by this Blueprint.
+# It runs as the manually created Render service "NETOPS-API" (domain: api.netops.co.ke),
+# auto-deployed from branch main. Its env vars (DATABASE_URL, CORS_ORIGINS, APP_ENV, DEBUG,
+# CLOUD_MODE, JWT_SECRET_KEY, PYTHON_VERSION) are set in the Render dashboard.
+# Frontend is hosted on Vercel.
