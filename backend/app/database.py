@@ -26,13 +26,14 @@ if db_url.startswith("sqlite"):
     )
 else:
     # PostgreSQL with psycopg (psycopg3):
-    # pool_size=35, max_overflow=25 (up to 60 connections max), pool_timeout=20s
+    # Pool sizes are env-configurable (DB_POOL_SIZE / DB_MAX_OVERFLOW). Defaults are small
+    # because Render's free/starter Postgres allows only a limited number of connections.
     # pool_pre_ping=True ensures dead connections are dropped before checkout
     # pool_recycle=300 refreshes pooled connections every 5 minutes to avoid stale sockets
     engine_kwargs = {
         "pool_pre_ping": True,
-        "pool_size": 35,
-        "max_overflow": 25,
+        "pool_size": int(os.environ.get("DB_POOL_SIZE", "10")),
+        "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "5")),
         "pool_recycle": 300,
         "pool_timeout": 20,
     }
