@@ -188,6 +188,7 @@ def _get_quick_kernel_devices() -> list[dict]:
 
 _cached_devices: list[dict] = []
 _devices_lock = threading.Lock()
+_LOCAL_DB_OVERRIDE = os.environ.get("NETOPS_LOCAL_DB_OVERRIDE", "").lower() in ("1", "true", "yes")
 _locally_quarantined_ips: set[str] = set()
 _synced_router_quarantined_ips: set[str] = set()
 _synced_router_allowed_ips: set[str] = set()
@@ -475,7 +476,9 @@ def sync_to_cloud(server_url: str, devices: list, token: str | None = None, netw
                     continue
 
                 # If device is approved & authorized in local DB, do not re-quarantine it!
-                is_local_approved = (
+                # The cloud (Render) is the single source of truth. The laptop's local DB is only
+                # honoured when explicitly enabled (NETOPS_LOCAL_DB_OVERRIDE=true).
+                is_local_approved = _LOCAL_DB_OVERRIDE and (
                     ip in locally_allowed_ips
                     or (
                         mac_clean in local_db_devs
