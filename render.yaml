@@ -51,23 +51,3 @@ services:
         value: HS256
       - key: JWT_ACCESS_TOKEN_EXPIRE_MINUTES
         value: "1440"
-
-  # ---------------------------------------------------------------------------
-  # NETOPS React / Vite Frontend (Static Site)
-  # (Can be hosted here on Render or kept on Vercel pointing to Render API)
-  # ---------------------------------------------------------------------------
-  - type: web
-    name: netops-frontend
-    runtime: static
-    buildCommand: "cd frontend && npm install && npm run build"
-    staticPublishPath: "./frontend/dist"
-    autoDeploy: true
-    routes:
-      - type: rewrite
-        source: /*
-        destination: /index.html
-    envVars:
-      - key: VITE_API_URL
-        value: "https://api.netops.co.ke"
-      - key: VITE_WS_URL
-        value: "wss://api.netops.co.ke/ws/events"
