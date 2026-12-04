@@ -97,6 +97,13 @@ class ResetPortRequest(BaseModel):
     reset_all: bool = Field(False, description="Whether to reset all switch ports back to default")
 
 
+class ConfigureSpanRequest(BaseModel):
+    destination_port: str = Field(..., description="Switch port the NETOPS server is plugged into, e.g. 'GigabitEthernet0/24'")
+    source_vlans: list[int] | None = Field(None, description="VLANs to mirror (defaults to VLAN 1 if no sources given)")
+    source_ports: list[str] | None = Field(None, description="Individual source ports to mirror")
+    session: int = Field(1, ge=1, le=66)
+
+
 class ConfigureUplinksRequest(BaseModel):
     ports: list[str] | None = None
     native_vlan: int = Field(1, ge=1, le=4094)
@@ -761,6 +768,33 @@ def reset_switch_ports(
         "message": f"{len(target_ports)} switch ports ({ports_str}) successfully reset to default VLAN {req.target_vlan_id}.",
         "results": results,
     }
+
+
+@router.post("/span")
+def configure_span(
+    req: ConfigureSpanRequest,
+    current_user: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    """Mirror LAN traffic to the NETOPS server port so web activity covers every connected device."""
+    driver = get_active_switch_driver(db)
+    result = driver.configure_span_session(
+        destination_port=req.destination_port,
+        source_vlans=req.source_vlans,
+        source_ports=req.source_ports,
+        session=req.session,
+    )
+    if not result.get("success"):
+        raise HTTPException(status_code=502, detail=result.get("message", "SPAN configuration failed"))
+    create_event(
+        db=db,
+        event_type="switch_span_configured",
+        message=f"SPAN session {req.session} to {req.destination_port} configured by '{current_user.username}'.",
+        device_id=None,
+        actor=current_user.username,
+    )
+    db.commit()
+    return result
 
 
 @router.post("/ports/configure-uplinks")

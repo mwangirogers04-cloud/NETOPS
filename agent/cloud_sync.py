@@ -899,7 +899,9 @@ def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
             except Exception as post_err:
                 logger.warning(f"[WebSync] Failed posting activity for {bucket['ip_address']}: {post_err}")
 
-        if success_count > 0:
+        # Advance the cursor only when every device stream was delivered, so a failed
+        # device is retried on the next cycle instead of being silently dropped.
+        if success_count == len(grouped):
             _last_synced_web_log_id = max(_last_synced_web_log_id, max_id)
             if max_ts is not None:
                 _last_synced_web_ts = max_ts

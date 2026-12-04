@@ -403,6 +403,51 @@ def _sniffer_loop():
             time.sleep(3)
 
 
+def extract_dns_query_name(payload: bytes) -> str | None:
+    """Parse the first question name from a raw DNS query (UDP payload)."""
+    try:
+        if len(payload) < 17:
+            return None
+        flags = struct.unpack("!H", payload[2:4])[0]
+        qdcount = struct.unpack("!H", payload[4:6])[0]
+        if flags & 0x8000 or qdcount < 1:  # response or no question
+            return None
+        pos, labels = 12, []
+        while pos < len(payload):
+            n = payload[pos]
+            if n == 0:
+                break
+            if n & 0xC0 or pos + 1 + n > len(payload):
+                return None
+            labels.append(payload[pos + 1:pos + 1 + n].decode("ascii", errors="ignore"))
+            pos += 1 + n
+        name = ".".join(labels).strip().lower()
+        return name if name and "." in name else None
+    except Exception:
+        return None
+
+
+def _capture_interfaces() -> list[str]:
+    """Physical/wireless interfaces to sniff (override with NETOPS_SNIFF_INTERFACES=eth0,eth1)."""
+    env = os.environ.get("NETOPS_SNIFF_INTERFACES", "").strip()
+    if env:
+        return [i.strip() for i in env.split(",") if i.strip() and os.path.exists(f"/sys/class/net/{i.strip()}")]
+    try:
+        names = os.listdir("/sys/class/net")
+    except Exception:
+        return []
+    return sorted(n for n in names if n.startswith(("eth", "en", "wlan", "wl")))
+
+
+def _enable_promiscuous(sock: socket.socket, iface: str) -> None:
+    """Enable promiscuous mode for the socket's lifetime (needed to see SPAN/mirror traffic)."""
+    try:
+        mreq = struct.pack("iHH8s", socket.if_nametoindex(iface), 1, 0, b"\x00" * 8)  # PACKET_MR_PROMISC
+        sock.setsockopt(263, 1, mreq)  # SOL_PACKET, PACKET_ADD_MEMBERSHIP
+    except Exception as exc:
+        logger.warning(f"[WEB_SNIFFER] Could not enable promiscuous mode on {iface}: {exc}")
+
+
 def _sni_sniffer_loop():
     """
     Passive raw-socket TLS SNI (port 443) and HTTP Host (port 80) inspector.
@@ -411,16 +456,16 @@ def _sni_sniffer_loop():
     """
     global _sni_running
     sockets: list[socket.socket] = []
-    for iface in ("eth0", "wlan0"):
-        if not os.path.exists(f"/sys/class/net/{iface}"):
-            continue
+    for iface in _capture_interfaces():
         try:
-            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
+            # ETH_P_ALL so 802.1Q-tagged frames from a SPAN/mirror port are received too
+            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
             sock.bind((iface, 0))
+            _enable_promiscuous(sock, iface)
             sock.setblocking(False)
             sockets.append(sock)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"[WEB_SNIFFER] Cannot capture on {iface}: {exc}")
 
     if not sockets:
         _sni_running = False
@@ -446,34 +491,43 @@ def _sni_sniffer_loop():
 
                 if len(frame) < 54:
                     continue
-                # Ethernet (14) + IPv4 header
+                # Ethernet header, skipping 802.1Q / 802.1ad VLAN tags (SPAN / trunk traffic)
                 ip_start = 14
+                ethertype = struct.unpack("!H", frame[12:14])[0]
+                while ethertype in (0x8100, 0x88A8) and len(frame) >= ip_start + 4:
+                    ethertype = struct.unpack("!H", frame[ip_start + 2:ip_start + 4])[0]
+                    ip_start += 4
+                if ethertype != 0x0800 or len(frame) < ip_start + 20:
+                    continue
                 ver_ihl = frame[ip_start]
                 if (ver_ihl >> 4) != 4:
                     continue
                 ihl = (ver_ihl & 0x0F) * 4
                 proto = frame[ip_start + 9]
-                if proto != 6:  # TCP only
+                l4_start = ip_start + ihl
+                if len(frame) < l4_start + 8:
                     continue
-                tcp_start = ip_start + ihl
-                if len(frame) < tcp_start + 20:
-                    continue
-                dst_port = struct.unpack("!H", frame[tcp_start + 2:tcp_start + 4])[0]
-                if dst_port not in (80, 443):
-                    continue
-                data_offset = ((frame[tcp_start + 12] >> 4) & 0x0F) * 4
-                payload_start = tcp_start + data_offset
-                if payload_start >= len(frame):
-                    continue
-                payload = frame[payload_start:]
+                dst_port = struct.unpack("!H", frame[l4_start + 2:l4_start + 4])[0]
 
                 host = None
                 proto_label = "HTTPS_SNI"
-                if dst_port == 443:
-                    host = extract_tls_sni(payload)
-                elif dst_port == 80:
-                    host = extract_http_host(payload)
-                    proto_label = "HTTP"
+                if proto == 17 and dst_port == 53:
+                    # DNS query on the wire (any client -> any resolver)
+                    host = extract_dns_query_name(frame[l4_start + 8:])
+                    proto_label = "DNS"
+                elif proto == 6 and dst_port in (80, 443):
+                    data_offset = ((frame[l4_start + 12] >> 4) & 0x0F) * 4
+                    payload_start = l4_start + data_offset
+                    if payload_start >= len(frame):
+                        continue
+                    payload = frame[payload_start:]
+                    if dst_port == 443:
+                        host = extract_tls_sni(payload)
+                    else:
+                        host = extract_http_host(payload)
+                        proto_label = "HTTP"
+                else:
+                    continue
 
                 if not host or is_noise_domain(host):
                     continue
@@ -488,7 +542,9 @@ def _sni_sniffer_loop():
                     continue
                 _recent_dns_dedup[query_key] = now_ts
 
-                if proto_label == "HTTPS_SNI":
+                if proto_label == "DNS":
+                    _sniffer_stats["dns_packets_captured"] += 1
+                elif proto_label == "HTTPS_SNI":
                     _sniffer_stats["sni_packets_captured"] += 1
                 else:
                     _sniffer_stats["http_packets_captured"] += 1

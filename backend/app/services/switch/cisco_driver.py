@@ -155,6 +155,46 @@ class CiscoSwitchDriver(BaseSwitchDriver):
             logger.warning("Cisco live delete error (%s). Updating staged cache.", exc)
             return self.fallback.delete_vlan(vlan_id)
 
+    def configure_span_session(
+        self,
+        destination_port: str,
+        source_vlans: list[int] | None = None,
+        source_ports: list[str] | None = None,
+        session: int = 1,
+    ) -> dict[str, Any]:
+        """Configure a SPAN session so the NETOPS server port receives a copy of LAN traffic."""
+        params = self._get_connection_params()
+        dest = destination_port.strip()
+        if not source_vlans and not source_ports:
+            source_vlans = [1]
+
+        if not check_switch_reachability(params["host"], params["port"]):
+            return {"success": False, "message": f"Switch {params['host']} is unreachable; SPAN not applied."}
+
+        commands = [f"no monitor session {session}"]
+        if source_vlans:
+            vlans = ",".join(str(v) for v in source_vlans)
+            commands.append(f"monitor session {session} source vlan {vlans} rx")
+        for p in source_ports or []:
+            commands.append(f"monitor session {session} source interface {p.strip()} rx")
+        commands.append(f"monitor session {session} destination interface {dest}")
+        try:
+            with ConnectHandler(**params) as conn:
+                conn.enable()
+                output = conn.send_config_set(commands)
+                conn.send_command("write memory", read_timeout=15)
+                status = conn.send_command(f"show monitor session {session}")
+            return {
+                "success": True,
+                "message": f"SPAN session {session} mirroring to {dest} on {params['host']}.",
+                "commands_applied": commands,
+                "cli_output": output,
+                "session_status": status,
+            }
+        except Exception as exc:
+            logger.warning("Cisco SPAN configuration error: %s", exc)
+            return {"success": False, "message": f"Failed to configure SPAN on {params['host']}: {exc}"}
+
     def get_interfaces(self) -> list[dict[str, Any]]:
         params = self._get_connection_params()
         if not check_switch_reachability(params["host"], params["port"]):

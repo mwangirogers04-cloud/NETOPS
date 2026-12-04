@@ -127,6 +127,19 @@ class BaseSwitchDriver(ABC):
             "message": f"Port {port_name} administratively {'enabled' if enabled else 'disabled'}.",
         }
 
+    def configure_span_session(
+        self,
+        destination_port: str,
+        source_vlans: list[int] | None = None,
+        source_ports: list[str] | None = None,
+        session: int = 1,
+    ) -> dict[str, Any]:
+        """Mirror (SPAN) traffic from source VLANs/ports to a destination port. Not supported by default."""
+        return {
+            "success": False,
+            "message": f"{self.get_vendor_title()} does not support automated port mirroring (SPAN) configuration.",
+        }
+
     @abstractmethod
     def get_running_config(self) -> str:
         """Retrieve the live running configuration text from the switch."""
