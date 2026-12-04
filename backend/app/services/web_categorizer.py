@@ -1,11 +1,11 @@
 """
-Web Categorization Engine for NETOPS.
+Web Categorization & Policy Evaluation Engine for NETOPS.
 Maps requested domains to categories:
-- streaming (YouTube, Netflix, Prime Video, Disney+, Twitch, TikTok videos, etc.)
+- streaming (YouTube, Netflix, Prime Video, Disney+, Twitch, radio streams, etc.)
 - gaming (Steam, Roblox, Epic Games, Riot Games, Discord, PlayStation, etc.)
-- social_media (Facebook, Instagram, TikTok, Twitter/X, Reddit, Snapchat, etc.)
-- gambling_adult (Betway, SportPesa, 1xBet, Betika, Casinos, etc.)
-- productivity (Microsoft 365, Google Workspace, GitHub, Zoom, Slack, Jira, etc.)
+- social_media (Facebook, Instagram, TikTok, Twitter/X, Reddit, Snapchat, WhatsApp, etc.)
+- gambling_adult (Betway, SportPesa, Betika, 1xBet, OdiBets, Casinos, Adult sites, etc.)
+- productivity (Microsoft 365, Google Workspace, GitHub, Zoom, Slack, Jira, AI tools, etc.)
 - general (News, Wikipedia, standard websites)
 """
 
@@ -20,8 +20,9 @@ STREAMING_DOMAINS = {
     "showmax.com", "tubitv.com", "peacocktv.com",
     "hbomax.com", "max.com", "paramountplus.com",
     "spotify.com", "soundcloud.com", "deezer.com", "audiomack.com",
+    "boomplay.com", "applemusic.com",
     "fmovies.to", "fmovies.se", "123movies.net", "123moviesfree.net",
-    "solarmovie.pe", "myflixer.to", "soap2day.to",
+    "solarmovie.pe", "myflixer.to", "soap2day.to", "moviebox.ng",
     "tunein.com", "iheart.com", "radio.com", "radio.net",
     "zeno.fm", "zenomedia.com", "radioking.com", "radiojar.com",
     "shoutcast.com", "icecast.org", "streamguys.com",
@@ -43,10 +44,11 @@ GAMING_DOMAINS = {
     "discord.com", "discordapp.com", "discord.gg", "discordapp.net",
     "minecraft.net", "mojang.com",
     "garena.com", "supercell.com", "krafton.com", "pubg.com",
+    "miniclip.com", "poki.com", "crazygames.com", "chess.com",
 }
 
 SOCIAL_MEDIA_DOMAINS = {
-    "facebook.com", "fbcdn.net", "fbsbx.com", "m.facebook.com",
+    "facebook.com", "fbcdn.net", "fbsbx.com", "m.facebook.com", "messenger.com",
     "instagram.com", "cdninstagram.com",
     "tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-eu.com", "tiktokcdn-us.com",
     "byteoversea.com", "ibytedtos.com", "ibyteimg.com", "musical.ly", "bytedance.com",
@@ -57,13 +59,18 @@ SOCIAL_MEDIA_DOMAINS = {
     "linkedin.com", "licdn.com",
     "threads.net", "bsky.app",
     "t.me", "telegram.org",
+    "whatsapp.com", "whatsapp.net",
 }
 
 GAMBLING_ADULT_DOMAINS = {
     "betway.com", "betway.co.ke",
     "sportpesa.com", "sportpesa.co.ke",
-    "betika.com", "1xbet.com", "22bet.com", "mozzartbet.co.ke",
-    "pokerstars.com", "888casino.com", "bet365.com",
+    "betika.com", "1xbet.com", "22bet.com", "mozzartbet.co.ke", "mozzartbet.com",
+    "odibets.com", "betpawa.co.ke", "shabiki.com", "bangbet.com", "cheza.co.ke",
+    "maybets.com", "betlion.ke", "kwikbet.co.ke", "helabet.com", "melbet.com",
+    "pokerstars.com", "888casino.com", "bet365.com", "stake.com",
+    "pornhub.com", "xvideos.com", "xnxx.com", "xhamster.com", "onlyfans.com",
+    "redtube.com", "youporn.com", "chaturbate.com",
     "thepiratebay.org", "1337x.to", "yts.mx", "rarbg.to",
 }
 
@@ -75,19 +82,69 @@ PRODUCTIVITY_DOMAINS = {
     "zoom.us", "zoom.com", "slack.com",
     "notion.so", "trello.com", "atlassian.com", "jira.com",
     "salesforce.com", "hubspot.com", "zendesk.com",
-    "aws.amazon.com", "cloudflare.com", "digitalocean.com",
+    "aws.amazon.com", "cloudflare.com", "digitalocean.com", "vercel.com", "render.com",
     "canva.com", "figma.com", "adobe.com",
     "stackoverflow.com", "superuser.com",
+    "chatgpt.com", "openai.com", "claude.ai", "gemini.google.com",
+}
+
+NOISE_DOMAINS = {
+    "msftncsi.com",
+    "msftconnecttest.com",
+    "connectivitycheck.gstatic.com",
+    "detectportal.firefox.com",
+    "captive.apple.com",
+    "api.netops.co.ke",
+    "wpad",
+    "localhost",
 }
 
 
 def clean_domain(raw_domain: str) -> str:
-    """Normalize domain name by lowercasing and stripping trailing dots/spaces."""
+    """Normalize domain name by lowercasing and stripping protocol/path/trailing dots."""
     if not raw_domain:
         return ""
-    d = raw_domain.strip().rstrip(".").lower()
-    # Strip common leading prefix like www. or api. if needed, but preserve domain
+    d = raw_domain.strip().lower()
+    if "://" in d:
+        d = d.split("://", 1)[1]
+    d = d.split("/", 1)[0].split(":", 1)[0].rstrip(".")
     return d
+
+
+def is_noise_domain(domain: str) -> bool:
+    """Return True for non-browsing OS connectivity probes and local mDNS/reverse zones."""
+    d = clean_domain(domain)
+    if not d or "." not in d:
+        return True
+    if d.endswith((".arpa", ".local", ".lan", ".home", ".internal", ".localdomain")):
+        return True
+    for nd in NOISE_DOMAINS:
+        if d == nd or d.endswith("." + nd):
+            return True
+    return False
+
+
+def parse_domain_list(raw: str | None) -> set[str]:
+    """Parse comma/newline/space-separated custom domain rules into normalized hostnames."""
+    if not raw:
+        return set()
+    items = set()
+    for token in raw.replace("\n", ",").replace(";", ",").replace(" ", ",").split(","):
+        cleaned = clean_domain(token).lstrip("*.")
+        if cleaned and "." in cleaned:
+            items.add(cleaned)
+    return items
+
+
+def domain_matches_list(domain: str, domain_set: set[str]) -> bool:
+    """Check exact or parent-domain match against a set of normalized domains."""
+    d = clean_domain(domain)
+    if not d or not domain_set:
+        return False
+    for rule in domain_set:
+        if d == rule or d.endswith("." + rule):
+            return True
+    return False
 
 
 def categorize_domain(domain: str) -> str:
@@ -147,3 +204,38 @@ def is_prohibited_during_work(category: str, policy: dict | None = None) -> bool
         return True
 
     return False
+
+
+def evaluate_domain_policy(
+    domain: str,
+    category: str,
+    policy: dict | None,
+    in_work_hours: bool,
+) -> tuple[bool, str]:
+    """
+    Evaluate whether a domain is permitted, flagged, or blocked under the active company policy.
+    Returns (is_violation, action) where action is 'monitored', 'flagged', or 'blocked'.
+    """
+    clean_d = clean_domain(domain)
+    if not policy:
+        if in_work_hours and is_prohibited_during_work(category, None):
+            return True, "flagged"
+        return False, "monitored"
+
+    allowed_domains = parse_domain_list(policy.get("custom_allowed_domains"))
+    if domain_matches_list(clean_d, allowed_domains):
+        return False, "monitored"
+
+    blocked_domains = parse_domain_list(policy.get("custom_blocked_domains"))
+    if domain_matches_list(clean_d, blocked_domains):
+        return True, "blocked"
+
+    if category == "gambling_adult" and policy.get("block_adult_always", True):
+        return True, "blocked"
+
+    enforce_schedule = policy.get("enforce_schedule", True)
+    should_check_work_rules = in_work_hours or (not enforce_schedule)
+    if should_check_work_rules and is_prohibited_during_work(category, policy):
+        return True, "blocked"
+
+    return False, "monitored"

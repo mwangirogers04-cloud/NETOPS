@@ -1,22 +1,30 @@
 import logging
 import os
 import re
+import select as py_select
+import socket
+import struct
 import subprocess
 import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
-from sqlalchemy import func, select, desc
+from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from ..database import SessionLocal
 from ..models.device import Device
 from ..models.event import Event
 from ..models.web_activity import WebActivityLog, WebFilterPolicy
-from .web_categorizer import categorize_domain, clean_domain, is_prohibited_during_work
-from .websocket_manager import manager
 from .l2_quarantine import _is_cloud_host
+from .web_categorizer import (
+    categorize_domain,
+    clean_domain,
+    evaluate_domain_policy,
+    is_noise_domain,
+)
+from .websocket_manager import manager
 
 logger = logging.getLogger(__name__)
 _recent_dns_dedup: dict[tuple[str, str], float] = {}
@@ -24,10 +32,20 @@ _recent_dns_dedup: dict[tuple[str, str], float] = {}
 # Global sniffer process control
 _sniffer_process: subprocess.Popen | None = None
 _sniffer_thread: threading.Thread | None = None
+_sni_thread: threading.Thread | None = None
 _sniffer_running: bool = False
+_sni_running: bool = False
 _sniffer_lock = threading.Lock()
 
-# In-memory aggregation buffer: (client_ip, domain) -> {hit_count, last_logged, log_id}
+# Live capture counters
+_sniffer_stats = {
+    "dns_packets_captured": 0,
+    "sni_packets_captured": 0,
+    "http_packets_captured": 0,
+    "last_capture_at": None,
+}
+
+# In-memory aggregation buffer: (client_ip, domain) -> last_logged_ts
 _recent_hits_buffer: dict[tuple[str, str], float] = {}
 _buffer_lock = threading.Lock()
 
@@ -42,6 +60,8 @@ def get_or_create_web_policy(db: Session) -> WebFilterPolicy:
             block_social_media_work_hours=False,
             block_adult_always=True,
             enforce_schedule=True,
+            custom_blocked_domains="",
+            custom_allowed_domains="",
             sniffer_enabled=True,
         )
         db.add(policy)
@@ -50,12 +70,93 @@ def get_or_create_web_policy(db: Session) -> WebFilterPolicy:
     return policy
 
 
+def policy_to_dict(policy: WebFilterPolicy) -> dict:
+    return {
+        "block_streaming_work_hours": bool(policy.block_streaming_work_hours),
+        "block_gaming_work_hours": bool(policy.block_gaming_work_hours),
+        "block_social_media_work_hours": bool(policy.block_social_media_work_hours),
+        "block_adult_always": bool(policy.block_adult_always),
+        "enforce_schedule": bool(policy.enforce_schedule),
+        "custom_blocked_domains": policy.custom_blocked_domains or "",
+        "custom_allowed_domains": policy.custom_allowed_domains or "",
+        "sniffer_enabled": bool(policy.sniffer_enabled),
+    }
+
+
 def _is_working_hours_now() -> bool:
-    """Check if current local time falls into typical institution working hours (Mon-Fri 08:00 - 17:00)."""
-    now = datetime.now()
+    """Check if current local time (Africa/Nairobi) falls into working hours (Mon-Fri 08:00 - 17:00)."""
+    try:
+        import zoneinfo
+        now = datetime.now(zoneinfo.ZoneInfo("Africa/Nairobi"))
+    except Exception:
+        now = datetime.now()
     if now.weekday() >= 5:  # Saturday or Sunday
         return False
     return 8 <= now.hour < 17
+
+
+def extract_tls_sni(payload: bytes) -> str | None:
+    """
+    Passively parse standard TLS ClientHello SNI hostname (RFC 6066) from TCP port 443 payload.
+    Does not decrypt or modify traffic; reads only the cleartext Server Name Indication extension.
+    """
+    try:
+        if len(payload) < 43:
+            return None
+        # TLS Handshake record (0x16), major version 0x03, Handshake type ClientHello (0x01)
+        if payload[0] != 0x16 or payload[1] != 0x03 or payload[5] != 0x01:
+            return None
+        pos = 43  # 5 record hdr + 4 handshake hdr + 2 version + 32 random
+        if pos >= len(payload):
+            return None
+        session_id_len = payload[pos]
+        pos += 1 + session_id_len
+        if pos + 2 > len(payload):
+            return None
+        cipher_suites_len = struct.unpack("!H", payload[pos:pos + 2])[0]
+        pos += 2 + cipher_suites_len
+        if pos >= len(payload):
+            return None
+        comp_methods_len = payload[pos]
+        pos += 1 + comp_methods_len
+        if pos + 2 > len(payload):
+            return None
+        extensions_len = struct.unpack("!H", payload[pos:pos + 2])[0]
+        pos += 2
+        end = min(len(payload), pos + extensions_len)
+        while pos + 4 <= end:
+            ext_type, ext_len = struct.unpack("!HH", payload[pos:pos + 2 + 2])
+            pos += 4
+            if ext_type == 0x0000 and pos + 5 <= end:  # server_name
+                list_len = struct.unpack("!H", payload[pos:pos + 2])[0]
+                name_type = payload[pos + 2]
+                name_len = struct.unpack("!H", payload[pos + 3:pos + 5])[0]
+                if name_type == 0x00 and pos + 5 + name_len <= min(end, pos + 2 + list_len):
+                    host = payload[pos + 5:pos + 5 + name_len].decode("ascii", errors="ignore").strip().lower()
+                    if host and "." in host and not host.replace(".", "").isdigit():
+                        return host
+                return None
+            pos += ext_len
+    except Exception:
+        return None
+    return None
+
+
+def extract_http_host(payload: bytes) -> str | None:
+    """Passively extract HTTP Host header from cleartext TCP port 80 requests."""
+    try:
+        if not payload.startswith((b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ")):
+            return None
+        head = payload[:1024].decode("latin-1", errors="ignore")
+        for line in head.split("\r\n")[1:]:
+            if line.lower().startswith("host:"):
+                host = line.split(":", 1)[1].strip().split(":", 1)[0].lower()
+                if host and "." in host and not host.replace(".", "").isdigit():
+                    return host
+                return None
+    except Exception:
+        return None
+    return None
 
 
 def record_web_activity(
@@ -64,84 +165,116 @@ def record_web_activity(
     domain: str,
     protocol: str = "DNS",
     custom_timestamp: datetime | None = None,
+    action_override: str | None = None,
+    hostname_hint: str | None = None,
+    mac_hint: str | None = None,
 ) -> WebActivityLog | None:
     """
     Record and classify a web activity visit by an endpoint.
-    Aggregates repeat hits within a 30-second window.
+    Aggregates repeat hits within a 5-minute window to keep storage fast and compact.
     """
     clean_d = clean_domain(domain)
-    if not clean_d or "." not in clean_d or clean_d.endswith(".arpa") or clean_d.endswith(".local"):
+    if not clean_d or "." not in clean_d or clean_d.endswith((".arpa", ".local", ".lan")):
         return None
 
     client_ip = (ip_address or "").strip()
     if not client_ip or client_ip in ("127.0.0.1", "::1"):
         return None
 
-    # Deduplication throttling: ignore repeated hits for exact same IP + domain within 20s
+    # Deduplication throttling: skip rapid sub-15s bursts for passive sniffers
+    # (allow explicit manual/blocked events immediately)
     buf_key = (client_ip, clean_d)
     now_ts = time.time()
-    with _buffer_lock:
-        last_ts = _recent_hits_buffer.get(buf_key, 0)
-        if now_ts - last_ts < 20:
-            return None
-        _recent_hits_buffer[buf_key] = now_ts
-        # Purge old entries
-        if len(_recent_hits_buffer) > 2000:
-            cutoff = now_ts - 120
-            _recent_hits_buffer.clear()
+    if protocol in ("DNS", "HTTPS_SNI", "HTTP") and action_override != "blocked":
+        with _buffer_lock:
+            last_ts = _recent_hits_buffer.get(buf_key, 0)
+            if now_ts - last_ts < 15:
+                return None
+            _recent_hits_buffer[buf_key] = now_ts
+            if len(_recent_hits_buffer) > 2000:
+                cutoff_ts = now_ts - 120
+                stale = [k for k, v in _recent_hits_buffer.items() if v <= cutoff_ts]
+                for k in stale:
+                    _recent_hits_buffer.pop(k, None)
 
     # Correlate client device
     device = db.scalars(select(Device).where(Device.ip_address == client_ip)).first()
     dev_id = device.id if device else None
-    dev_host = (device.hostname if device else None) or f"HOST-{client_ip.replace('.', '-')}"
-    dev_mac = device.mac_address if device else None
+    dev_host = (device.hostname if device else None) or hostname_hint or f"HOST-{client_ip.replace('.', '-')}"
+    dev_mac = (device.mac_address if device else None) or mac_hint
 
-    # Classify domain
+    # Classify domain & evaluate company policy (including custom block/allow lists)
     category = categorize_domain(clean_d)
-
-    # Evaluate working hours policy
     in_work_hours = _is_working_hours_now()
     policy = get_or_create_web_policy(db)
-    policy_dict = {
-        "block_streaming_work_hours": policy.block_streaming_work_hours,
-        "block_gaming_work_hours": policy.block_gaming_work_hours,
-        "block_social_media_work_hours": policy.block_social_media_work_hours,
-        "block_adult_always": policy.block_adult_always,
-    }
+    policy_dict = policy_to_dict(policy)
 
-    is_violation = False
-    action = "monitored"
-    if in_work_hours or category == "gambling_adult":
-        if is_prohibited_during_work(category, policy_dict):
-            is_violation = True
-            action = "flagged"
-
-    entry = WebActivityLog(
-        device_id=dev_id,
-        ip_address=client_ip,
-        mac_address=dev_mac,
-        hostname=dev_host,
-        domain=clean_d,
-        category=category,
-        protocol=protocol,
-        is_violation=is_violation,
-        action=action,
-        hit_count=1,
-        timestamp=custom_timestamp or datetime.now(timezone.utc),
+    is_violation, _evaluated_action = evaluate_domain_policy(
+        clean_d,
+        category,
+        policy_dict,
+        in_work_hours,
     )
-    db.add(entry)
+    action = action_override or ("flagged" if is_violation else "monitored")
+    if action == "blocked":
+        is_violation = True
 
-    # Record event if prohibited activity detected
-    if is_violation:
-        evt_type = f"prohibited_{category}"
-        cat_title = category.replace("_", " ").title()
-        db.add(
-            Event(
-                device_id=dev_id,
-                event_type=evt_type,
-                message=f"⚠️ {dev_host} ({client_ip}) accessed {cat_title} site: {clean_d} during working hours.",
-            )
+    now_utc = custom_timestamp or datetime.now(timezone.utc)
+    agg_cutoff = now_utc.replace(tzinfo=None) - timedelta(minutes=5)
+
+    existing_recent = db.scalars(
+        select(WebActivityLog)
+        .where(
+            WebActivityLog.ip_address == client_ip,
+            WebActivityLog.domain == clean_d,
+            WebActivityLog.timestamp >= agg_cutoff,
         )
+        .order_by(desc(WebActivityLog.timestamp))
+        .limit(1)
+    ).first()
+
+    if existing_recent is not None:
+        existing_recent.hit_count = (existing_recent.hit_count or 1) + 1
+        existing_recent.timestamp = now_utc
+        existing_recent.category = category
+        existing_recent.is_violation = is_violation or existing_recent.is_violation
+        if action == "blocked" or existing_recent.action != "blocked":
+            existing_recent.action = action
+        if dev_id and not existing_recent.device_id:
+            existing_recent.device_id = dev_id
+        if dev_host:
+            existing_recent.hostname = dev_host
+        if dev_mac and not existing_recent.mac_address:
+            existing_recent.mac_address = dev_mac
+        entry = existing_recent
+    else:
+        entry = WebActivityLog(
+            device_id=dev_id,
+            ip_address=client_ip,
+            mac_address=dev_mac,
+            hostname=dev_host,
+            domain=clean_d,
+            category=category,
+            protocol=protocol,
+            is_violation=is_violation,
+            action=action,
+            hit_count=1,
+            timestamp=now_utc,
+        )
+        db.add(entry)
+
+        # Record event once per 5-minute window if prohibited activity detected
+        if is_violation:
+            evt_type = f"prohibited_{category}"
+            cat_title = category.replace("_", " ").title()
+            verb = "blocked from" if action == "blocked" else "accessed"
+            db.add(
+                Event(
+                    device_id=dev_id,
+                    event_type=evt_type,
+                    message=f"{dev_host} ({client_ip}) {verb} {cat_title} site: {clean_d} ({action}).",
+                )
+            )
 
     db.commit()
     db.refresh(entry)
@@ -160,8 +293,10 @@ def record_web_activity(
                         "hostname": entry.hostname,
                         "domain": entry.domain,
                         "category": entry.category,
+                        "protocol": entry.protocol,
                         "is_violation": entry.is_violation,
                         "action": entry.action,
+                        "hit_count": entry.hit_count,
                         "timestamp": entry.timestamp.isoformat(),
                     }
                 }),
@@ -211,10 +346,7 @@ def _sniffer_loop():
                     src_ip = match.group(1)
                     raw_domain = match.group(2)
 
-                    # Filter out local DNS queries to standard resolvers or Kali itself
-                    if raw_domain and not raw_domain.endswith(".arpa") and not raw_domain.endswith(".local"):
-                        # Debounce / deduplicate repetitive DNS queries from the same IP within 15 seconds
-                        # to prevent connection pool exhaustion during rapid burst lookups
+                    if raw_domain and not is_noise_domain(raw_domain):
                         now_ts = time.time()
                         query_key = (src_ip, raw_domain.lower())
                         last_seen = _recent_dns_dedup.get(query_key, 0.0)
@@ -227,6 +359,8 @@ def _sniffer_loop():
                             for k in stale_keys:
                                 _recent_dns_dedup.pop(k, None)
 
+                        _sniffer_stats["dns_packets_captured"] += 1
+                        _sniffer_stats["last_capture_at"] = datetime.now(timezone.utc).isoformat()
                         try:
                             with SessionLocal() as db:
                                 record_web_activity(db, src_ip, raw_domain, protocol="DNS")
@@ -269,30 +403,152 @@ def _sniffer_loop():
             time.sleep(3)
 
 
+def _sni_sniffer_loop():
+    """
+    Passive raw-socket TLS SNI (port 443) and HTTP Host (port 80) inspector.
+    Captures visited hostnames for any traffic traversing local interfaces (gateway / SPAN mirror)
+    without modifying or decrypting traffic.
+    """
+    global _sni_running
+    sockets: list[socket.socket] = []
+    for iface in ("eth0", "wlan0"):
+        if not os.path.exists(f"/sys/class/net/{iface}"):
+            continue
+        try:
+            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0800))
+            sock.bind((iface, 0))
+            sock.setblocking(False)
+            sockets.append(sock)
+        except Exception:
+            pass
+
+    if not sockets:
+        _sni_running = False
+        return
+
+    logger.info(f"[WEB_SNIFFER] Passive TLS SNI / HTTP Host capture active on {len(sockets)} interface(s).")
+
+    try:
+        while _sni_running:
+            try:
+                readable, _, _ = py_select.select(sockets, [], [], 1.0)
+            except Exception:
+                time.sleep(0.5)
+                continue
+
+            for s in readable:
+                try:
+                    frame = s.recv(2048)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except Exception:
+                    continue
+
+                if len(frame) < 54:
+                    continue
+                # Ethernet (14) + IPv4 header
+                ip_start = 14
+                ver_ihl = frame[ip_start]
+                if (ver_ihl >> 4) != 4:
+                    continue
+                ihl = (ver_ihl & 0x0F) * 4
+                proto = frame[ip_start + 9]
+                if proto != 6:  # TCP only
+                    continue
+                tcp_start = ip_start + ihl
+                if len(frame) < tcp_start + 20:
+                    continue
+                dst_port = struct.unpack("!H", frame[tcp_start + 2:tcp_start + 4])[0]
+                if dst_port not in (80, 443):
+                    continue
+                data_offset = ((frame[tcp_start + 12] >> 4) & 0x0F) * 4
+                payload_start = tcp_start + data_offset
+                if payload_start >= len(frame):
+                    continue
+                payload = frame[payload_start:]
+
+                host = None
+                proto_label = "HTTPS_SNI"
+                if dst_port == 443:
+                    host = extract_tls_sni(payload)
+                elif dst_port == 80:
+                    host = extract_http_host(payload)
+                    proto_label = "HTTP"
+
+                if not host or is_noise_domain(host):
+                    continue
+
+                src_ip = socket.inet_ntoa(frame[ip_start + 12:ip_start + 16])
+                if not src_ip or src_ip.startswith(("127.", "0.")):
+                    continue
+
+                now_ts = time.time()
+                query_key = (src_ip, host)
+                if now_ts - _recent_dns_dedup.get(query_key, 0.0) < 15.0:
+                    continue
+                _recent_dns_dedup[query_key] = now_ts
+
+                if proto_label == "HTTPS_SNI":
+                    _sniffer_stats["sni_packets_captured"] += 1
+                else:
+                    _sniffer_stats["http_packets_captured"] += 1
+                _sniffer_stats["last_capture_at"] = datetime.now(timezone.utc).isoformat()
+
+                try:
+                    with SessionLocal() as db:
+                        record_web_activity(db, src_ip, host, protocol=proto_label)
+                except Exception as exc:
+                    logger.debug(f"[WEB_SNIFFER] SNI record note: {exc}")
+    finally:
+        for s in sockets:
+            try:
+                s.close()
+            except Exception:
+                pass
+        _sni_running = False
+
+
+def get_sniffer_status() -> dict:
+    return {
+        "sniffer_running": _sniffer_running,
+        "sni_running": _sni_running,
+        **_sniffer_stats,
+    }
+
+
 def start_web_traffic_sniffer():
-    """Start passive DNS traffic sniffer thread if enabled."""
-    global _sniffer_thread, _sniffer_running
+    """Start passive DNS + TLS SNI traffic sniffer threads if enabled."""
+    global _sniffer_thread, _sni_thread, _sniffer_running, _sni_running
     if os.environ.get("PYTEST_CURRENT_TEST") or _is_cloud_host():
         logger.info("[WEB_SNIFFER] Disabled in cloud/test environment.")
         return
     with _sniffer_lock:
-        if _sniffer_running:
-            return
-        _sniffer_running = True
-        _sniffer_thread = threading.Thread(
-            target=_sniffer_loop,
-            daemon=True,
-            name="web-traffic-sniffer",
-        )
-        _sniffer_thread.start()
-        logger.info("[WEB_SNIFFER] Thread launched successfully.")
+        if not _sniffer_running:
+            _sniffer_running = True
+            _sniffer_thread = threading.Thread(
+                target=_sniffer_loop,
+                daemon=True,
+                name="web-traffic-sniffer",
+            )
+            _sniffer_thread.start()
+            logger.info("[WEB_SNIFFER] DNS sniffer thread launched successfully.")
+
+        if not _sni_running:
+            _sni_running = True
+            _sni_thread = threading.Thread(
+                target=_sni_sniffer_loop,
+                daemon=True,
+                name="web-sni-sniffer",
+            )
+            _sni_thread.start()
 
 
 def stop_web_traffic_sniffer():
-    """Stop live passive DNS capture."""
-    global _sniffer_process, _sniffer_running
+    """Stop live passive DNS & TLS SNI capture."""
+    global _sniffer_process, _sniffer_running, _sni_running
     with _sniffer_lock:
         _sniffer_running = False
+        _sni_running = False
         if _sniffer_process:
             try:
                 _sniffer_process.terminate()
@@ -303,33 +559,45 @@ def stop_web_traffic_sniffer():
 
 def get_web_activity_analytics(db: Session, hours: int = 24) -> dict:
     """Generate aggregated web activity statistics for the dashboard."""
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=hours)
 
-    # Base query for the time window
-    base_q = select(WebActivityLog).where(WebActivityLog.timestamp >= cutoff)
+    base_q = (
+        select(WebActivityLog)
+        .where(WebActivityLog.timestamp >= cutoff)
+        .order_by(desc(WebActivityLog.timestamp))
+        .limit(5000)
+    )
     all_logs = db.scalars(base_q).all()
 
-    total_queries = len(all_logs)
+    total_queries = 0
     category_counts = defaultdict(int)
     streaming_devices = defaultdict(int)
     gaming_devices = defaultdict(int)
     social_devices = defaultdict(int)
     domain_counts = defaultdict(int)
+    unique_devices = set()
     violations_count = 0
+    blocked_count = 0
 
     for log in all_logs:
-        category_counts[log.category] += 1
-        domain_counts[log.domain] += 1
+        hits = max(1, log.hit_count or 1)
+        total_queries += hits
+        category_counts[log.category] += hits
+        domain_counts[log.domain] += hits
+        if log.ip_address:
+            unique_devices.add(log.ip_address)
         if log.is_violation:
-            violations_count += 1
+            violations_count += hits
+        if log.action == "blocked":
+            blocked_count += hits
 
         dev_name = log.hostname or log.ip_address
         if log.category == "streaming":
-            streaming_devices[dev_name] += 1
+            streaming_devices[dev_name] += hits
         elif log.category == "gaming":
-            gaming_devices[dev_name] += 1
+            gaming_devices[dev_name] += hits
         elif log.category == "social_media":
-            social_devices[dev_name] += 1
+            social_devices[dev_name] += hits
 
     top_streaming = [
         {"device": k, "hits": v}
@@ -354,7 +622,9 @@ def get_web_activity_analytics(db: Session, hours: int = 24) -> dict:
     return {
         "time_window_hours": hours,
         "total_queries": total_queries,
+        "unique_devices_count": len(unique_devices),
         "violations_count": violations_count,
+        "blocked_count": blocked_count,
         "category_counts": dict(category_counts),
         "top_streaming_devices": top_streaming,
         "top_gaming_devices": top_gaming,
@@ -374,6 +644,7 @@ def get_active_web_sessions(db: Session, minutes: int = 5, include_idle_devices:
         select(WebActivityLog)
         .where(WebActivityLog.timestamp >= cutoff)
         .order_by(desc(WebActivityLog.timestamp))
+        .limit(2000)
     )
     recent_logs = db.scalars(q).all()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -406,6 +677,9 @@ def get_active_web_sessions(db: Session, minutes: int = 5, include_idle_devices:
             }
         else:
             sessions[key]["hit_count"] += log.hit_count
+            if log.action == "blocked":
+                sessions[key]["action"] = "blocked"
+                sessions[key]["is_violation"] = True
 
     # Include all online / reachable network devices so no online machine is omitted
     if include_idle_devices:
@@ -431,4 +705,3 @@ def get_active_web_sessions(db: Session, minutes: int = 5, include_idle_devices:
                 }
 
     return sorted(list(sessions.values()), key=lambda s: s["seconds_ago"])
-

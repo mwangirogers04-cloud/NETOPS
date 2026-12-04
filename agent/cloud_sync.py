@@ -585,44 +585,125 @@ def sync_to_cloud(server_url: str, devices: list, token: str | None = None, netw
 
 
 _last_synced_web_log_id = 0
+_last_synced_web_ts = None
 _web_sync_lock = threading.Lock()
 
 
+def _get_local_postgres_dsn() -> str:
+    """Resolve the local PostgreSQL connection string for syncing passive DNS logs."""
+    raw = (os.environ.get("LOCAL_DATABASE_URL") or os.environ.get("DATABASE_URL") or "").strip()
+    if raw.startswith("postgresql+psycopg://"):
+        return "postgresql://" + raw[len("postgresql+psycopg://"):]
+    if raw.startswith("postgresql+psycopg2://"):
+        return "postgresql://" + raw[len("postgresql+psycopg2://"):]
+    if raw.startswith("postgresql://") or raw.startswith("postgres://"):
+        return raw
+    return "postgresql://netops_db_user:1234567890@localhost:5432/netops"
+
+
+def _connect_local_pg(dsn: str):
+    """Open a local PostgreSQL connection using psycopg (v3) with psycopg2 fallback."""
+    try:
+        import psycopg
+        return psycopg.connect(dsn, connect_timeout=4)
+    except ImportError:
+        import psycopg2
+        return psycopg2.connect(dsn, connect_timeout=4)
+
+
 def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
-    """Periodically push new local passive DNS browsing queries to the cloud management console."""
-    global _last_synced_web_log_id
+    """Periodically push new local DNS / TLS SNI browsing queries to the cloud management console."""
+    global _last_synced_web_log_id, _last_synced_web_ts
     if not _web_sync_lock.acquire(blocking=False):
         return
     try:
-        import psycopg2
-        conn = psycopg2.connect("postgresql://netops_db_user:1234567890@localhost:5432/netops")
-        cur = conn.cursor()
-        if _last_synced_web_log_id == 0:
-            from datetime import datetime, timezone, timedelta
-            cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=15)
-            cur.execute("SELECT id, ip_address, domain FROM web_activity_logs WHERE timestamp >= %s ORDER BY id ASC LIMIT 500;", (cutoff,))
-        else:
-            cur.execute("SELECT id, ip_address, domain FROM web_activity_logs WHERE id > %s ORDER BY id ASC LIMIT 500;", (_last_synced_web_log_id,))
-        rows = cur.fetchall()
-        cur.close()
-        conn.close()
+        from datetime import datetime, timezone, timedelta
+        from backend.app.services.web_categorizer import is_noise_domain
+
+        dsn = _get_local_postgres_dsn()
+        conn = _connect_local_pg(dsn)
+        try:
+            with conn.cursor() as cur:
+                if _last_synced_web_ts is None:
+                    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)
+                    cur.execute(
+                        """
+                        SELECT id, ip_address, domain, protocol, hostname, mac_address, action, timestamp
+                        FROM web_activity_logs
+                        WHERE timestamp >= %s
+                        ORDER BY timestamp ASC, id ASC
+                        LIMIT 500;
+                        """,
+                        (cutoff,),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT id, ip_address, domain, protocol, hostname, mac_address, action, timestamp
+                        FROM web_activity_logs
+                        WHERE timestamp > %s OR id > %s
+                        ORDER BY timestamp ASC, id ASC
+                        LIMIT 500;
+                        """,
+                        (_last_synced_web_ts, _last_synced_web_log_id),
+                    )
+                rows = cur.fetchall()
+        finally:
+            conn.close()
 
         if not rows:
             return
 
         max_id = max(r[0] for r in rows)
-        ip_domains = {}
-        for _, ip, domain in rows:
-            if ip and domain:
-                ip_domains.setdefault(ip, set()).add(domain)
+        max_ts = max(r[7] for r in rows if r[7] is not None) if any(r[7] is not None for r in rows) else _last_synced_web_ts
+
+        # Group by (ip_address, protocol) so each batch preserves source metadata
+        grouped: dict[tuple[str, str], dict] = {}
+        for _, ip, domain, proto, hostname, mac, action, _ts in rows:
+            if not ip or not domain or is_noise_domain(domain):
+                continue
+            key = (ip, proto or "DNS")
+            bucket = grouped.setdefault(
+                key,
+                {
+                    "ip_address": ip,
+                    "protocol": proto or "DNS",
+                    "hostname": hostname,
+                    "mac_address": mac,
+                    "domains": set(),
+                    "blocked_domains": set(),
+                },
+            )
+            if hostname and not bucket["hostname"]:
+                bucket["hostname"] = hostname
+            if mac and not bucket["mac_address"]:
+                bucket["mac_address"] = mac
+            if action == "blocked":
+                bucket["blocked_domains"].add(domain)
+            else:
+                bucket["domains"].add(domain)
+
+        if not grouped:
+            _last_synced_web_log_id = max(_last_synced_web_log_id, max_id)
+            if max_ts is not None:
+                _last_synced_web_ts = max_ts
+            return
 
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
         endpoint = f"{server_url.rstrip('/')}/web-activity/agent-sync"
-        for ip, domains in ip_domains.items():
-            payload = {"ip_address": ip, "domains": list(domains)}
+        success_count = 0
+        for bucket in grouped.values():
+            payload = {
+                "ip_address": bucket["ip_address"],
+                "hostname": bucket["hostname"],
+                "mac_address": bucket["mac_address"],
+                "protocol": bucket["protocol"],
+                "domains": sorted(bucket["domains"]),
+                "blocked_domains": sorted(bucket["blocked_domains"]),
+            }
             req = urllib.request.Request(
                 endpoint,
                 data=json.dumps(payload).encode("utf-8"),
@@ -630,14 +711,20 @@ def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=5):
-                    pass
-            except Exception:
-                pass
+                with urllib.request.urlopen(req, timeout=10):
+                    success_count += 1
+            except Exception as post_err:
+                logger.warning(f"[WebSync] Failed posting activity for {bucket['ip_address']}: {post_err}")
 
-        _last_synced_web_log_id = max_id
+        if success_count > 0:
+            _last_synced_web_log_id = max(_last_synced_web_log_id, max_id)
+            if max_ts is not None:
+                _last_synced_web_ts = max_ts
+            logger.info(
+                f"[WebSync] Synced {len(rows)} local web log(s) across {success_count}/{len(grouped)} device stream(s) to cloud."
+            )
     except Exception as exc:
-        logger.debug(f"[WebSync] Error syncing activity: {exc}")
+        logger.warning(f"[WebSync] Error syncing web activity: {exc}")
     finally:
         _web_sync_lock.release()
 

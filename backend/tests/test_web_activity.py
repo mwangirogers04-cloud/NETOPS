@@ -11,8 +11,14 @@ from backend.app.models.device import Device
 from backend.app.models.user import User
 from backend.app.models.web_activity import WebActivityLog, WebFilterPolicy
 from backend.app.services.auth_service import create_access_token, hash_password
-from backend.app.services.web_categorizer import categorize_domain, is_prohibited_during_work
+from backend.app.services.web_categorizer import (
+    categorize_domain,
+    evaluate_domain_policy,
+    is_prohibited_during_work,
+)
 from backend.app.services.web_traffic_sniffer import (
+    extract_http_host,
+    extract_tls_sni,
     record_web_activity,
     get_web_activity_analytics,
     get_or_create_web_policy,
@@ -235,3 +241,109 @@ def test_active_sessions_and_time_filters(client, db_session):
     logs_res_after = client.get("/web-activity/logs")
     assert logs_res_after.status_code == 200
     assert len(logs_res_after.json()) >= 1
+
+
+def test_policy_evaluation_custom_rules_and_schedule():
+    policy = {
+        "block_streaming_work_hours": True,
+        "block_gaming_work_hours": True,
+        "block_social_media_work_hours": False,
+        "block_adult_always": True,
+        "enforce_schedule": True,
+        "custom_blocked_domains": "tiktok.com, unwanted.co.ke",
+        "custom_allowed_domains": "youtube.com",
+    }
+
+    # Whitelist overrides category block
+    is_viol, action = evaluate_domain_policy("www.youtube.com", "streaming", policy, in_work_hours=True)
+    assert is_viol is False
+    assert action == "monitored"
+
+    # Custom blocklist blocks 24/7 even outside work hours
+    is_viol, action = evaluate_domain_policy("m.tiktok.com", "social_media", policy, in_work_hours=False)
+    assert is_viol is True
+    assert action == "blocked"
+
+    # Adult & betting blocked 24/7
+    assert categorize_domain("www.odibets.com") == "gambling_adult"
+    is_viol, action = evaluate_domain_policy("www.odibets.com", "gambling_adult", policy, in_work_hours=False)
+    assert is_viol is True
+    assert action == "blocked"
+
+    # Category respected outside work hours when enforce_schedule=True
+    is_viol, action = evaluate_domain_policy("netflix.com", "streaming", policy, in_work_hours=False)
+    assert is_viol is False
+
+    # Category enforced 24/7 when enforce_schedule=False
+    policy_24x7 = {**policy, "enforce_schedule": False}
+    is_viol, action = evaluate_domain_policy("netflix.com", "streaming", policy_24x7, in_work_hours=False)
+    assert is_viol is True
+    assert action == "blocked"
+
+
+def test_passive_tls_sni_and_http_host_extractors():
+    import struct
+
+    # Build minimal valid RFC 6066 TLS ClientHello with SNI="www.betika.com"
+    host_bytes = b"www.betika.com"
+    sni_entry = b"\x00" + struct.pack("!H", len(host_bytes)) + host_bytes
+    sni_list = struct.pack("!H", len(sni_entry)) + sni_entry
+    sni_ext = struct.pack("!HH", 0x0000, len(sni_list)) + sni_list
+    extensions = struct.pack("!H", len(sni_ext)) + sni_ext
+
+    client_hello_body = (
+        b"\x03\x03"        # TLS 1.2
+        + (b"\x11" * 32)   # Random
+        + b"\x00"          # Session ID len = 0
+        + b"\x00\x02\x13\x01"  # Cipher suites len=2
+        + b"\x01\x00"      # Compression methods len=1
+        + extensions
+    )
+    handshake = b"\x01" + len(client_hello_body).to_bytes(3, "big") + client_hello_body
+    tls_record = b"\x16\x03\x01" + struct.pack("!H", len(handshake)) + handshake
+
+    assert extract_tls_sni(tls_record) == "www.betika.com"
+    assert extract_http_host(b"GET / HTTP/1.1\r\nHost: News.Example.co.ke:80\r\n\r\n") == "news.example.co.ke"
+
+
+def test_dns_status_quick_block_and_syslog_ingest(client, db_session):
+    # 1. DNS status endpoint
+    status_res = client.get("/web-activity/dns-status")
+    assert status_res.status_code == 200
+    status_data = status_res.json()
+    assert "dns_server" in status_data
+    assert "sniffer" in status_data
+    assert "setup_guide" in status_data
+    assert len(status_data["setup_guide"]["steps"]) >= 3
+
+    # 2. Quick block & unblock domain
+    blk_res = client.post("/web-activity/block-domain", json={"domain": "https://www.betika.com/home"})
+    assert blk_res.status_code == 200
+    assert blk_res.json()["domain"] == "www.betika.com"
+    assert "www.betika.com" in blk_res.json()["custom_blocked_domains"]
+
+    unblk_res = client.post("/web-activity/unblock-domain", json={"domain": "www.betika.com"})
+    assert unblk_res.status_code == 200
+    assert "www.betika.com" not in (unblk_res.json()["custom_blocked_domains"] or "")
+
+    # 3. Router syslog ingestion (dnsmasq + firewall key/value + structured entries)
+    syslog_res = client.post(
+        "/web-activity/syslog-ingest",
+        json={
+            "lines": [
+                "Dec  4 12:00:01 dnsmasq[123]: query[A] betika.com from 192.168.0.155",
+                "firewall src_ip=192.168.0.156 domain=netflix.com action=allow",
+            ],
+            "entries": [
+                {"ip_address": "192.168.0.157", "domain": "github.com", "protocol": "ROUTER_DNS"},
+            ],
+        },
+    )
+    assert syslog_res.status_code == 200
+    syslog_data = syslog_res.json()
+    assert syslog_data["parsed_count"] == 3
+    assert syslog_data["recorded_count"] == 3
+
+    logs_res = client.get("/web-activity/logs?ip_address=192.168.0.155")
+    assert logs_res.status_code == 200
+    assert any(row["domain"] == "betika.com" and row["protocol"] == "ROUTER_DNS" for row in logs_res.json())

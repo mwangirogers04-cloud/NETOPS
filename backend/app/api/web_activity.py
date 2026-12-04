@@ -1,25 +1,41 @@
 from datetime import datetime, timezone, timedelta
+import logging
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, func
 from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..services.auth_service import require_admin, require_super_admin, get_optional_current_user
+from ..services.hostname_utils import (
+    build_synthetic_hostname,
+    clear_conflicting_device_ip,
+    normalize_mac,
+    reconcile_hostname_for_ip,
+    sync_endpoint_updates_for_device,
+)
 from ..models.device import Device
 from ..models.user import User
 from ..models.web_activity import WebActivityLog, WebFilterPolicy
+from ..services.dns_server import (
+    get_dns_server_status,
+    invalidate_dns_policy_cache,
+)
+from ..services.web_categorizer import clean_domain, parse_domain_list
 from ..services.web_traffic_sniffer import (
     get_or_create_web_policy,
     get_web_activity_analytics,
     get_active_web_sessions,
+    get_sniffer_status,
     record_web_activity,
     start_web_traffic_sniffer,
     stop_web_traffic_sniffer,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/web-activity", tags=["Web Activity & Policy"])
 
 
@@ -175,7 +191,110 @@ def update_web_policy(
     policy.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(policy)
+    invalidate_dns_policy_cache()
     return policy
+
+
+class DomainRuleRequest(BaseModel):
+    domain: str
+
+
+@router.get("/dns-status")
+def get_web_monitoring_status(
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    """
+    Live status of NETOPS's built-in port 53 DNS resolver, passive DNS/TLS-SNI inspectors,
+    and zero-agent Router DHCP DNS setup details for network-wide visibility.
+    """
+    dns_status = get_dns_server_status()
+    sniffer_status = get_sniffer_status()
+    policy = get_or_create_web_policy(db)
+    rec_ip = dns_status.get("recommended_dns_ip") or "192.168.0.111"
+
+    return {
+        "dns_server": dns_status,
+        "sniffer": sniffer_status,
+        "policy_summary": {
+            "sniffer_enabled": bool(policy.sniffer_enabled),
+            "enforce_schedule": bool(policy.enforce_schedule),
+            "custom_blocked_count": len(parse_domain_list(policy.custom_blocked_domains)),
+            "custom_allowed_count": len(parse_domain_list(policy.custom_allowed_domains)),
+        },
+        "setup_guide": {
+            "recommended_dns_ip": dns_status.get("recommended_dns_ip"),
+            "display_dns_ip": rec_ip,
+            "secondary_dns_ip": "1.1.1.1",
+            "steps": [
+                f"Log into your company router admin panel (usually http://192.168.0.1 or http://192.168.1.1).",
+                f"Open DHCP Server / LAN Settings and set Primary DNS Server to {rec_ip} (leave Secondary DNS blank or set to {rec_ip} so devices don't bypass monitoring).",
+                "Save settings and reconnect Wi-Fi/LAN clients (or wait for DHCP lease renewal). Every phone, laptop, and desktop on the network will now appear here automatically without installing software on user devices.",
+                "Optional: If your managed switch supports Port Mirroring (SPAN), mirror the router uplink port to this NETOPS server so passive TLS SNI & HTTP Host capture sees traffic even if a client sets static DNS.",
+            ],
+        },
+    }
+
+
+@router.post("/block-domain")
+def quick_block_domain(
+    payload: DomainRuleRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Add a domain to the company custom blocklist and immediately enforce it on the DNS server."""
+    target = clean_domain(payload.domain)
+    if not target or "." not in target:
+        raise HTTPException(status_code=400, detail="Please enter a valid domain name (e.g. betika.com).")
+
+    policy = get_or_create_web_policy(db)
+    blocked = set(parse_domain_list(policy.custom_blocked_domains))
+    allowed = set(parse_domain_list(policy.custom_allowed_domains))
+
+    blocked.add(target)
+    allowed.discard(target)
+
+    policy.custom_blocked_domains = ", ".join(sorted(blocked))
+    policy.custom_allowed_domains = ", ".join(sorted(allowed))
+    policy.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(policy)
+    invalidate_dns_policy_cache()
+
+    return {
+        "status": "blocked",
+        "domain": target,
+        "custom_blocked_domains": policy.custom_blocked_domains,
+        "custom_allowed_domains": policy.custom_allowed_domains,
+        "message": f"Blocked {target} across the NETOPS DNS policy.",
+    }
+
+
+@router.post("/unblock-domain")
+def quick_unblock_domain(
+    payload: DomainRuleRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Remove a domain from the company custom blocklist."""
+    target = clean_domain(payload.domain)
+    if not target or "." not in target:
+        raise HTTPException(status_code=400, detail="Please enter a valid domain name.")
+
+    policy = get_or_create_web_policy(db)
+    blocked = [d for d in parse_domain_list(policy.custom_blocked_domains) if d != target]
+    policy.custom_blocked_domains = ", ".join(sorted(set(blocked)))
+    policy.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(policy)
+    invalidate_dns_policy_cache()
+
+    return {
+        "status": "unblocked",
+        "domain": target,
+        "custom_blocked_domains": policy.custom_blocked_domains,
+        "message": f"Removed {target} from custom blocklist.",
+    }
 
 
 @router.post("/log", response_model=WebActivityLogResponse)
@@ -200,6 +319,7 @@ class AgentWebSyncPayload(BaseModel):
     hostname: str | None = None
     mac_address: str | None = None
     domains: list[str] = []
+    blocked_domains: list[str] = []
     protocol: str = "AGENT_CACHE"
 
 
@@ -209,8 +329,8 @@ def sync_agent_web_activity(
     db: Session = Depends(get_db),
 ):
     """
-    Endpoint for endpoint agents (Windows/Linux) to report recently browsed sites
-    and DNS cache queries.
+    Endpoint for endpoint agents or the local NETOPS Cloud Sync daemon to report
+    observed DNS / TLS SNI browsing queries and blocked attempts.
     """
     client_ip = (payload.ip_address or "").strip()
     if not client_ip:
@@ -225,6 +345,23 @@ def sync_agent_web_activity(
                 ip_address=client_ip,
                 domain=d,
                 protocol=payload.protocol or "AGENT_CACHE",
+                hostname_hint=payload.hostname,
+                mac_hint=payload.mac_address,
+            )
+            if entry:
+                recorded_count += 1
+
+    for domain in payload.blocked_domains:
+        d = (domain or "").strip()
+        if d and "." in d:
+            entry = record_web_activity(
+                db=db,
+                ip_address=client_ip,
+                domain=d,
+                protocol=payload.protocol or "DNS",
+                action_override="blocked",
+                hostname_hint=payload.hostname,
+                mac_hint=payload.mac_address,
             )
             if entry:
                 recorded_count += 1
@@ -232,8 +369,99 @@ def sync_agent_web_activity(
     return {
         "status": "success",
         "ip_address": client_ip,
-        "domains_received": len(payload.domains),
+        "domains_received": len(payload.domains) + len(payload.blocked_domains),
         "recorded_new_entries": recorded_count,
+    }
+
+
+class SyslogEntry(BaseModel):
+    ip_address: str
+    domain: str
+    protocol: str = "ROUTER_DNS"
+    action: str | None = None
+
+
+class SyslogIngestPayload(BaseModel):
+    lines: list[str] = []
+    entries: list[SyslogEntry] = []
+    default_protocol: str = "ROUTER_DNS"
+
+
+_DNSMASQ_RE = re.compile(
+    r"query\[[A-Z0-9]+\]\s+([A-Za-z0-9._-]+)\s+from\s+(\d{1,3}(?:\.\d{1,3}){3})",
+    re.IGNORECASE,
+)
+_KV_IP_RE = re.compile(
+    r"(?:src(?:_?ip)?|client(?:_?ip)?|from)\s*[=:]\s*\"?(\d{1,3}(?:\.\d{1,3}){3})\"?",
+    re.IGNORECASE,
+)
+_KV_DOMAIN_RE = re.compile(
+    r"(?:domain|host|qname|query|url|sni)\s*[=:]\s*\"?(?:https?://)?([A-Za-z0-9._-]+\.[A-Za-z]{2,})\"?",
+    re.IGNORECASE,
+)
+_GENERIC_IP_RE = re.compile(r"\b((?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3})\b")
+_GENERIC_DOMAIN_RE = re.compile(r"\b([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]{1,63})*\.[a-zA-Z]{2,24})\b")
+
+
+def _parse_router_syslog_line(line: str) -> tuple[str | None, str | None]:
+    """Extract (client_ip, domain) from dnsmasq, OpenWrt, MikroTik, Sophos, or generic router DNS logs."""
+    m = _DNSMASQ_RE.search(line)
+    if m:
+        return m.group(2), m.group(1)
+
+    ip_m = _KV_IP_RE.search(line)
+    dom_m = _KV_DOMAIN_RE.search(line)
+    if ip_m and dom_m:
+        return ip_m.group(1), dom_m.group(1)
+
+    g_ip = _GENERIC_IP_RE.search(line)
+    g_dom = _GENERIC_DOMAIN_RE.search(line)
+    if g_ip and g_dom:
+        return g_ip.group(1), g_dom.group(1)
+    return None, None
+
+
+@router.post("/syslog-ingest")
+def ingest_router_syslog(
+    payload: SyslogIngestPayload,
+    db: Session = Depends(get_db),
+):
+    """
+    Ingest DNS or web proxy logs forwarded from company routers/firewalls
+    (MikroTik, Sophos, pfSense, OpenWrt, dnsmasq) for zero-agent network visibility.
+    """
+    recorded = 0
+    parsed = 0
+
+    for item in payload.entries[:500]:
+        parsed += 1
+        entry = record_web_activity(
+            db=db,
+            ip_address=item.ip_address,
+            domain=item.domain,
+            protocol=item.protocol or payload.default_protocol,
+            action_override=item.action,
+        )
+        if entry:
+            recorded += 1
+
+    for raw_line in payload.lines[:500]:
+        ip_addr, dom = _parse_router_syslog_line(raw_line or "")
+        if ip_addr and dom:
+            parsed += 1
+            entry = record_web_activity(
+                db=db,
+                ip_address=ip_addr,
+                domain=dom,
+                protocol=payload.default_protocol or "ROUTER_DNS",
+            )
+            if entry:
+                recorded += 1
+
+    return {
+        "status": "success",
+        "parsed_count": parsed,
+        "recorded_count": recorded,
     }
 
 
@@ -265,15 +493,52 @@ def trigger_web_activity_scan(
         rip = rdev.get("ip_address")
         rmac = rdev.get("mac_address")
         if rip and rip not in ("127.0.0.1", "0.0.0.0"):
-            d = db.query(Device).filter((Device.ip_address == rip) | (Device.mac_address == rmac)).first()
+            norm_rmac = normalize_mac(rmac)
+            d = None
+            if norm_rmac:
+                d = db.scalars(
+                    select(Device).where(
+                        func.upper(func.replace(func.replace(Device.mac_address, ":", ""), "-", "")) == norm_rmac
+                    )
+                ).first()
+            else:
+                d = db.query(Device).filter(Device.ip_address == rip).first()
             if d:
+                if d.ip_address != rip:
+                    if d.mac_address:
+                        clear_conflicting_device_ip(
+                            db,
+                            ip_address=rip,
+                            keep_mac=d.mac_address,
+                            network_name=d.network_name,
+                            owner_id=d.owner_id,
+                        )
+                    d.ip_address = rip
+                reconciled_h = reconcile_hostname_for_ip(
+                    current_hostname=d.hostname,
+                    incoming_hostname=rdev.get("hostname"),
+                    ip_address=d.ip_address,
+                    device_type=d.device_type,
+                    mac_address=d.mac_address,
+                    fallback_id=d.id,
+                )
+                if reconciled_h:
+                    d.hostname = reconciled_h
+                sync_endpoint_updates_for_device(db, d)
                 d.status = "online"
                 d.last_seen = datetime.now(timezone.utc)
-            else:
+            elif rmac:
+                clear_conflicting_device_ip(db, ip_address=rip, keep_mac=rmac)
                 d = Device(
                     ip_address=rip,
-                    mac_address=rmac,
-                    hostname=rdev.get("hostname") or f"HOST-{rip.replace('.', '-')}",
+                    mac_address=rmac.upper(),
+                    hostname=reconcile_hostname_for_ip(
+                        current_hostname=None,
+                        incoming_hostname=rdev.get("hostname"),
+                        ip_address=rip,
+                        mac_address=rmac,
+                        default_when_empty=True,
+                    ) or build_synthetic_hostname(rip, mac_address=rmac),
                     status="online",
                     last_seen=datetime.now(timezone.utc),
                 )
