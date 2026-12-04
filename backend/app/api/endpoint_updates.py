@@ -25,6 +25,14 @@ from ..schemas.patch_job import (
     TestRemoteConnectionResponse,
 )
 from ..services.event_service import create_event
+from ..services.hostname_utils import (
+    build_synthetic_hostname,
+    clear_conflicting_device_ip,
+    is_synthetic_hostname,
+    normalize_mac,
+    reconcile_hostname_for_ip,
+    same_physical_endpoint,
+)
 from ..services.network_patch_scanner import scan_lan_for_updates
 from ..services.device_credential_store import save_device_credentials
 from ..services.patch_remediation_service import (
@@ -95,11 +103,46 @@ def report_endpoint_update(
             if device_mac == normalized_mac:
                 matched_device = device
                 break
+    if matched_device is not None:
+        if report.ip_address and matched_device.ip_address != report.ip_address:
+            clear_conflicting_device_ip(
+                db,
+                ip_address=report.ip_address,
+                keep_mac=matched_device.mac_address,
+                network_name=matched_device.network_name,
+                owner_id=matched_device.owner_id,
+            )
+            matched_device.ip_address = report.ip_address
+        reconciled_dev_host = reconcile_hostname_for_ip(
+            current_hostname=matched_device.hostname,
+            incoming_hostname=report.hostname,
+            ip_address=matched_device.ip_address or report.ip_address,
+            device_type=matched_device.device_type,
+            mac_address=matched_device.mac_address,
+            fallback_id=matched_device.id,
+        )
+        if reconciled_dev_host:
+            matched_device.hostname = reconciled_dev_host
+
     if matched_device is None and normalized_mac:
+        if report.ip_address:
+            clear_conflicting_device_ip(
+                db,
+                ip_address=report.ip_address,
+                keep_mac=report.mac_address,
+            )
+        initial_host = reconcile_hostname_for_ip(
+            current_hostname=None,
+            incoming_hostname=report.hostname,
+            ip_address=report.ip_address,
+            device_type="computer",
+            mac_address=report.mac_address,
+            default_when_empty=True,
+        )
         matched_device = Device(
             mac_address=report.mac_address,
             ip_address=report.ip_address,
-            hostname=report.hostname,
+            hostname=initial_host or report.hostname,
             vendor=None,
             device_type="computer",
             status="online",
@@ -120,7 +163,7 @@ def report_endpoint_update(
             event_type="device_detected",
             message=(
                 f"Unrecognized endpoint automatically registered: "
-                f"{report.hostname} "
+                f"{matched_device.hostname} "
                 f"({report.ip_address or 'No IP'}) "
                 f"MAC {report.mac_address}. "
                 f"Placed in VLAN 90 quarantine. "
@@ -131,62 +174,90 @@ def report_endpoint_update(
 
 
 
-    # Preserve up_to_date status if a patch remediation job has already completed for this endpoint
+    # Only suppress stale cached agent reports right after an INSTALL_ALL_UPDATES job completes
+    # (within 5 minutes) so genuine new updates discovered later are never hidden, and never let
+    # REBOOT_MACHINE jobs mask real updates.
     effective_status = report.update_status
     effective_pending = report.pending_updates
     effective_security = report.security_updates
 
     if effective_status == "updates_available" or (effective_pending and effective_pending > 0):
-        two_hours_ago = datetime.now(timezone.utc) - timedelta(hours=2)
+        five_mins_ago = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=5)
         completed_jobs = db.scalars(
             select(PatchJob)
             .where(
                 PatchJob.status == "COMPLETED",
+                or_(PatchJob.action.is_(None), PatchJob.action != "REBOOT_MACHINE"),
                 or_(
-                    PatchJob.completed_at >= two_hours_ago,
+                    PatchJob.completed_at >= five_mins_ago,
                     PatchJob.completed_at.is_(None),
-                )
+                ),
             )
             .order_by(PatchJob.completed_at.desc())
         ).all()
         for cj in completed_jobs:
-            cj_mac = (
-                cj.mac_address.replace(":", "").replace("-", "").upper()
-                if cj.mac_address
-                else None
-            )
+            cj_mac = normalize_mac(cj.mac_address)
+            if normalized_mac and cj_mac and cj_mac != normalized_mac:
+                continue
             if (
                 (normalized_mac and cj_mac and cj_mac == normalized_mac)
-                or (report.ip_address and cj.ip_address and cj.ip_address == report.ip_address)
                 or (report.machine_id and cj.machine_id and cj.machine_id == report.machine_id)
-                or (report.hostname and cj.hostname and cj.hostname.lower() == report.hostname.lower())
+                or same_physical_endpoint(
+                    report.mac_address,
+                    cj.mac_address,
+                    ip_a=report.ip_address,
+                    ip_b=cj.ip_address,
+                    host_a=report.hostname,
+                    host_b=cj.hostname,
+                )
             ):
                 effective_status = "up_to_date"
                 effective_pending = 0
                 effective_security = 0
                 break
 
-    # Find existing endpoint record to update in-place, preventing runaway database row growth
+    # Find existing endpoint record to update in-place without cross-MAC collisions
     existing_endpoint = None
-    if report.machine_id:
+    if normalized_mac:
         existing_endpoint = db.scalars(
+            select(EndpointUpdate).where(
+                func.upper(func.replace(func.replace(EndpointUpdate.mac_address, ":", ""), "-", "")) == normalized_mac
+            )
+        ).first()
+    if not existing_endpoint and report.machine_id:
+        cand = db.scalars(
             select(EndpointUpdate).where(EndpointUpdate.machine_id == report.machine_id)
         ).first()
-    if not existing_endpoint and report.mac_address:
-        existing_endpoint = db.scalars(
-            select(EndpointUpdate).where(EndpointUpdate.mac_address == report.mac_address)
-        ).first()
-    if not existing_endpoint and report.hostname:
-        existing_endpoint = db.scalars(
+        if cand is not None:
+            cand_mac = normalize_mac(cand.mac_address)
+            if not (normalized_mac and cand_mac and cand_mac != normalized_mac):
+                existing_endpoint = cand
+    if not existing_endpoint and report.hostname and not is_synthetic_hostname(report.hostname):
+        cand = db.scalars(
             select(EndpointUpdate).where(EndpointUpdate.hostname == report.hostname)
         ).first()
+        if cand is not None:
+            cand_mac = normalize_mac(cand.mac_address)
+            if not (normalized_mac and cand_mac and cand_mac != normalized_mac):
+                existing_endpoint = cand
+
+    effective_ip = report.ip_address or (matched_device.ip_address if matched_device else None)
+    effective_hostname = reconcile_hostname_for_ip(
+        current_hostname=existing_endpoint.hostname if existing_endpoint else (matched_device.hostname if matched_device else None),
+        incoming_hostname=report.hostname,
+        ip_address=effective_ip,
+        device_type=matched_device.device_type if matched_device else None,
+        mac_address=report.mac_address or (matched_device.mac_address if matched_device else None),
+        fallback_id=matched_device.id if matched_device else None,
+        default_when_empty=True,
+    ) or report.hostname
 
     if existing_endpoint:
-        existing_endpoint.hostname = report.hostname
+        existing_endpoint.hostname = effective_hostname
         if report.mac_address:
             existing_endpoint.mac_address = report.mac_address
-        if report.ip_address:
-            existing_endpoint.ip_address = report.ip_address
+        if effective_ip:
+            existing_endpoint.ip_address = effective_ip
         if report.machine_id:
             existing_endpoint.machine_id = report.machine_id
         existing_endpoint.operating_system = report.operating_system
@@ -199,9 +270,9 @@ def report_endpoint_update(
         endpoint_update = existing_endpoint
     else:
         endpoint_update = EndpointUpdate(
-            hostname=report.hostname,
+            hostname=effective_hostname,
             mac_address=report.mac_address,
-            ip_address=report.ip_address,
+            ip_address=effective_ip,
             machine_id=report.machine_id,
             operating_system=report.operating_system,
             os_version=report.os_version,
@@ -330,11 +401,13 @@ def get_endpoint_updates(
 
     devices = list(db.scalars(device_query).all())
 
-    # Filter strictly by IP subnet if requested
+    # Filter strictly by private IP subnet if requested (never let public ISP CIDRs hide endpoints)
     subnets_to_match = []
     if subnet and "/" in subnet:
         try:
-            subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
+            from ..services.discovery import is_private_lan_network
+            if is_private_lan_network(subnet.strip()):
+                subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
         except Exception:
             pass
     if clean_net == "current" and not subnets_to_match:
@@ -388,8 +461,6 @@ def get_endpoint_updates(
             if norm_mac in seen_macs:
                 continue
             seen_macs.add(norm_mac)
-            if norm_ip:
-                seen_ips.add(norm_ip)
             if endpoint.machine_id:
                 seen_machine_ids.add(endpoint.machine_id)
         elif norm_ip:
@@ -430,43 +501,84 @@ def get_endpoint_updates(
     enriched_results = []
 
     try:
-        two_hours_ago = datetime.now(timezone.utc) - timedelta(hours=2)
         completed_jobs = db.scalars(
             select(PatchJob).where(
                 PatchJob.status == "COMPLETED",
-                or_(
-                    PatchJob.completed_at >= two_hours_ago,
-                    PatchJob.completed_at.is_(None),
-                )
-            ).order_by(PatchJob.completed_at.desc())
+                or_(PatchJob.action.is_(None), PatchJob.action != "REBOOT_MACHINE"),
+            ).order_by(PatchJob.completed_at.desc(), PatchJob.id.desc())
         ).all()
-        comp_job_device_ids = {j.device_id for j in completed_jobs if isinstance(j, PatchJob) and j.device_id}
-        comp_job_macs = {j.mac_address.replace(":", "").replace("-", "").upper() for j in completed_jobs if isinstance(j, PatchJob) and j.mac_address}
-        comp_job_hosts = {j.hostname.lower() for j in completed_jobs if isinstance(j, PatchJob) and j.hostname}
-        comp_job_ips = {j.ip_address for j in completed_jobs if isinstance(j, PatchJob) and j.ip_address}
+        # Track the newest completion timestamp per machine so an older completed job
+        # does not mask genuinely newer real agent telemetry while still protecting updated machines.
+        # Keep IP/hostname maps strictly for MAC-less jobs to prevent cross-MAC collisions after DHCP changes.
+        comp_job_latest_by_dev: dict[int, datetime | None] = {}
+        comp_job_latest_by_mac: dict[str, datetime | None] = {}
+        comp_job_latest_by_host: dict[str, datetime | None] = {}
+        comp_job_latest_by_ip: dict[str, datetime | None] = {}
+        for j in completed_jobs:
+            if not isinstance(j, PatchJob):
+                continue
+            ct = j.completed_at
+            if ct is not None and ct.tzinfo is None:
+                ct = ct.replace(tzinfo=timezone.utc)
+            if j.device_id and j.device_id not in comp_job_latest_by_dev:
+                comp_job_latest_by_dev[j.device_id] = ct
+            j_mac = normalize_mac(j.mac_address)
+            if j_mac:
+                if j_mac not in comp_job_latest_by_mac:
+                    comp_job_latest_by_mac[j_mac] = ct
+            else:
+                if j.hostname and not is_synthetic_hostname(j.hostname):
+                    h = j.hostname.strip().lower()
+                    if h not in comp_job_latest_by_host:
+                        comp_job_latest_by_host[h] = ct
+                if j.ip_address and j.ip_address not in comp_job_latest_by_ip:
+                    comp_job_latest_by_ip[j.ip_address] = ct
     except Exception:
-        comp_job_device_ids = set()
-        comp_job_macs = set()
-        comp_job_hosts = set()
-        comp_job_ips = set()
+        comp_job_latest_by_dev = {}
+        comp_job_latest_by_mac = {}
+        comp_job_latest_by_host = {}
+        comp_job_latest_by_ip = {}
+
+    def _has_superseding_completed_job(dev_obj, ep_mac, ep_host, ep_ip, ep_last_checked) -> bool:
+        matched_times = []
+        if dev_obj and dev_obj.id in comp_job_latest_by_dev:
+            matched_times.append(comp_job_latest_by_dev[dev_obj.id])
+        if ep_mac and ep_mac in comp_job_latest_by_mac:
+            matched_times.append(comp_job_latest_by_mac[ep_mac])
+        if ep_host and not is_synthetic_hostname(ep_host) and ep_host.strip().lower() in comp_job_latest_by_host:
+            matched_times.append(comp_job_latest_by_host[ep_host.strip().lower()])
+        if ep_ip and ep_ip in comp_job_latest_by_ip:
+            matched_times.append(comp_job_latest_by_ip[ep_ip])
+        if dev_obj and dev_obj.hostname and not is_synthetic_hostname(dev_obj.hostname) and dev_obj.hostname.strip().lower() in comp_job_latest_by_host:
+            matched_times.append(comp_job_latest_by_host[dev_obj.hostname.strip().lower()])
+        if dev_obj and dev_obj.ip_address and dev_obj.ip_address in comp_job_latest_by_ip:
+            matched_times.append(comp_job_latest_by_ip[dev_obj.ip_address])
+        if not matched_times:
+            return False
+        if ep_last_checked is None:
+            return True
+        lc_utc = ep_last_checked if ep_last_checked.tzinfo else ep_last_checked.replace(tzinfo=timezone.utc)
+        for ct in matched_times:
+            if ct is None or ct >= (lc_utc - timedelta(seconds=60)):
+                return True
+        return False
 
     for endpoint in results:
-        endpoint_mac = (
-            endpoint.mac_address
-            .replace(":", "")
-            .replace("-", "")
-            .upper()
-            if endpoint.mac_address
-            else None
-        )
+        endpoint_mac = normalize_mac(endpoint.mac_address)
 
         device = None
-        if endpoint_mac and endpoint_mac in devices_by_mac:
-            device = devices_by_mac[endpoint_mac]
-        elif endpoint.ip_address and endpoint.ip_address in devices_by_ip:
-            device = devices_by_ip[endpoint.ip_address]
-        elif endpoint.hostname and endpoint.hostname.strip().lower() in devices_by_host:
-            device = devices_by_host[endpoint.hostname.strip().lower()]
+        if endpoint_mac:
+            # Strict MAC match: never link an EndpointUpdate from one physical MAC to a different MAC via IP/hostname
+            device = devices_by_mac.get(endpoint_mac)
+        else:
+            if endpoint.ip_address and endpoint.ip_address in devices_by_ip:
+                device = devices_by_ip[endpoint.ip_address]
+            elif (
+                endpoint.hostname
+                and not is_synthetic_hostname(endpoint.hostname)
+                and endpoint.hostname.strip().lower() in devices_by_host
+            ):
+                device = devices_by_host[endpoint.hostname.strip().lower()]
 
         if current_user and not is_admin and device is None:
             continue
@@ -497,29 +609,40 @@ def get_endpoint_updates(
             if device is None or device not in devices:
                 continue
 
+        # Prefer the authoritative live IP from Device over potentially stale EndpointUpdate.ip_address
+        effective_ip = (device.ip_address if device and device.ip_address else None) or endpoint.ip_address
+
         # If subnets are to be matched, ensure IP falls strictly within the scoped subnet
         if subnets_to_match:
-            ep_ip = endpoint.ip_address or (device.ip_address if device else None)
-            if not ep_ip:
+            if not effective_ip:
                 continue
             try:
-                ip_obj = ipaddress.ip_address(ep_ip)
+                ip_obj = ipaddress.ip_address(effective_ip)
                 if not any(ip_obj in s for s in subnets_to_match):
                     continue
             except Exception:
                 continue
 
-        has_completed_job = (
-            (device and device.id in comp_job_device_ids)
-            or (endpoint_mac and endpoint_mac in comp_job_macs)
-            or (endpoint.hostname and endpoint.hostname.strip().lower() in comp_job_hosts)
-            or (endpoint.ip_address and endpoint.ip_address in comp_job_ips)
-            or (device and device.hostname and device.hostname.strip().lower() in comp_job_hosts)
-            or (device and device.ip_address and device.ip_address in comp_job_ips)
+        effective_hostname = reconcile_hostname_for_ip(
+            current_hostname=endpoint.hostname,
+            incoming_hostname=device.hostname if device else None,
+            ip_address=effective_ip,
+            device_type=device.device_type if device else None,
+            mac_address=endpoint.mac_address or (device.mac_address if device else None),
+            fallback_id=device.id if device else endpoint.id,
+            default_when_empty=True,
+        ) or endpoint.hostname
+
+        has_completed_job = _has_superseding_completed_job(
+            device,
+            endpoint_mac,
+            effective_hostname,
+            effective_ip,
+            endpoint.last_checked,
         )
         is_non_computer = (
             (device and device.device_type and device.device_type.lower() in ("phone", "mobile", "tablet", "iot", "printer", "camera", "access_point", "router", "switch", "media_player"))
-            or (endpoint.hostname and any(kw in endpoint.hostname.lower() for kw in ("phone", "android", "iphone", "ipad", "galaxy", "tecno", "infinix", "redmi", "oppo", "vivo", "camera", "printer", "tv")))
+            or (effective_hostname and any(kw in effective_hostname.lower() for kw in ("phone", "android", "iphone", "ipad", "galaxy", "tecno", "infinix", "redmi", "oppo", "vivo", "camera", "printer", "tv")))
             or (device and device.hostname and any(kw in device.hostname.lower() for kw in ("phone", "android", "iphone", "ipad", "galaxy", "tecno", "infinix", "redmi", "oppo", "vivo", "camera", "printer", "tv")))
         )
 
@@ -536,9 +659,9 @@ def get_endpoint_updates(
         wh_info = get_device_working_hours_info(
             db=db,
             device_id=device.id if device else None,
-            hostname=endpoint.hostname,
+            hostname=effective_hostname,
             mac_address=endpoint.mac_address,
-            ip_address=endpoint.ip_address or (device.ip_address if device else None),
+            ip_address=effective_ip,
             policy=policy,
             dev=device,
         )
@@ -546,9 +669,9 @@ def get_endpoint_updates(
         enriched_results.append(
             {
                 "id": endpoint.id,
-                "hostname": endpoint.hostname,
+                "hostname": effective_hostname,
                 "mac_address": endpoint.mac_address,
-                "ip_address": endpoint.ip_address or (device.ip_address if device else None),
+                "ip_address": effective_ip,
                 "machine_id": endpoint.machine_id,
                 "operating_system": endpoint.operating_system,
                 "os_version": endpoint.os_version,
@@ -574,10 +697,15 @@ def get_endpoint_updates(
         )
 
     # Ensure all online devices are represented in Endpoint Updates
-    seen_macs_in_enriched = {
-        (e.get("mac_address") or "").replace(":", "").replace("-", "").upper()
+    seen_device_ids_in_enriched = {
+        e.get("device_id")
         for e in enriched_results
-        if e.get("mac_address")
+        if e.get("device_id") is not None
+    }
+    seen_macs_in_enriched = {
+        normalize_mac(e.get("mac_address"))
+        for e in enriched_results
+        if normalize_mac(e.get("mac_address"))
     }
     seen_ips_in_enriched = {
         e.get("ip_address")
@@ -588,27 +716,47 @@ def get_endpoint_updates(
     for device in devices:
         if not device.ip_address and not device.mac_address:
             continue
-        dev_mac = (device.mac_address or "").replace(":", "").replace("-", "").upper()
-        if (dev_mac and dev_mac in seen_macs_in_enriched) or (device.ip_address and device.ip_address in seen_ips_in_enriched):
+        dev_mac = normalize_mac(device.mac_address)
+        if device.id in seen_device_ids_in_enriched:
             continue
+        if dev_mac and dev_mac in seen_macs_in_enriched:
+            continue
+        if not dev_mac and device.ip_address and device.ip_address in seen_ips_in_enriched:
+            continue
+
+        dev_effective_hostname = reconcile_hostname_for_ip(
+            current_hostname=device.hostname,
+            incoming_hostname=None,
+            ip_address=device.ip_address,
+            device_type=device.device_type,
+            mac_address=device.mac_address,
+            fallback_id=device.id,
+            default_when_empty=True,
+        ) or build_synthetic_hostname(
+            device.ip_address,
+            device_type=device.device_type,
+            mac_address=device.mac_address,
+            fallback_id=device.id,
+        )
 
         wh_info = get_device_working_hours_info(
             db=db,
             device_id=device.id,
-            hostname=device.hostname,
+            hostname=dev_effective_hostname,
             mac_address=device.mac_address,
             ip_address=device.ip_address,
         )
 
-        dev_has_job = (
-            (device.id in comp_job_device_ids)
-            or (dev_mac and dev_mac in comp_job_macs)
-            or (device.hostname and device.hostname.strip().lower() in comp_job_hosts)
-            or (device.ip_address and device.ip_address in comp_job_ips)
+        dev_has_job = _has_superseding_completed_job(
+            device,
+            dev_mac,
+            dev_effective_hostname,
+            device.ip_address,
+            getattr(device, "last_update_check", None),
         )
         is_dev_non_comp = (
             getattr(device, "device_type", None) in ("phone", "mobile", "tablet", "iot", "printer", "camera", "access_point", "router", "switch", "media_player")
-            or any(kw in (device.hostname or "").lower() for kw in ("phone", "android", "iphone", "ipad", "galaxy", "tecno", "infinix", "redmi", "oppo", "vivo", "camera", "printer", "tv"))
+            or any(kw in (dev_effective_hostname or "").lower() for kw in ("phone", "android", "iphone", "ipad", "galaxy", "tecno", "infinix", "redmi", "oppo", "vivo", "camera", "printer", "tv"))
         )
 
         pend = getattr(device, "pending_updates", 0) or 0
@@ -628,7 +776,7 @@ def get_endpoint_updates(
 
         enriched_results.append({
             "id": f"dev-{device.id}",
-            "hostname": device.hostname or f"HOST-{device.ip_address or device.id}",
+            "hostname": dev_effective_hostname,
             "mac_address": device.mac_address,
             "ip_address": device.ip_address,
             "machine_id": dev_mac or f"lan-{device.id}",

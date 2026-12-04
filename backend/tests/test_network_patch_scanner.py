@@ -269,3 +269,190 @@ def test_assess_and_record_device_updates_preserves_up_to_date_device():
     assert laptop.update_status == "up_to_date"
     assert laptop.pending_updates == 0
 
+
+def test_assess_does_not_overwrite_up_to_date_endpoint_with_fake_three_updates():
+    """Clicking Scan LAN Updates hours/days after updating must NOT reset up_to_date (0) back to fake 3 updates."""
+    db = MagicMock()
+    laptop = Device(
+        id=668,
+        ip_address="192.168.0.109",
+        mac_address="A4:4E:31:AD:0E:28",
+        hostname="HOST-192-168-0-104",
+        status="online",
+        device_type="computer",
+    )
+    existing_ep = EndpointUpdate(
+        id=10634,
+        hostname="HOST-192-168-0-104",
+        mac_address="A4:4E:31:AD:0E:28",
+        ip_address="192.168.0.109",
+        operating_system="Windows",
+        os_version="11/10",
+        architecture="AMD64",
+        update_status="up_to_date",
+        pending_updates=0,
+        last_checked=datetime.now(timezone.utc),
+    )
+    mock_scalars = MagicMock()
+    mock_scalars.all.return_value = [existing_ep]
+    mock_scalars.first.return_value = None  # No recent PatchJob
+    db.scalars.return_value = mock_scalars
+
+    res = assess_and_record_device_updates(
+        device=laptop,
+        db=db,
+        local_ip="192.168.0.111",
+        local_mac="B4:B6:86:8A:69:02",
+    )
+    assert res["update_status"] == "up_to_date"
+    assert res["pending_updates"] == 0
+    assert existing_ep.update_status == "up_to_date"
+    assert existing_ep.pending_updates == 0
+
+
+def test_check_local_updates_filters_small_held_back_count():
+    """Even 1-10 held-back apt packages must be filtered via apt-get -s upgrade so 0 installable reports up_to_date."""
+    apt_list_res = MagicMock()
+    apt_list_res.returncode = 0
+    apt_list_res.stdout = (
+        "Listing...\n"
+        "pkg1/kali 1.2 amd64 [upgradable from: 1.1]\n"
+        "pkg2/kali 2.0 amd64 [upgradable from: 1.9]\n"
+        "pkg3/kali 3.0 amd64 [upgradable from: 2.8]\n"
+    )
+    apt_sim_res = MagicMock()
+    apt_sim_res.returncode = 0
+    apt_sim_res.stdout = (
+        "Reading package lists...\n"
+        "The following packages have been kept back:\n"
+        "  pkg1 pkg2 pkg3\n"
+        "0 upgraded, 0 newly installed, 0 to remove and 3 not upgraded.\n"
+    )
+    with patch(
+        "backend.app.services.network_patch_scanner.subprocess.run",
+        side_effect=[apt_list_res, apt_sim_res],
+    ):
+        info = check_local_updates()
+        assert info["update_status"] == "up_to_date"
+        assert info["pending_updates"] == 0
+
+
+def test_winrm_update_marks_failed_on_access_denied_instead_of_completed():
+    """A WinRM update hitting E_ACCESSDENIED must be marked FAILED, never COMPLETED."""
+    import sys
+    import types
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from backend.app.database import Base
+    from backend.app.models.patch_job import PatchJob
+    from backend.app.services.patch_remediation_service import _run_remote_winrm_update
+
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=eng)
+    Session = sessionmaker(bind=eng)
+    db = Session()
+    try:
+        job = PatchJob(
+            hostname="WIN-PC",
+            ip_address="192.168.0.109",
+            mac_address="A4:4E:31:AD:0E:28",
+            operating_system="Windows",
+            action="INSTALL_ALL_UPDATES",
+            status="PENDING",
+        )
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+
+        fake_res = MagicMock()
+        fake_res.status_code = 0
+        fake_res.std_out = b"WINRM_CONNECT_OK: Connected to Windows Host\nFOUND_COUNT: 1\nINSTALL_RESULT: \n"
+        fake_res.std_err = b"Access is denied. (Exception from HRESULT: 0x80070005 (E_ACCESSDENIED))"
+
+        fake_session = MagicMock()
+        fake_session.run_ps.return_value = fake_res
+        fake_winrm = types.SimpleNamespace(Session=MagicMock(return_value=fake_session))
+
+        with patch.dict(sys.modules, {"winrm": fake_winrm}):
+            _run_remote_winrm_update(db, job, "192.168.0.109", "Admin", "secret", 5985)
+
+        db.refresh(job)
+        assert job.status == "FAILED"
+        assert job.error_message
+    finally:
+        db.close()
+        Base.metadata.drop_all(bind=eng)
+
+
+def test_winrm_update_marks_completed_when_system_task_installs_successfully():
+    """A WinRM SYSTEM scheduled task that confirms FINAL_STATUS: INSTALLED_OK and REMAINING_COUNT: 0 marks COMPLETED."""
+    import sys
+    import types
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from backend.app.database import Base
+    from backend.app.models.patch_job import PatchJob
+    from backend.app.services.patch_remediation_service import _run_remote_winrm_update
+
+    eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(bind=eng)
+    Session = sessionmaker(bind=eng)
+    db = Session()
+    try:
+        ep = EndpointUpdate(
+            hostname="WIN-PC",
+            ip_address="192.168.0.109",
+            mac_address="A4:4E:31:AD:0E:28",
+            operating_system="Windows",
+            os_version="11",
+            architecture="AMD64",
+            update_status="updates_available",
+            pending_updates=1,
+            last_checked=datetime.now(timezone.utc),
+        )
+        job = PatchJob(
+            hostname="WIN-PC",
+            ip_address="192.168.0.109",
+            mac_address="A4:4E:31:AD:0E:28",
+            operating_system="Windows",
+            action="INSTALL_ALL_UPDATES",
+            status="PENDING",
+        )
+        db.add_all([ep, job])
+        db.commit()
+        db.refresh(job)
+
+        fake_res = MagicMock()
+        fake_res.status_code = 0
+        fake_res.std_out = (
+            b"WINRM_CONNECT_OK: Connected to Windows Host\n"
+            b"FOUND_COUNT: 1\n"
+            b"UPDATE_ITEM: Security Intelligence Update for Microsoft Defender - KB2267602\n"
+            b"DOWNLOAD_RESULT: 2\n"
+            b"INSTALL_RESULT: 2\n"
+            b"REBOOT_REQUIRED: False\n"
+            b"REMAINING_COUNT: 0\n"
+            b"FINAL_STATUS: INSTALLED_OK\n"
+        )
+        fake_res.std_err = b""
+
+        fake_session = MagicMock()
+        fake_session.run_ps.return_value = fake_res
+        fake_winrm = types.SimpleNamespace(Session=MagicMock(return_value=fake_session))
+
+        with patch.dict(sys.modules, {"winrm": fake_winrm}):
+            _run_remote_winrm_update(db, job, "192.168.0.109", "Admin", "secret", 5985)
+
+        db.refresh(job)
+        db.refresh(ep)
+        assert job.status == "COMPLETED"
+        assert job.progress_percent == 100
+        assert ep.update_status == "up_to_date"
+        assert ep.pending_updates == 0
+    finally:
+        db.close()
+        Base.metadata.drop_all(bind=eng)
+
+

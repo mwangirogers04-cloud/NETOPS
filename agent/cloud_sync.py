@@ -43,6 +43,10 @@ from backend.app.services.discovery import (
     detect_local_subnets,
     discover_devices,
 )
+from backend.app.services.hostname_utils import (
+    build_synthetic_hostname,
+    reconcile_hostname_for_ip,
+)
 from backend.app.services.l2_quarantine import (
     quarantine_device_l2,
     restore_device_l2,
@@ -73,26 +77,45 @@ logger = logging.getLogger("netops-cloud-sync")
 
 
 def get_active_interfaces():
-    """Detect available physical LAN / WLAN interfaces on this host."""
+    """Dynamically detect available physical private LAN / WLAN interfaces on this host."""
+    try:
+        subnets_info = detect_local_subnets()
+        detected = [
+            item["interface"]
+            for item in subnets_info.get("interfaces", [])
+            if item.get("interface") and not item.get("is_virtual")
+        ]
+        if detected:
+            # Preserve order while deduplicating
+            return list(dict.fromkeys(detected))
+    except Exception:
+        pass
     interfaces = []
-    for iface in ("wlan0", "eth0", "lan0", "enp0s3"):
-        if os.path.exists(f"/sys/class/net/{iface}"):
+    if os.path.isdir("/sys/class/net"):
+        for iface in sorted(os.listdir("/sys/class/net")):
+            if iface == "lo" or iface.startswith(("docker", "br-", "veth", "virbr", "tun", "tap", "wg", "tailscale", "ppp")):
+                continue
             interfaces.append(iface)
     return interfaces or ["wlan0", "eth0"]
 
 
-def sweep_local_interfaces():
-    """Discover active devices on all local interfaces."""
+def sweep_local_interfaces(target_interface: str | None = None, target_network: str | None = None):
+    """Discover active devices on all local private LAN/WLAN interfaces."""
     subnets_info = detect_local_subnets()
     all_devices = []
     seen_macs = set()
 
-    for iface in get_active_interfaces():
-        net = "192.168.0.0/24"
-        for if_info in subnets_info.get("interfaces", []):
-            if if_info.get("interface") == iface and if_info.get("network"):
-                net = if_info["network"]
-                break
+    ifaces = get_active_interfaces()
+    if target_interface and target_interface != "all" and target_interface in ifaces:
+        ifaces = [target_interface]
+
+    for iface in ifaces:
+        net = target_network or subnets_info.get("default_network") or "192.168.0.0/24"
+        if not target_network:
+            for if_info in subnets_info.get("interfaces", []):
+                if if_info.get("interface") == iface and if_info.get("network"):
+                    net = if_info["network"]
+                    break
 
         try:
             devs = discover_devices(net, interface=iface)
@@ -112,12 +135,15 @@ def sweep_local_interfaces():
                         mac_address=mac,
                     )
 
-                # Assign friendly phone hostname if detected as phone
-                if d.get("device_type") == "phone":
-                    ip = d.get("ip_address") or ""
-                    clean_ip = ip.replace(".", "-") if ip else mac[-8:].replace(":", "-")
-                    if not d.get("hostname") or d["hostname"].startswith("LAN-HOST-"):
-                        d["hostname"] = f"Phone-{clean_ip}"
+                # Reconcile hostname with discovered IP (syncing synthetic HOST-/Phone- names, preserving real names)
+                d["hostname"] = reconcile_hostname_for_ip(
+                    current_hostname=None,
+                    incoming_hostname=d.get("hostname"),
+                    ip_address=d.get("ip_address"),
+                    device_type=d.get("device_type"),
+                    mac_address=mac,
+                    default_when_empty=(d.get("device_type") == "phone"),
+                )
 
                 all_devices.append(d)
         except Exception as exc:
@@ -126,11 +152,94 @@ def sweep_local_interfaces():
     return all_devices
 
 
+def _merge_quick_and_cached_devices(
+    cached_devices: list[dict],
+    quick_devs: list[dict],
+    truly_failed_ips: set[str],
+) -> list[dict]:
+    """
+    Merge deep-swept cached devices with rapid kernel neighbor entries without mutating
+    the cache in place, ensuring synthetic HOST-/Phone- hostnames always match the
+    latest active IP and preventing stale IP collisions across different MACs.
+    """
+    mac_map: dict[str, dict] = {}
+    quick_ip_owner: dict[str, str] = {}
+    for qd in quick_devs:
+        q_mac = (qd.get("mac_address") or "").upper()
+        q_ip = (qd.get("ip_address") or "").strip()
+        if q_mac and q_ip:
+            quick_ip_owner[q_ip] = q_mac
+
+    for d in cached_devices:
+        mac = (d.get("mac_address") or "").upper()
+        ip = (d.get("ip_address") or "").strip()
+        if not mac or ip in truly_failed_ips:
+            continue
+        # If another MAC now owns this IP in the live kernel table, do not propagate stale IP
+        if ip and ip in quick_ip_owner and quick_ip_owner[ip] != mac:
+            continue
+        entry = dict(d)
+        entry["mac_address"] = mac
+        entry["hostname"] = reconcile_hostname_for_ip(
+            current_hostname=entry.get("hostname"),
+            incoming_hostname=None,
+            ip_address=entry.get("ip_address"),
+            device_type=entry.get("device_type"),
+            mac_address=mac,
+            default_when_empty=False,
+        )
+        mac_map[mac] = entry
+
+    for qd in quick_devs:
+        mac = (qd.get("mac_address") or "").upper()
+        if not mac:
+            continue
+        new_ip = (qd.get("ip_address") or "").strip() or None
+        if mac not in mac_map:
+            entry = dict(qd)
+            entry["mac_address"] = mac
+            entry["hostname"] = reconcile_hostname_for_ip(
+                current_hostname=None,
+                incoming_hostname=entry.get("hostname"),
+                ip_address=new_ip,
+                device_type=entry.get("device_type"),
+                mac_address=mac,
+                default_when_empty=True,
+            )
+            mac_map[mac] = entry
+        else:
+            entry = mac_map[mac]
+            entry["status"] = "online"
+            effective_ip = new_ip or entry.get("ip_address")
+            entry["ip_address"] = effective_ip
+            if qd.get("network_interface"):
+                entry["network_interface"] = qd["network_interface"]
+                entry["interface"] = qd["network_interface"]
+            entry["hostname"] = reconcile_hostname_for_ip(
+                current_hostname=entry.get("hostname"),
+                incoming_hostname=qd.get("hostname"),
+                ip_address=effective_ip,
+                device_type=entry.get("device_type"),
+                mac_address=mac,
+                default_when_empty=False,
+            )
+
+    return list(mac_map.values())
+
+
 def _get_quick_kernel_devices() -> list[dict]:
     """Fast extraction of active LAN devices from kernel neighbor table and ARP cache (< 5ms)."""
-    devices = []
-    seen = set()
-    # 1. ip neigh
+    state_priority = {
+        "PERMANENT": 4,
+        "REACHABLE": 3,
+        "DELAY": 2,
+        "PROBE": 2,
+        "STALE": 1,
+    }
+    by_mac: dict[str, tuple[int, dict]] = {}
+
+    # 1. ip neigh — prioritize active states (REACHABLE/PERMANENT) over STALE entries
+    # so a MAC whose DHCP IP changed never sticks to its old STALE IP.
     try:
         res = subprocess.run(
             ["ip", "-4", "neigh", "show"],
@@ -145,21 +254,37 @@ def _get_quick_kernel_devices() -> list[dict]:
                 state = parts[-1].upper() if len(parts) > parts.index("lladdr") + 1 else ""
                 if state in ("FAILED", "INCOMPLETE"):
                     continue
+                prio = state_priority.get(state, 1)
                 ip = parts[0]
                 mac = parts[parts.index("lladdr") + 1].upper()
                 iface = parts[parts.index("dev") + 1]
-                if mac and len(mac) == 17 and mac not in seen and is_valid_quarantine_ip(ip):
-                    seen.add(mac)
-                    devices.append({
-                        "ip_address": ip,
-                        "mac_address": mac,
-                        "hostname": f"HOST-{ip.replace('.', '-')}",
-                        "network_interface": iface,
-                        "interface": iface,
-                        "status": "online",
-                    })
+                if mac and len(mac) == 17 and is_valid_quarantine_ip(ip):
+                    existing = by_mac.get(mac)
+                    if existing is None or prio > existing[0]:
+                        by_mac[mac] = (
+                            prio,
+                            {
+                                "ip_address": ip,
+                                "mac_address": mac,
+                                "hostname": build_synthetic_hostname(ip, mac_address=mac),
+                                "network_interface": iface,
+                                "interface": iface,
+                                "status": "online",
+                            },
+                        )
     except Exception:
         pass
+
+    # Deduplicate by IP across MACs (if an IP moved from one MAC to another, keep highest priority)
+    best_by_ip: dict[str, tuple[int, str]] = {}
+    for mac, (prio, dev) in by_mac.items():
+        ip = dev["ip_address"]
+        prev = best_by_ip.get(ip)
+        if prev is None or prio > prev[0]:
+            best_by_ip[ip] = (prio, mac)
+    winning_macs = {mac for _, mac in best_by_ip.values()}
+    devices = [dev for mac, (_, dev) in by_mac.items() if mac in winning_macs]
+    seen = set(winning_macs)
 
     # 2. /proc/net/arp fallback
     if not devices and os.path.exists("/proc/net/arp"):
@@ -175,7 +300,7 @@ def _get_quick_kernel_devices() -> list[dict]:
                         devices.append({
                             "ip_address": ip,
                             "mac_address": mac,
-                            "hostname": f"HOST-{ip.replace('.', '-')}",
+                            "hostname": build_synthetic_hostname(ip, mac_address=mac),
                             "network_interface": iface,
                             "interface": iface,
                             "status": "online",
@@ -387,15 +512,39 @@ def _background_discovery_sweep(interval: float = 45.0):
         time.sleep(interval)
 
 
-def sync_to_cloud(server_url: str, devices: list, token: str | None = None, network_name: str = "Home Network") -> bool:
-    """Send live discovered devices to NETOPS cloud endpoint and enforce Layer 2 states rapidly."""
+def sync_to_cloud(
+    server_url: str,
+    devices: list,
+    token: str | None = None,
+    network_name: str = "Home Network",
+    scan_request_id: str | None = None,
+) -> bool:
+    """Send live discovered devices to NETOPS cloud endpoint and enforce policies rapidly."""
     global _locally_quarantined_ips, _enforcement_initialized
     endpoint = f"{server_url.rstrip('/')}/discovery/agent-sync"
+    subnets_info = detect_local_subnets()
+    detected_network = subnets_info.get("default_network") or "192.168.0.0/24"
+    effective_site = network_name
+    if not effective_site or effective_site == "Home Network":
+        if subnets_info.get("active_ssid") and not detected_network.startswith("192.168.0."):
+            effective_site = f"Wi-Fi ({subnets_info['active_ssid']})"
+        elif not detected_network.startswith("192.168.0."):
+            effective_site = f"Network ({detected_network})"
+
+    host_name = socket.gethostname() or platform.node() or "netops-host"
+    agent_id = f"sync-{host_name}"
     payload = {
-        "network": "192.168.0.0/24",
+        "network": detected_network,
         "interface": "all",
-        "network_name": network_name,
+        "network_name": effective_site,
         "devices": devices,
+        "agent_id": agent_id,
+        "hostname": host_name,
+        "os_name": f"{platform.system()} {platform.release()}",
+        "interfaces": [i for i in subnets_info.get("interfaces", []) if not i.get("is_virtual")],
+        "default_gateway": subnets_info.get("default_gateway"),
+        "active_ssid": subnets_info.get("active_ssid"),
+        "scan_request_id": scan_request_id,
     }
     data = json.dumps(payload).encode("utf-8")
     headers = {
@@ -574,6 +723,40 @@ def sync_to_cloud(server_url: str, devices: list, token: str | None = None, netw
                     daemon=True,
                     name="RebootWorker",
                 ).start()
+
+            # 5. Handle on-demand Scan triggers from the NETOPS browser UI
+            scan_commands = body.get("scan_commands", [])
+            if scan_commands:
+                def _run_ondemand_scan(cmd):
+                    global _cached_devices
+                    try:
+                        logger.info(
+                            f"[⚡ ON-DEMAND SCAN] Triggered from web console: "
+                            f"network={cmd.get('network')} iface={cmd.get('interface')}"
+                        )
+                        fresh_devs = sweep_local_interfaces(
+                            target_interface=cmd.get("interface"),
+                            target_network=cmd.get("network"),
+                        )
+                        with _devices_lock:
+                            _cached_devices = fresh_devs
+                        sync_to_cloud(
+                            server_url,
+                            fresh_devs,
+                            token=token,
+                            network_name=cmd.get("network_name") or effective_site,
+                            scan_request_id=cmd.get("scan_request_id"),
+                        )
+                    except Exception as scan_exc:
+                        logger.warning(f"[OnDemandScan] Error: {scan_exc}")
+
+                for sc in scan_commands:
+                    threading.Thread(
+                        target=_run_ondemand_scan,
+                        args=(sc,),
+                        daemon=True,
+                        name="OnDemandScanWorker",
+                    ).start()
 
             return True
     except urllib.error.HTTPError as err:
@@ -789,19 +972,11 @@ def run_sync_loop(server_url: str, interval: float = 2.0, token: str | None = No
             truly_failed_ips = failed_ips - valid_ips
 
             with _devices_lock:
-                mac_map = {}
-                for d in _cached_devices:
-                    if d.get("mac_address") and d.get("ip_address") not in truly_failed_ips:
-                        mac_map[d["mac_address"]] = d
-                for qd in quick_devs:
-                    mac = qd.get("mac_address")
-                    if mac:
-                        if mac not in mac_map:
-                            mac_map[mac] = qd
-                        else:
-                            mac_map[mac]["status"] = "online"
-                            mac_map[mac]["ip_address"] = qd.get("ip_address") or mac_map[mac].get("ip_address")
-                devs_to_send = list(mac_map.values())
+                devs_to_send = _merge_quick_and_cached_devices(
+                    _cached_devices,
+                    quick_devs,
+                    truly_failed_ips,
+                )
                 # Enrich with local database approval / authorization states
                 local_db_devs = _get_local_db_devices()
                 for dev in devs_to_send:

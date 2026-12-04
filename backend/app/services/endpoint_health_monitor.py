@@ -14,6 +14,12 @@ from .sophos_enforcement import is_sophos_configured, sophos_allow_device
 from .l2_quarantine import restore_device_l2, is_protected, get_all_protected_macs, _is_cloud_host, is_target_quarantined
 from .network_enforcement import enforce_device_access
 from .vlan_policy import get_vlan_for_device_type, is_type_and_vlan_matching
+from .hostname_utils import (
+    clear_conflicting_device_ip,
+    is_synthetic_hostname,
+    reconcile_hostname_for_ip,
+    sync_endpoint_updates_for_device,
+)
 
 
 STALE_AFTER_MINUTES = 15
@@ -106,7 +112,7 @@ def reconcile_dual_interface_devices(devices_list: list[Device], online_devices:
         if not isinstance(d, Device) or not d.hostname:
             continue
         h_clean = d.hostname.strip().lower()
-        if h_clean in ("unknown", "computer", "phone", "device", "kali", "localhost") or h_clean.startswith("lan-device-") or h_clean.startswith("host-"):
+        if h_clean in ("unknown", "computer", "phone", "device", "kali", "localhost") or is_synthetic_hostname(d.hostname):
             continue
         devices_by_host.setdefault(h_clean, []).append(d)
 
@@ -437,7 +443,25 @@ def _run_endpoint_health_cycle_sync():
                                         or any(k in (d.hostname or "").lower() for k in ("router", "gateway", "kali", "sophos", "mikrotik", "cisco"))
                                     )
                                     if is_infra_or_host:
+                                        clear_conflicting_device_ip(
+                                            db,
+                                            ip_address=new_ip,
+                                            keep_mac=d.mac_address,
+                                            network_name=d.network_name,
+                                            owner_id=d.owner_id,
+                                        )
                                         d.ip_address = new_ip
+                                        reconciled_h = reconcile_hostname_for_ip(
+                                            current_hostname=d.hostname,
+                                            incoming_hostname=None,
+                                            ip_address=new_ip,
+                                            device_type=d.device_type,
+                                            mac_address=d.mac_address,
+                                            fallback_id=d.id,
+                                        )
+                                        if reconciled_h is not None:
+                                            d.hostname = reconciled_h
+                                        sync_endpoint_updates_for_device(db, d)
                                         d.approval_status = "approved"
                                         d.enforcement_status = "allowed"
                                         d.internet_access_authorized = True
@@ -461,7 +485,25 @@ def _run_endpoint_health_cycle_sync():
                                             restore_device_l2(new_ip, d.mac_address, burst=3)
                                         except Exception:
                                             pass
+                                        clear_conflicting_device_ip(
+                                            db,
+                                            ip_address=new_ip,
+                                            keep_mac=d.mac_address,
+                                            network_name=d.network_name,
+                                            owner_id=d.owner_id,
+                                        )
                                         d.ip_address = new_ip
+                                        reconciled_h = reconcile_hostname_for_ip(
+                                            current_hostname=d.hostname,
+                                            incoming_hostname=None,
+                                            ip_address=new_ip,
+                                            device_type=d.device_type,
+                                            mac_address=d.mac_address,
+                                            fallback_id=d.id,
+                                        )
+                                        if reconciled_h is not None:
+                                            d.hostname = reconciled_h
+                                        sync_endpoint_updates_for_device(db, d)
                                         d.approval_status = "approved"
                                         d.enforcement_status = "allowed"
                                         d.internet_access_authorized = True
@@ -487,7 +529,25 @@ def _run_endpoint_health_cycle_sync():
                                         except Exception as exc:
                                             print(f"[MONITOR] Error releasing old IP {old_ip}: {exc}")
 
+                                        clear_conflicting_device_ip(
+                                            db,
+                                            ip_address=new_ip,
+                                            keep_mac=d.mac_address,
+                                            network_name=d.network_name,
+                                            owner_id=d.owner_id,
+                                        )
                                         d.ip_address = new_ip
+                                        reconciled_h = reconcile_hostname_for_ip(
+                                            current_hostname=d.hostname,
+                                            incoming_hostname=None,
+                                            ip_address=new_ip,
+                                            device_type=d.device_type,
+                                            mac_address=d.mac_address,
+                                            fallback_id=d.id,
+                                        )
+                                        if reconciled_h is not None:
+                                            d.hostname = reconciled_h
+                                        sync_endpoint_updates_for_device(db, d)
                                         d.approval_status = "pending" if d.approval_status != "rejected" else "rejected"
                                         d.internet_access_authorized = False
                                         d.vlan_id = 90
@@ -517,7 +577,37 @@ def _run_endpoint_health_cycle_sync():
                                             device_id=d.id,
                                         )
                             elif new_ip and not old_ip:
+                                clear_conflicting_device_ip(
+                                    db,
+                                    ip_address=new_ip,
+                                    keep_mac=d.mac_address,
+                                    network_name=d.network_name,
+                                    owner_id=d.owner_id,
+                                )
                                 d.ip_address = new_ip
+                                reconciled_h = reconcile_hostname_for_ip(
+                                    current_hostname=d.hostname,
+                                    incoming_hostname=None,
+                                    ip_address=new_ip,
+                                    device_type=d.device_type,
+                                    mac_address=d.mac_address,
+                                    fallback_id=d.id,
+                                )
+                                if reconciled_h is not None:
+                                    d.hostname = reconciled_h
+                                sync_endpoint_updates_for_device(db, d)
+                            elif d.ip_address:
+                                reconciled_h = reconcile_hostname_for_ip(
+                                    current_hostname=d.hostname,
+                                    incoming_hostname=None,
+                                    ip_address=d.ip_address,
+                                    device_type=d.device_type,
+                                    mac_address=d.mac_address,
+                                    fallback_id=d.id,
+                                )
+                                if reconciled_h is not None and reconciled_h != d.hostname:
+                                    d.hostname = reconciled_h
+                                    sync_endpoint_updates_for_device(db, d)
 
                             if live_info.get("interface"):
                                 d.network_interface = live_info["interface"]
@@ -636,11 +726,13 @@ def _run_endpoint_health_cycle_sync():
                 rep_ip = report.ip_address.strip() if getattr(report, "ip_address", None) else None
                 rep_host = report.hostname.strip().lower() if getattr(report, "hostname", None) else None
 
-                is_device_online = bool(
-                    (rep_mac and rep_mac in online_macs)
-                    or (rep_ip and rep_ip in online_ips)
-                    or (rep_host and rep_host in online_hosts)
-                )
+                if rep_mac:
+                    is_device_online = rep_mac in online_macs
+                else:
+                    is_device_online = bool(
+                        (rep_ip and rep_ip in online_ips)
+                        or (rep_host and rep_host in online_hosts)
+                    )
 
                 # An endpoint is never stale while its physical machine is online on the LAN
                 is_stale = (last_checked < cutoff) and not is_device_online

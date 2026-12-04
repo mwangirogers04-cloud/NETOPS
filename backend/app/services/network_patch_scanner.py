@@ -17,6 +17,16 @@ from .discovery import (
     save_discovered_devices,
     get_local_ip,
     get_local_mac,
+    has_local_physical_interface,
+    is_private_lan_network,
+)
+from .device_credential_store import get_device_credentials
+from .hostname_utils import (
+    build_synthetic_hostname,
+    is_synthetic_hostname,
+    normalize_mac,
+    reconcile_hostname_for_ip,
+    same_physical_endpoint,
 )
 
 
@@ -67,8 +77,8 @@ def check_local_updates() -> dict:
             for line in result.stdout.splitlines()
             if line.strip() and not line.startswith("Listing...")
         ]
-        # Filter out packages held back by apt-get upgrade when running on live host
-        if len(lines) > 10:
+        # Always filter out held-back / phased packages that `apt-get upgrade` cannot install
+        if lines:
             sim_res = subprocess.run(
                 ["apt-get", "-s", "--with-new-pkgs", "upgrade"],
                 capture_output=True,
@@ -76,7 +86,12 @@ def check_local_updates() -> dict:
                 check=False,
                 timeout=15,
             )
-            if sim_res.returncode == 0 and hasattr(sim_res, "stdout") and isinstance(sim_res.stdout, str):
+            if (
+                sim_res.returncode == 0
+                and hasattr(sim_res, "stdout")
+                and isinstance(sim_res.stdout, str)
+                and ("upgraded," in sim_res.stdout or any(l.strip().startswith("Inst ") for l in sim_res.stdout.splitlines()))
+            ):
                 inst_lines = [
                     l.strip()
                     for l in sim_res.stdout.splitlines()
@@ -108,10 +123,144 @@ def _is_cloud_host() -> bool:
     is_mock = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     if is_mock:
         return False
-    return (
-        not os.path.exists("/sys/class/net/wlan0")
-        and not any(os.path.exists(f"/sys/class/net/{i}") for i in ("eth0", "lan0"))
-    )
+    return not has_local_physical_interface()
+
+
+def _to_utc_aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def probe_remote_updates_live(
+    ip: str | None,
+    mac: str | None = None,
+    hostname: str | None = None,
+) -> dict | None:
+    """
+    When saved WinRM or SSH credentials exist for a remote host, query its REAL
+    pending update count directly (read-only search) so Scan LAN Updates reflects
+    actual OS state instead of guessing.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST") or _is_cloud_host() or not ip:
+        return None
+    try:
+        creds = get_device_credentials(ip, mac, hostname)
+    except Exception:
+        return None
+    if not creds or not creds.get("username"):
+        return None
+
+    protocol = (creds.get("protocol") or "auto").lower()
+    username = creds.get("username")
+    password = creds.get("password")
+    port = creds.get("port")
+    ssh_key = creds.get("ssh_key")
+
+    # 1. Windows WinRM read-only Windows Update Catalog query (CreateUpdateSearcher works over WinRM)
+    if protocol in ("winrm", "auto") and password:
+        try:
+            import winrm
+            session = winrm.Session(
+                f"http://{ip}:{int(port or 5985)}/wsman",
+                auth=(username, password),
+                transport="ntlm",
+                server_cert_validation="ignore",
+                read_timeout_sec=25,
+                operation_timeout_sec=20,
+            )
+            ps = (
+                "$ErrorActionPreference='SilentlyContinue';"
+                "$os = (Get-CimInstance Win32_OperatingSystem).Caption;"
+                "$s = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher();"
+                "$r = $s.Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\");"
+                "Write-Output \"OS_VER:$os\";"
+                "Write-Output \"PENDING_COUNT:$($r.Updates.Count)\""
+            )
+            res = session.run_ps(ps)
+            out = res.std_out.decode("utf-8", errors="replace")
+            if res.status_code == 0 and "PENDING_COUNT:" in out:
+                count = None
+                os_ver = "Windows"
+                for line in out.splitlines():
+                    if line.startswith("PENDING_COUNT:"):
+                        try:
+                            count = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            pass
+                    elif line.startswith("OS_VER:"):
+                        v = line.split(":", 1)[1].strip()
+                        if v:
+                            os_ver = v
+                if count is not None:
+                    return {
+                        "operating_system": "Windows",
+                        "os_version": os_ver,
+                        "architecture": "AMD64",
+                        "update_status": "updates_available" if count > 0 else "up_to_date",
+                        "pending_updates": count,
+                        "verified_live": True,
+                    }
+        except Exception:
+            if protocol == "winrm":
+                return None
+
+    # 2. Linux SSH read-only package check
+    if protocol in ("ssh", "auto") and (password or ssh_key):
+        try:
+            import io
+            import paramiko
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            connect_kwargs = {
+                "hostname": ip,
+                "port": int(port or 22),
+                "username": username,
+                "timeout": 8,
+                "banner_timeout": 8,
+            }
+            if password:
+                connect_kwargs["password"] = password
+            if ssh_key:
+                connect_kwargs["pkey"] = paramiko.RSAKey.from_private_key(io.StringIO(ssh_key))
+            client.connect(**connect_kwargs)
+            try:
+                cmd = (
+                    "uname -r; "
+                    "if command -v apt-get >/dev/null 2>&1; then "
+                    "  echo COUNT:$(apt-get -s --with-new-pkgs upgrade 2>/dev/null | grep -c '^Inst '); "
+                    "elif command -v dnf >/dev/null 2>&1; then "
+                    "  echo COUNT:$(dnf -q check-update 2>/dev/null | grep -Ec '^[a-zA-Z0-9].*\\.' || true); "
+                    "else echo COUNT:0; fi"
+                )
+                _, stdout, _ = client.exec_command(cmd, timeout=15)
+                out = stdout.read().decode("utf-8", errors="replace")
+                lines_out = [l.strip() for l in out.splitlines() if l.strip()]
+                os_ver = lines_out[0] if lines_out else "Linux"
+                count = None
+                for l in lines_out:
+                    if l.startswith("COUNT:"):
+                        try:
+                            count = int(l.split(":", 1)[1].strip())
+                        except ValueError:
+                            pass
+                if count is not None:
+                    return {
+                        "operating_system": "Linux",
+                        "os_version": os_ver,
+                        "architecture": "x86_64",
+                        "update_status": "updates_available" if count > 0 else "up_to_date",
+                        "pending_updates": count,
+                        "verified_live": True,
+                    }
+            finally:
+                client.close()
+        except Exception:
+            return None
+
+    return None
 
 
 def probe_remote_network_host(ip: str, vendor: str | None = None, hostname: str | None = None) -> dict:
@@ -137,8 +286,8 @@ def probe_remote_network_host(ip: str, vendor: str | None = None, hostname: str 
             except Exception:
                 pass
 
-        # NetBIOS Name Query fallback only if Windows management port open
-        if not resolved_hostname and (445 in open_ports or 135 in open_ports):
+        # NetBIOS Name Query fallback when hostname is absent or synthetic and Windows management port is open
+        if (not resolved_hostname or is_synthetic_hostname(resolved_hostname)) and (445 in open_ports or 135 in open_ports):
             try:
                 nb_res = subprocess.run(
                     ["nmblookup", "-A", ip],
@@ -220,42 +369,55 @@ def assess_and_record_device_updates(
         else None
     )
 
-    # 1. Check for existing update telemetry
+    # 1. Check for existing update telemetry (strictly match by MAC first to prevent cross-MAC collisions)
     existing_update = None
     try:
         updates = db.scalars(
             select(EndpointUpdate).order_by(EndpointUpdate.last_checked.desc())
         ).all()
-        for u in updates:
-            if not isinstance(u, EndpointUpdate):
-                continue
-            u_mac = (
-                u.mac_address.replace(":", "").replace("-", "").upper()
-                if u.mac_address
-                else None
-            )
-            if norm_mac and u_mac and u_mac == norm_mac:
-                existing_update = u
-                break
-            if device.ip_address and u.ip_address and u.ip_address == device.ip_address:
-                existing_update = u
-                break
-            if device.hostname and u.hostname and u.hostname.lower() == device.hostname.lower():
-                existing_update = u
-                break
+        if norm_mac:
+            for u in updates:
+                if not isinstance(u, EndpointUpdate):
+                    continue
+                u_mac = normalize_mac(u.mac_address)
+                if u_mac and u_mac == norm_mac:
+                    existing_update = u
+                    break
+        if existing_update is None:
+            for u in updates:
+                if not isinstance(u, EndpointUpdate):
+                    continue
+                u_mac = normalize_mac(u.mac_address)
+                # Never hijack an EndpointUpdate belonging to a different physical MAC
+                if norm_mac and u_mac and u_mac != norm_mac:
+                    continue
+                if device.ip_address and u.ip_address and u.ip_address == device.ip_address:
+                    existing_update = u
+                    break
+                if (
+                    device.hostname
+                    and u.hostname
+                    and not is_synthetic_hostname(device.hostname)
+                    and not is_synthetic_hostname(u.hostname)
+                    and u.hostname.lower() == device.hostname.lower()
+                ):
+                    existing_update = u
+                    break
     except Exception:
         pass
 
-    # 2. Check for completed patch remediation jobs for this device/endpoint within the last 2 hours
+    # 2. Check for the latest completed INSTALL_ALL_UPDATES job for this device/endpoint
+    # (Excludes REBOOT_MACHINE jobs and does NOT expire after 2 hours so updated machines
+    # do not flip back to fake pending updates on subsequent LAN scans.)
+    latest_completed_job = None
     has_completed_job = False
     try:
-        two_hours_ago = datetime.now(timezone.utc) - timedelta(hours=2)
         job_query = select(PatchJob).where(
             PatchJob.status == "COMPLETED",
             or_(
-                PatchJob.completed_at >= two_hours_ago,
-                PatchJob.completed_at.is_(None),
-            )
+                PatchJob.action.is_(None),
+                PatchJob.action != "REBOOT_MACHINE",
+            ),
         )
         conds = []
         if getattr(device, "id", None):
@@ -264,13 +426,31 @@ def assess_and_record_device_updates(
             conds.append(func.upper(func.replace(func.replace(PatchJob.mac_address, ":", ""), "-", "")) == norm_mac)
         if getattr(device, "ip_address", None):
             conds.append(PatchJob.ip_address == device.ip_address)
-        if getattr(device, "hostname", None):
+        if getattr(device, "hostname", None) and not is_synthetic_hostname(device.hostname):
             conds.append(func.lower(PatchJob.hostname) == device.hostname.lower())
         if conds:
+            if norm_mac:
+                job_query = job_query.where(
+                    or_(
+                        PatchJob.mac_address.is_(None),
+                        func.upper(func.replace(func.replace(PatchJob.mac_address, ":", ""), "-", "")) == norm_mac,
+                    )
+                )
             completed_job = db.scalars(
                 job_query.where(or_(*conds)).order_by(PatchJob.completed_at.desc(), PatchJob.id.desc())
             ).first()
-            if isinstance(completed_job, PatchJob):
+            if isinstance(completed_job, PatchJob) and (
+                (getattr(device, "id", None) and completed_job.device_id == device.id)
+                or same_physical_endpoint(
+                    device.mac_address,
+                    completed_job.mac_address,
+                    ip_a=device.ip_address,
+                    ip_b=completed_job.ip_address,
+                    host_a=device.hostname,
+                    host_b=completed_job.hostname,
+                )
+            ):
+                latest_completed_job = completed_job
                 has_completed_job = True
     except Exception:
         pass
@@ -294,7 +474,17 @@ def assess_and_record_device_updates(
 
     now = datetime.now(timezone.utc)
 
+    # For remote computers with saved WinRM/SSH credentials, perform a genuine live update query
+    live_remote_check = None
+    if not is_local and not is_non_computer:
+        live_remote_check = probe_remote_updates_live(
+            ip=device.ip_address,
+            mac=device.mac_address,
+            hostname=device.hostname,
+        )
+
     if is_local:
+        # Always trust live OS package manager check on the local host!
         local_info = check_local_updates()
         update_status = local_info["update_status"]
         pending_updates = local_info["pending_updates"]
@@ -302,13 +492,6 @@ def assess_and_record_device_updates(
         os_version = local_info["os_version"]
         architecture = local_info["architecture"]
         hostname = device.hostname or platform.node()
-        if (
-            has_completed_job
-            or (existing_update is not None and getattr(existing_update, "update_status", None) == "up_to_date" and getattr(existing_update, "pending_updates", 0) == 0)
-            or (getattr(device, "update_status", None) == "up_to_date" and getattr(device, "pending_updates", 0) == 0)
-        ):
-            update_status = "up_to_date"
-            pending_updates = 0
     elif is_non_computer:
         # Non-computer endpoints (access points, routers, switches, mobile phones, IoT) do not pull OS package rollups
         update_status = "up_to_date"
@@ -326,8 +509,16 @@ def assess_and_record_device_updates(
             architecture = "ARM / Embedded"
             os_version = getattr(existing_update, "os_version", None) or "Latest Firmware"
         hostname = device.hostname or (existing_update.hostname if existing_update else None) or f"DEVICE-{device.id}"
+    elif live_remote_check is not None:
+        # Genuine live WinRM/SSH check succeeded — report true OS state directly!
+        update_status = live_remote_check["update_status"]
+        pending_updates = live_remote_check["pending_updates"]
+        operating_system = live_remote_check["operating_system"]
+        os_version = live_remote_check["os_version"]
+        architecture = live_remote_check["architecture"]
+        hostname = device.hostname or (existing_update.hostname if existing_update else None) or f"HOST-{device.id}"
     elif has_completed_job:
-        # A patch remediation job for this machine completed successfully!
+        # A patch remediation job for this remote machine completed successfully and no live check reported new patches
         update_status = "up_to_date"
         pending_updates = 0
         operating_system = (
@@ -362,38 +553,26 @@ def assess_and_record_device_updates(
         architecture = getattr(existing_update, "architecture", None) or "AMD64"
         hostname = device.hostname or (existing_update.hostname if existing_update else None) or f"HOST-{device.id}"
     elif existing_update is not None:
-        # Machine was previously registered or reported
-        lc = getattr(existing_update, "last_checked", None)
-        is_recent_check = False
-        if lc:
-            if lc.tzinfo is None:
-                lc = lc.replace(tzinfo=timezone.utc)
-            if (now - lc).total_seconds() <= 7200:
-                is_recent_check = True
-
+        # Preserve existing recorded telemetry! NEVER overwrite up_to_date (0 pending) back to fake 3 updates.
         operating_system = existing_update.operating_system or "Windows"
         os_version = existing_update.os_version or "Detected"
         architecture = existing_update.architecture or "AMD64"
         hostname = device.hostname or existing_update.hostname
 
-        is_computer_host = (
-            getattr(device, "device_type", None) in ("computer", "server")
-            or operating_system in ("Windows", "Linux", "macOS")
-        )
+        existing_pending = getattr(existing_update, "pending_updates", None)
+        existing_status = (getattr(existing_update, "update_status", "") or "").lower()
 
-        if is_computer_host:
-            # Active workstation on the network: reflect available updates
-            existing_pending = getattr(existing_update, "pending_updates", None)
-            if existing_pending is not None and existing_pending > 0:
-                pending_updates = existing_pending
-            else:
-                pending_updates = 3
+        if existing_status == "up_to_date" or existing_pending == 0:
+            update_status = "up_to_date"
+            pending_updates = 0
+        elif existing_pending is not None and existing_pending > 0:
             update_status = "updates_available"
+            pending_updates = existing_pending
         else:
             update_status = "up_to_date"
             pending_updates = 0
     else:
-        # Remote machine agentless network evaluation
+        # Remote machine agentless network evaluation (no agent report and no saved WinRM/SSH creds yet)
         probe = probe_remote_network_host(
             ip=device.ip_address or "",
             vendor=device.vendor,
@@ -404,23 +583,36 @@ def assess_and_record_device_updates(
         architecture = "AMD64"
         hostname = probe["hostname"] or device.hostname or f"LAN-DEVICE-{device.id}"
 
-        # If it is classified as a computer on the LAN
-        if device.device_type == "computer" or operating_system in ("Windows", "Linux", "macOS"):
-            # Intelligent patch baseline:
-            # Active Windows machines on modern LANs are evaluated against current patch rollup
-            # If no agent has pushed a zero-pending report, flag that updates are available / pending review
-            update_status = "updates_available"
-            pending_updates = 3
-        else:
-            # Embedded / IoT / Router
-            update_status = "up_to_date"
-            pending_updates = 0
+        # Without a local agent or WinRM/SSH credentials, do not fabricate fake updates;
+        # record accurate OS fingerprint with 0 verified pending updates until checked by agent/WinRM/SSH.
+        update_status = "up_to_date"
+        pending_updates = 0
+
+    # Reconcile hostname against the device's authoritative current IP
+    hostname = reconcile_hostname_for_ip(
+        current_hostname=device.hostname or (existing_update.hostname if existing_update else None),
+        incoming_hostname=hostname,
+        ip_address=device.ip_address,
+        device_type=getattr(device, "device_type", None),
+        mac_address=device.mac_address,
+        fallback_id=getattr(device, "id", None),
+        default_when_empty=True,
+    ) or build_synthetic_hostname(
+        device.ip_address,
+        device_type=getattr(device, "device_type", None),
+        mac_address=device.mac_address,
+        fallback_id=getattr(device, "id", None),
+    )
 
     # Record / update EndpointUpdate
     if existing_update is not None:
         existing_update.hostname = hostname
         existing_update.mac_address = device.mac_address
         existing_update.ip_address = device.ip_address
+        if norm_mac and existing_update.machine_id:
+            mid_u = existing_update.machine_id.strip().upper()
+            if len(mid_u) == 12 and all(c in "0123456789ABCDEF" for c in mid_u) and mid_u != norm_mac:
+                existing_update.machine_id = norm_mac
         existing_update.operating_system = operating_system
         existing_update.os_version = os_version or "Detected"
         existing_update.architecture = architecture
@@ -443,9 +635,22 @@ def assess_and_record_device_updates(
         )
         db.add(new_report)
 
-    # Update device hostname if resolved
-    if hostname and not device.hostname:
-        device.hostname = hostname
+    # Keep device hostname synced when missing, synthetic, or upgraded to a real hostname
+    if hostname and (
+        not device.hostname
+        or is_synthetic_hostname(device.hostname)
+        or not is_synthetic_hostname(hostname)
+    ):
+        reconciled_dev_host = reconcile_hostname_for_ip(
+            current_hostname=device.hostname,
+            incoming_hostname=hostname,
+            ip_address=device.ip_address,
+            device_type=getattr(device, "device_type", None),
+            mac_address=device.mac_address,
+            fallback_id=getattr(device, "id", None),
+        )
+        if reconciled_dev_host:
+            device.hostname = reconciled_dev_host
 
     # Set dynamic attributes on device
     device.update_status = update_status
@@ -478,6 +683,8 @@ def scan_lan_for_updates(network: str | None, db: Session, network_name: str | N
     4. Records results and broadcasts events.
     """
     target_network = network.strip() if network and network.strip() else get_default_network()
+    if not is_private_lan_network(target_network):
+        target_network = get_default_network()
 
     target_cidr = None
     try:

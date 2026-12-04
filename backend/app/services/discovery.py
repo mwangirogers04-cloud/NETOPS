@@ -28,6 +28,44 @@ from .endpoint_health_monitor import (
     get_local_active_connection,
     reconcile_dual_interface_devices,
 )
+from .hostname_utils import (
+    clear_conflicting_device_ip,
+    reconcile_hostname_for_ip,
+    sync_endpoint_updates_for_device,
+)
+
+
+RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+VIRTUAL_OR_VPN_IFACE_PREFIXES = (
+    "lo",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "vmnet",
+    "vboxnet",
+    "cni",
+    "flannel",
+    "cali",
+    "tun",
+    "tap",
+    "wg",
+    "tailscale",
+    "zt",
+    "utun",
+    "ppp",
+    "wwan",
+    "rmnet",
+    "ccmni",
+    "dummy",
+    "sit",
+    "gre",
+)
 
 
 def is_valid_ip_address(ip_address: str | None) -> bool:
@@ -39,6 +77,52 @@ def is_valid_ip_address(ip_address: str | None) -> bool:
         return True
     except ValueError:
         return False
+
+
+def is_private_lan_ip(ip_address: str | None) -> bool:
+    """Return True strictly for RFC 1918 private IPv4 LAN addresses (excludes public/ISP, CGNAT, loopback, link-local)."""
+    if not ip_address or not isinstance(ip_address, str):
+        return False
+    try:
+        obj = ipaddress.ip_address(ip_address.strip())
+        if obj.version != 4:
+            return False
+        return any(obj in net for net in RFC1918_NETWORKS)
+    except ValueError:
+        return False
+
+
+def is_private_lan_network(network: str | None) -> bool:
+    """Return True strictly for RFC 1918 private IPv4 CIDR ranges (10/8, 172.16/12, 192.168/16)."""
+    if not network or not isinstance(network, str) or "/" not in network:
+        return False
+    try:
+        net = ipaddress.ip_network(network.strip(), strict=False)
+        if net.version != 4 or net.prefixlen < 8:
+            return False
+        return any(net.subnet_of(block) for block in RFC1918_NETWORKS)
+    except ValueError:
+        return False
+
+
+def is_virtual_or_vpn_interface(interface: str | None) -> bool:
+    if not interface:
+        return True
+    name = interface.strip().lower()
+    return name == "lo" or name.startswith(VIRTUAL_OR_VPN_IFACE_PREFIXES)
+
+
+def has_local_physical_interface() -> bool:
+    """Return True if this host has at least one non-virtual physical network adapter."""
+    if not os.path.isdir("/sys/class/net"):
+        return False
+    try:
+        for iface in os.listdir("/sys/class/net"):
+            if not is_virtual_or_vpn_interface(iface):
+                return True
+    except Exception:
+        pass
+    return False
 
 DISCOVERY_INTERFACE = "eth0"
 
@@ -658,26 +742,34 @@ def get_arp_scan_devices(network: str | None = None, interface: str | None = Non
 
 def detect_local_subnets(client_ip: str | None = None) -> dict:
     """
-    Detect local IPv4 subnets across wired (LAN) and wireless (WLAN/Wi-Fi) network interfaces.
+    Detect local private RFC 1918 IPv4 subnets across wired (LAN) and wireless (WLAN/Wi-Fi) interfaces.
     Identifies the active default gateway interface and returns detected interfaces with medium metadata.
-    Accepts an optional client_ip from the browsing client/device to auto-detect and prioritize the
-    client machine's network (e.g. 192.168.88.0/24 when accessed from 192.168.88.100).
+    Accepts an optional client_ip from the browsing client/device:
+      - If client_ip is a genuine private LAN IP (10/8, 172.16/12, 192.168/16), prioritizes that LAN subnet.
+      - If client_ip is a public ISP / CGNAT IP (e.g. 102.0.19.252 from a remote browser), records it as
+        client_public_ip / is_remote_client=True and NEVER treats it as a scannable LAN subnet.
     """
     detected = []
     default_iface = None
     default_gw = None
     default_src = None
 
-    # Parse and validate optional client IP
+    # Parse and validate optional client IP (strictly RFC 1918 private LAN only!)
     clean_client_ip = None
     client_net_str = None
+    client_public_ip = None
+    is_remote_client = False
     if client_ip and isinstance(client_ip, str):
         candidate_ip = client_ip.strip()
         try:
             parsed_c = ipaddress.ip_address(candidate_ip)
-            if not parsed_c.is_loopback and not parsed_c.is_unspecified:
+            if is_private_lan_ip(candidate_ip):
                 clean_client_ip = candidate_ip
                 client_net_str = str(ipaddress.ip_network(f"{candidate_ip}/24", strict=False))
+            elif not parsed_c.is_loopback and not parsed_c.is_unspecified and not parsed_c.is_link_local:
+                # Public / ISP / CGNAT address from a remote browser — never scan as LAN
+                client_public_ip = candidate_ip
+                is_remote_client = True
         except Exception:
             clean_client_ip = None
             client_net_str = None
@@ -700,15 +792,15 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
                     gw = parts[parts.index("via") + 1]
                     dev = parts[parts.index("dev") + 1]
                     src = parts[parts.index("src") + 1] if "src" in parts else None
-                    if not default_iface:
+                    if not default_iface and not is_virtual_or_vpn_interface(dev):
                         default_iface = dev
-                        default_gw = gw
-                        default_src = src
+                        default_gw = gw if is_private_lan_ip(gw) else None
+                        default_src = src if is_private_lan_ip(src) else None
                     break
         except Exception:
             pass
 
-        # 2. Enumerate all global IPv4 addresses
+        # 2. Enumerate all global IPv4 addresses (strictly private RFC 1918 LAN/WLAN subnets only)
         try:
             cmd = ["ip", "-4", "-o", "addr", "show", "scope", "global"]
             res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=2)
@@ -717,7 +809,11 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
                 if len(parts) >= 4:
                     iface = parts[1]
                     cidr = parts[3]
-                    is_virtual = iface.startswith(("docker", "br-", "veth", "virbr"))
+                    ip_only = cidr.split("/")[0]
+                    # Strictly exclude ISP / public / CGNAT / link-local addresses from LAN discovery
+                    if not is_private_lan_ip(ip_only):
+                        continue
+                    is_virtual = is_virtual_or_vpn_interface(iface)
                     wireless = is_wireless_interface(iface)
                     medium = "virtual" if is_virtual else ("wireless" if wireless else "wired")
                     ssid = get_wireless_ssid(iface) if wireless else None
@@ -729,7 +825,8 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
                         label = f"Wired LAN ({iface})"
                     try:
                         net = ipaddress.ip_interface(cidr).network
-                        ip_only = cidr.split("/")[0]
+                        if not is_private_lan_network(str(net)):
+                            continue
 
                         is_primary = False
                         if default_src and ip_only == default_src:
@@ -755,16 +852,16 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
         except Exception as exc:
             print(f"[DISCOVERY] Error detecting local subnets: {exc}")
 
-    # If client network was detected from client_ip, check if it matches an existing interface
+    # If client network was detected from a PRIVATE client_ip, check if it matches an existing interface
     client_matched = False
-    if client_net_str:
+    if client_net_str and is_private_lan_network(client_net_str):
         for d in detected:
             if d.get("network") == client_net_str and not d.get("is_virtual"):
                 d["is_default"] = True
                 client_matched = True
                 break
-        # If client machine is on a network not directly bound to the server interfaces
-        # (e.g. host is bridged/containerized/NAT or client connects via routed network 192.168.88.x)
+        # If client machine is on a private network not directly bound to the server interfaces
+        # (e.g. host is bridged/containerized/NAT or client connects via routed private LAN 192.168.88.x)
         if not client_matched:
             detected.insert(0, {
                 "interface": default_iface or "eth0",
@@ -782,7 +879,7 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
             })
             client_matched = True
 
-    # Fallback only when absolutely no interfaces were found (e.g., bare test environment)
+    # Fallback only when absolutely no private interfaces were found (e.g., cloud container or bare test env)
     if not detected:
         fb_net = client_net_str or "192.168.0.0/24"
         fb_ip = clean_client_ip or "192.168.0.1"
@@ -805,7 +902,7 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
     default_sub = None
     active_ssid = None
 
-    # Priority 1: Connected client network (if detected from client_ip)
+    # Priority 1: Connected private client network (if detected from private client_ip)
     if client_net_str and client_matched:
         default_sub = client_net_str
         for d in detected:
@@ -853,6 +950,8 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
         "active_ssid": active_ssid,
         "client_ip": clean_client_ip,
         "client_network": client_net_str,
+        "client_public_ip": client_public_ip,
+        "is_remote_client": is_remote_client,
         "interfaces": detected,
     }
 
@@ -960,6 +1059,12 @@ def discover_devices(network: str, interface: str | None = None):
     if parsed_network.version != 4:
         raise ValueError(
             "Only IPv4 network ranges are supported for discovery."
+        )
+
+    if not is_private_lan_network(str(parsed_network)):
+        raise ValueError(
+            f"Refusing to scan public/ISP network '{parsed_network}'. "
+            "Only private LAN IPv4 ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) are allowed."
         )
 
     network = str(parsed_network)
@@ -1266,7 +1371,12 @@ def discover_devices(network: str, interface: str | None = None):
         pass
 
     # Ensure the local host interface IP/MAC is present when scanning
-    host_ifaces = [specific_iface] if specific_iface else ["eth0", "wlan0"]
+    if specific_iface:
+        host_ifaces = [specific_iface]
+    elif os.path.isdir("/sys/class/net"):
+        host_ifaces = [i for i in os.listdir("/sys/class/net") if not is_virtual_or_vpn_interface(i)]
+    else:
+        host_ifaces = ["eth0", "wlan0"]
     for h_iface in host_ifaces:
         if h_iface and os.path.exists(f"/sys/class/net/{h_iface}"):
             h_ip = get_local_ip(h_iface)
@@ -1341,8 +1451,7 @@ def save_discovered_devices(
     is_mock_env = str(type(db)).startswith("<class 'unittest.mock") or bool(os.environ.get("PYTEST_CURRENT_TEST"))
     is_cloud_host = (
         not is_mock_env
-        and not os.path.exists("/sys/class/net/wlan0")
-        and not any(os.path.exists(f"/sys/class/net/{i}") for i in ("eth0", "lan0"))
+        and not has_local_physical_interface()
     )
 
     # Do not mark devices offline if:
@@ -1511,31 +1620,25 @@ def save_discovered_devices(
             elif not existing_device.network_name:
                 existing_device.network_name = "Home Network"
 
-        hostname = discovered.get("hostname")
+        incoming_hostname = discovered.get("hostname")
         vendor = discovered.get("vendor")
+        effective_ip = ip_address or (existing_device.ip_address if existing_device else None)
 
         # -----------------------------------------------------
         # Enrich information from existing database record
         # -----------------------------------------------------
 
-        if existing_device:
-            if not hostname:
-                old_ip = existing_device.ip_address
-                new_ip = discovered.get("ip_address")
-                is_fallback_name = (
-                    existing_device.hostname
-                    and (
-                        existing_device.hostname.startswith("HOST-")
-                        or existing_device.hostname.startswith("Phone-")
-                        or existing_device.hostname.startswith("LAN-HOST-")
-                    )
-                )
-                if is_fallback_name and new_ip and old_ip != new_ip:
-                    prefix = "Phone-" if existing_device.hostname.startswith("Phone-") else "HOST-"
-                    hostname = f"{prefix}{new_ip.replace('.', '-')}"
-                else:
-                    hostname = existing_device.hostname
+        hostname = reconcile_hostname_for_ip(
+            current_hostname=existing_device.hostname if existing_device else None,
+            incoming_hostname=incoming_hostname,
+            ip_address=effective_ip,
+            device_type=discovered.get("device_type") or (existing_device.device_type if existing_device else None),
+            mac_address=mac_address,
+            fallback_id=existing_device.id if existing_device else None,
+            default_when_empty=False,
+        )
 
+        if existing_device:
             if not vendor or vendor.lower() in ("unknown", "lan device"):
                 vendor = resolve_mac_vendor(mac_address) or existing_device.vendor if existing_device else resolve_mac_vendor(mac_address)
 
@@ -1555,9 +1658,15 @@ def save_discovered_devices(
             )
 
         if detected_type == "phone":
-            if not hostname or hostname.startswith("LAN-HOST-") or hostname.startswith("HOST-"):
-                clean_ip_str = ip_address.replace(".", "-") if ip_address else (mac_address.replace(":", "-")[-8:] if mac_address else "device")
-                hostname = f"Phone-{clean_ip_str}"
+            hostname = reconcile_hostname_for_ip(
+                current_hostname=existing_device.hostname if existing_device else None,
+                incoming_hostname=incoming_hostname,
+                ip_address=effective_ip,
+                device_type="phone",
+                mac_address=mac_address,
+                fallback_id=existing_device.id if existing_device else None,
+                default_when_empty=True,
+            )
             if not vendor or vendor == "LAN Device":
                 vendor = discovered.get("vendor") or "Mobile Phone (Wi-Fi Private MAC)"
 
@@ -1577,27 +1686,13 @@ def save_discovered_devices(
             ip_changed = bool(new_ip and old_ip and old_ip != new_ip)
 
             if new_ip:
-                dup_conditions = [
-                    Device.ip_address == new_ip,
-                    func.upper(Device.mac_address) != mac_address,
-                ]
-                if clean_network_name:
-                    if clean_network_name.lower() == "home network":
-                        dup_conditions.append(
-                            or_(
-                                func.lower(Device.network_name) == "home network",
-                                Device.network_name.is_(None),
-                            )
-                        )
-                    else:
-                        dup_conditions.append(
-                            func.lower(Device.network_name) == clean_network_name.lower()
-                        )
-                if owner_id is not None:
-                    dup_conditions.append(Device.owner_id == owner_id)
-                other_devices = db.scalars(select(Device).where(*dup_conditions)).all()
-                for other in other_devices:
-                    other.ip_address = None
+                clear_conflicting_device_ip(
+                    db,
+                    ip_address=new_ip,
+                    keep_mac=mac_address,
+                    network_name=clean_network_name,
+                    owner_id=owner_id,
+                )
 
             if ip_changed:
                 if is_sophos_configured() and old_ip:
@@ -1622,11 +1717,18 @@ def save_discovered_devices(
 
                 existing_device.ip_address = new_ip
 
-                # Auto-sync auto-generated fallback hostnames when IP changes to prevent confusion
-                curr_h = (existing_device.hostname or "").strip()
-                if curr_h.startswith("HOST-") or curr_h.startswith("Phone-") or curr_h.startswith("LAN-HOST-"):
-                    prefix = "Phone-" if curr_h.startswith("Phone-") else "HOST-"
-                    existing_device.hostname = f"{prefix}{new_ip.replace('.', '-')}"
+                # Auto-sync synthetic fallback hostnames with the new IP without clobbering real names
+                reconciled_name = reconcile_hostname_for_ip(
+                    current_hostname=existing_device.hostname,
+                    incoming_hostname=hostname,
+                    ip_address=new_ip,
+                    device_type=detected_type if detected_type != "unknown" else existing_device.device_type,
+                    mac_address=existing_device.mac_address,
+                    fallback_id=existing_device.id,
+                    default_when_empty=False,
+                )
+                if reconciled_name is not None:
+                    existing_device.hostname = reconciled_name
 
                 create_event(
                     db,
@@ -1716,8 +1818,19 @@ def save_discovered_devices(
             elif new_ip and not old_ip:
                 existing_device.ip_address = new_ip
 
-            if hostname:
-                existing_device.hostname = hostname
+            final_hostname = reconcile_hostname_for_ip(
+                current_hostname=existing_device.hostname,
+                incoming_hostname=hostname,
+                ip_address=existing_device.ip_address,
+                device_type=detected_type if detected_type != "unknown" else existing_device.device_type,
+                mac_address=existing_device.mac_address,
+                fallback_id=existing_device.id,
+                default_when_empty=False,
+            )
+            if final_hostname is not None:
+                existing_device.hostname = final_hostname
+
+            sync_endpoint_updates_for_device(db, existing_device)
 
             if vendor:
                 existing_device.vendor = vendor
@@ -1890,27 +2003,13 @@ def save_discovered_devices(
         else:
             new_ip = discovered.get("ip_address")
             if new_ip:
-                dup_conditions = [
-                    Device.ip_address == new_ip,
-                    func.upper(Device.mac_address) != mac_address,
-                ]
-                if clean_network_name:
-                    if clean_network_name.lower() == "home network":
-                        dup_conditions.append(
-                            or_(
-                                func.lower(Device.network_name) == "home network",
-                                Device.network_name.is_(None),
-                            )
-                        )
-                    else:
-                        dup_conditions.append(
-                            func.lower(Device.network_name) == clean_network_name.lower()
-                        )
-                if owner_id is not None:
-                    dup_conditions.append(Device.owner_id == owner_id)
-                other_devices = db.scalars(select(Device).where(*dup_conditions)).all()
-                for other in other_devices:
-                    other.ip_address = None
+                clear_conflicting_device_ip(
+                    db,
+                    ip_address=new_ip,
+                    keep_mac=mac_address,
+                    network_name=clean_network_name,
+                    owner_id=owner_id,
+                )
 
             device_type = (
                 None
@@ -1919,6 +2018,14 @@ def save_discovered_devices(
             )
 
             new_ip = discovered.get("ip_address")
+            hostname = reconcile_hostname_for_ip(
+                current_hostname=None,
+                incoming_hostname=hostname,
+                ip_address=new_ip,
+                device_type=device_type,
+                mac_address=mac_address,
+                default_when_empty=False,
+            )
             clean_mac_u = mac_address.upper() if mac_address else ""
             is_infra_or_host = (
                 is_protected(new_ip, clean_mac_u)
@@ -1953,13 +2060,16 @@ def save_discovered_devices(
             db.add(new_device)
             db.flush()
 
+            sync_endpoint_updates_for_device(db, new_device)
+
             saved_devices.append(new_device)
 
             try:
                 enforce_device_access(new_device, db, force=True)
             except Exception:
                 pass
-            new_device.status = "offline"
+            if not is_infra_or_host:
+                new_device.status = "offline"
 
             create_event(
                 db,

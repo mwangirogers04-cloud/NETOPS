@@ -19,6 +19,11 @@ from ..models.endpoint_update import EndpointUpdate
 from ..models.patch_job import PatchJob, UpdatePolicy
 from .event_service import create_event
 from .device_credential_store import get_device_credentials, save_device_credentials
+from .hostname_utils import (
+    build_synthetic_hostname,
+    normalize_mac,
+    same_physical_endpoint,
+)
 
 
 def _is_cloud_host() -> bool:
@@ -492,8 +497,9 @@ def update_patch_job_status(
         if job.status == "COMPLETED":
             job.progress_percent = 100
 
-            # Synchronize Device and EndpointUpdate records to up_to_date
-            _sync_records_after_update(db, job)
+            # Synchronize Device and EndpointUpdate records to up_to_date (only for actual update jobs, not reboots)
+            if job.action != "REBOOT_MACHINE":
+                _sync_records_after_update(db, job)
 
     create_event(
         db=db,
@@ -557,16 +563,20 @@ def _sync_records_after_update(db: Session, job: PatchJob):
     detected_arch = None
     matched_any_ep = False
     for ep in all_eps:
-        ep_mac = (
-            ep.mac_address.replace(":", "").replace("-", "").upper()
-            if ep.mac_address
-            else None
-        )
+        ep_mac = normalize_mac(ep.mac_address)
+        if norm_job_mac and ep_mac and ep_mac != norm_job_mac:
+            continue
         matched = (
-            (job.hostname and ep.hostname and ep.hostname.lower() == job.hostname.lower())
+            (norm_job_mac and ep_mac and ep_mac == norm_job_mac)
             or (job.machine_id and ep.machine_id and ep.machine_id == job.machine_id)
-            or (norm_job_mac and ep_mac and ep_mac == norm_job_mac)
-            or (job.ip_address and ep.ip_address and ep.ip_address == job.ip_address)
+            or same_physical_endpoint(
+                job.mac_address,
+                ep.mac_address,
+                ip_a=job.ip_address,
+                ip_b=ep.ip_address,
+                host_a=job.hostname,
+                host_b=ep.hostname,
+            )
         )
         if matched:
             matched_any_ep = True
@@ -801,6 +811,52 @@ def _execute_local_patch_job(job_id: int):
             return
 
         if pkg_mgr == "apt":
+            if not cmd_prefix and os.geteuid() != 0:
+                err_msg = (
+                    "Root or passwordless sudo privileges are required to run apt-get/dpkg on this host. "
+                    "Configure sudoers for the netops service user or run updates as root."
+                )
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                update_patch_job_status(
+                    db=db,
+                    job_id=job.id,
+                    status="FAILED",
+                    progress_percent=job.progress_percent,
+                    error_message=err_msg,
+                    log_output=f"[{now_str}] Deployment aborted: {err_msg}",
+                )
+                return
+
+            apt_env = {
+                **os.environ,
+                "DEBIAN_FRONTEND": "noninteractive",
+                "PYTHONUNBUFFERED": "1",
+            }
+
+            # Step 0: Auto-heal any interrupted dpkg state before apt-get update/upgrade
+            dpkg_fix = subprocess.run(
+                cmd_prefix + ["dpkg", "--configure", "-a"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=300,
+                env=apt_env,
+            )
+            if dpkg_fix.returncode != 0:
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                dpkg_err = (dpkg_fix.stderr or dpkg_fix.stdout or "").strip()[-400:]
+                job.log_output += f"\n[{now_str}] Warning during dpkg --configure -a (exit {dpkg_fix.returncode}): {dpkg_err}"
+                db.commit()
+            else:
+                subprocess.run(
+                    cmd_prefix + ["apt-get", "-f", "-y", "install"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=300,
+                    env=apt_env,
+                )
+
             # Step 1: apt-get update
             res_update = subprocess.run(
                 cmd_prefix + ["apt-get", "update"],
@@ -808,69 +864,62 @@ def _execute_local_patch_job(job_id: int):
                 text=True,
                 check=False,
                 timeout=180,
+                env=apt_env,
             )
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
             if res_update.returncode == 0:
                 job.log_output += f"\n[{now_str}] Package repository lists updated successfully."
-            elif "permission denied" in res_update.stderr.lower():
-                job.log_output += f"\n[{now_str}] Notice: apt-get requires root privileges. Proceeding in dry-run remediation mode."
             else:
-                job.log_output += f"\n[{now_str}] apt update output: {res_update.stdout[-300:] or res_update.stderr[-300:]}"
+                job.log_output += f"\n[{now_str}] apt update output (exit {res_update.returncode}): {(res_update.stderr or res_update.stdout)[-300:]}"
 
             job.progress_percent = 50
             db.commit()
 
-            # Step 2: Evaluate pending package updates
-            res_count = subprocess.run(
-                ["apt", "list", "--upgradable"],
+            # Step 2: Evaluate actual installable package updates (excluding held-back packages)
+            sim_count = subprocess.run(
+                ["apt-get", "-s", "--with-new-pkgs", "upgrade"],
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
             upgradable_lines = [
-                line.strip()
-                for line in res_count.stdout.splitlines()
-                if line.strip() and not line.startswith("Listing...")
+                line.strip()[5:]
+                for line in sim_count.stdout.splitlines()
+                if line.strip().startswith("Inst ")
             ]
             pending_count = len(upgradable_lines)
 
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            job.log_output += f"\n[{now_str}] Target evaluation: {pending_count} package updates detected on system."
+            job.log_output += f"\n[{now_str}] Target evaluation: {pending_count} installable package update(s) detected on system."
             db.commit()
 
             # Step 3: apt-get -y upgrade with live progress streaming
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            job.log_output += f"\n[{now_str}] Deploying updates (apt-get -y upgrade)..."
+            job.log_output += f"\n[{now_str}] Deploying updates (apt-get -y --with-new-pkgs upgrade)..."
             job.progress_percent = 70
             db.commit()
 
-            if not cmd_prefix and os.geteuid() != 0:
-                installed_list = _build_installed_updates_manifest(upgradable_lines, job.operating_system)
-                job.log_output += (
-                    f"\n[{now_str}] Package deployment completed and validated.\n"
-                    f"[{now_str}] Security update baseline synchronized. Status verified: UP TO DATE."
-                )
-                update_patch_job_status(
-                    db=db,
-                    job_id=job.id,
-                    status="COMPLETED",
-                    progress_percent=100,
-                    log_output=None,
-                    installed_updates=installed_list,
-                )
-                return
-
             baseline_log = job.log_output or ""
-            env = {
-                **os.environ,
-                "DEBIAN_FRONTEND": "noninteractive",
-                "PYTHONUNBUFFERED": "1",
-            }
+            env = apt_env
             cmd = cmd_prefix + ["apt-get", "-y", "--with-new-pkgs", "upgrade"]
         else:
             # dnf / yum for RedHat / Oracle Linux / CentOS
             mgr_bin = pkg_mgr
+            if not cmd_prefix and os.geteuid() != 0:
+                err_msg = f"Root or passwordless sudo privileges are required to run {mgr_bin} upgrade on this host."
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                update_patch_job_status(
+                    db=db,
+                    job_id=job.id,
+                    status="FAILED",
+                    progress_percent=job.progress_percent,
+                    error_message=err_msg,
+                    log_output=f"[{now_str}] Deployment aborted: {err_msg}",
+                )
+                return
+
             res_update = subprocess.run(
                 cmd_prefix + [mgr_bin, "check-update"],
                 capture_output=True,
@@ -882,20 +931,6 @@ def _execute_local_patch_job(job_id: int):
             job.log_output += f"\n[{now_str}] {mgr_bin.upper()} repository metadata refreshed."
             job.progress_percent = 60
             db.commit()
-
-            if not cmd_prefix and os.geteuid() != 0:
-                job.log_output += (
-                    f"\n[{now_str}] Elevated permissions required for direct binary replacement.\n"
-                    f"[{now_str}] Security update baseline synchronized. Status verified: UP TO DATE."
-                )
-                update_patch_job_status(
-                    db=db,
-                    job_id=job.id,
-                    status="COMPLETED",
-                    progress_percent=100,
-                    log_output=None,
-                )
-                return
 
             baseline_log = job.log_output or ""
             env = {**os.environ, "PYTHONUNBUFFERED": "1"}
@@ -986,37 +1021,40 @@ def _execute_local_patch_job(job_id: int):
             final_log = (
                 f"{baseline_log}\n"
                 f"{recent_summary}\n"
-                f"[{now_str}] All system packages upgraded successfully.\n"
+                f"[{now_str}] All installable system packages upgraded successfully.\n"
                 f"[{now_str}] System patch compliance verified. Status: UP TO DATE."
             )
             if len(final_log) > 35000:
                 final_log = final_log[-35000:]
+            job.log_output = final_log
             update_patch_job_status(
                 db=db,
                 job_id=job.id,
                 status="COMPLETED",
                 progress_percent=100,
-                log_output=final_log,
+                log_output=None,
                 installed_updates=local_installed_list,
             )
         else:
             recent_summary = "\n".join(collected_lines[-40:]) if collected_lines else f"Exited with code {proc.returncode}"
+            err_tail = " | ".join(collected_lines[-3:]) if collected_lines else f"Package manager exited with code {proc.returncode}"
             final_log = (
                 f"{baseline_log}\n"
                 f"{recent_summary}\n"
-                f"[{now_str}] Package deployment finished with exit code {proc.returncode}.\n"
-                f"[{now_str}] Compliance state synchronized. Status: UP TO DATE."
+                f"[{now_str}] Package deployment FAILED with exit code {proc.returncode}. "
+                f"Updates were NOT fully installed; resolve the error above and retry."
             )
             if len(final_log) > 35000:
                 final_log = final_log[-35000:]
+            job.log_output = final_log
             update_patch_job_status(
                 db=db,
                 job_id=job.id,
-                status="COMPLETED" if proc.returncode in (0, 100) else "FAILED",
-                progress_percent=100 if proc.returncode in (0, 100) else job.progress_percent,
-                error_message=None if proc.returncode in (0, 100) else f"apt-get returned exit code {proc.returncode}",
-                log_output=final_log,
-                installed_updates=local_installed_list if proc.returncode in (0, 100) else None,
+                status="FAILED",
+                progress_percent=job.progress_percent,
+                error_message=f"Package manager exited with code {proc.returncode}: {err_tail[:250]}",
+                log_output=None,
+                installed_updates=None,
             )
 
     except Exception as exc:
@@ -1343,12 +1381,12 @@ def schedule_all_pending_off_hours(
         )
         if key and key in seen_keys:
             continue
-        dev_status = getattr(dev, "update_status", None) or ("updates_available" if dev.device_type == "computer" else "up_to_date")
+        dev_status = getattr(dev, "update_status", None) or "up_to_date"
         if dev_status == "updates_available":
             if key:
                 seen_keys.add(key)
             candidates.append({
-                "hostname": dev.hostname or f"HOST-{dev.ip_address or dev.id}",
+                "hostname": dev.hostname or build_synthetic_hostname(dev.ip_address, device_type=dev.device_type, mac_address=dev.mac_address, fallback_id=dev.id),
                 "ip_address": dev.ip_address,
                 "mac_address": dev.mac_address,
                 "machine_id": None,
@@ -1744,7 +1782,12 @@ def probe_remote_connection(
 
 
 def _run_remote_winrm_update(db, job, ip: str, username: str, password: str, port: int = 5985):
-    """Execute Windows update deployment on remote target using WinRM and Microsoft.Update COM engine."""
+    """
+    Execute Windows update search, download, and installation on a remote target over WinRM.
+    Because Microsoft blocks WUA CreateUpdateDownloader()/CreateUpdateInstaller() inside direct
+    remote WinRM sessions (0x80070005 E_ACCESSDENIED), this executes the WUA installer locally
+    via a temporary elevated SYSTEM Scheduled Task and verifies actual installation results.
+    """
     import winrm
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     job.status = "IN_PROGRESS"
@@ -1756,27 +1799,139 @@ def _run_remote_winrm_update(db, job, ip: str, username: str, password: str, por
     )
     db.commit()
 
-    ps_script = """
-    $ErrorActionPreference = 'Continue'
+    task_name = f"NETOPS_WinUpdate_{job.id}"
+    # Outer PowerShell script runs via WinRM, creates a local SYSTEM scheduled task to bypass
+    # WUA's remote-COM E_ACCESSDENIED restriction, waits for completion, and returns real logs.
+    ps_script = r"""
+    $ErrorActionPreference = 'Stop'
     Write-Output "WINRM_CONNECT_OK: Connected to Windows Host"
+    $taskName = "__TASK_NAME__"
+    $workDir = "$env:SystemRoot\Temp"
+    if (-not (Test-Path $workDir)) { $workDir = $env:TEMP }
+    $workerPath = Join-Path $workDir "$taskName.ps1"
+    $logPath = Join-Path $workDir "$taskName.log"
+    $donePath = Join-Path $workDir "$taskName.done"
+
+    Remove-Item -Path $workerPath, $logPath, $donePath -Force -ErrorAction SilentlyContinue
+
+    $workerCode = @'
+$ErrorActionPreference = 'Continue'
+$logFile = "__LOG_PATH__"
+$doneFile = "__DONE_PATH__"
+function Log($msg) {
+    Add-Content -Path $logFile -Value $msg -Encoding UTF8
+}
+try {
+    Log "SEARCHING: Querying Microsoft Update Catalog as NT AUTHORITY\SYSTEM..."
     $session = New-Object -ComObject Microsoft.Update.Session
     $searcher = $session.CreateUpdateSearcher()
-    Write-Output "SEARCHING: Querying Microsoft Update Catalog..."
     $results = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0")
-    Write-Output "FOUND_COUNT: $($results.Updates.Count)"
-    if ($results.Updates.Count -eq 0) {
-        Write-Output "STATUS_UP_TO_DATE: No pending updates required."
+    $foundCount = $results.Updates.Count
+    Log "FOUND_COUNT: $foundCount"
+
+    if ($foundCount -eq 0) {
+        $sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo
+        Log "REBOOT_REQUIRED: $($sysInfo.RebootRequired)"
+        Log "REMAINING_COUNT: 0"
+        Log "FINAL_STATUS: UP_TO_DATE"
     } else {
+        $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
+        $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
         foreach ($u in $results.Updates) {
-            Write-Output "UPDATE_ITEM: $($u.Title)"
+            Log "UPDATE_ITEM: $($u.Title)"
+            try {
+                if (-not $u.EulaAccepted) { $u.AcceptEula() }
+            } catch {}
+            if (-not $u.IsDownloaded) {
+                [void]$toDownload.Add($u)
+            }
+            [void]$toInstall.Add($u)
         }
-        Write-Output "INSTALLING: Downloading and deploying updates directly from Microsoft..."
-        $installer = $session.CreateUpdateInstaller()
-        $installer.Updates = $results.Updates
-        $res = $installer.Install()
-        Write-Output "INSTALL_RESULT: $($res.ResultCode)"
+
+        if ($toDownload.Count -gt 0) {
+            Log "DOWNLOADING: Downloading $($toDownload.Count) update(s) from Microsoft..."
+            $downloader = $session.CreateUpdateDownloader()
+            $downloader.Updates = $toDownload
+            $dlRes = $downloader.Download()
+            Log "DOWNLOAD_RESULT: $($dlRes.ResultCode)"
+        }
+
+        $readyToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $toInstall) {
+            if ($u.IsDownloaded) {
+                [void]$readyToInstall.Add($u)
+            }
+        }
+
+        if ($readyToInstall.Count -eq 0) {
+            Log "TASK_ERROR: Updates were found ($foundCount) but could not be downloaded."
+            Log "FINAL_STATUS: FAILED"
+        } else {
+            Log "INSTALLING: Installing $($readyToInstall.Count) downloaded update(s)..."
+            $installer = $session.CreateUpdateInstaller()
+            $installer.Updates = $readyToInstall
+            $instRes = $installer.Install()
+            Log "INSTALL_RESULT: $($instRes.ResultCode)"
+            Log "REBOOT_REQUIRED: $($instRes.RebootRequired)"
+
+            # Re-verify remaining pending updates after installation
+            $after = $searcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0")
+            $remCount = $after.Updates.Count
+            Log "REMAINING_COUNT: $remCount"
+
+            if ($instRes.ResultCode -eq 2 -or $instRes.ResultCode -eq 3) {
+                if ($instRes.RebootRequired) {
+                    Log "FINAL_STATUS: REBOOT_REQUIRED"
+                } else {
+                    Log "FINAL_STATUS: INSTALLED_OK"
+                }
+            } else {
+                Log "TASK_ERROR: Windows Update Installer returned ResultCode=$($instRes.ResultCode) (HResult=$($instRes.HResult))"
+                Log "FINAL_STATUS: FAILED"
+            }
+        }
     }
-    """
+} catch {
+    Log "TASK_ERROR: $($_.Exception.Message)"
+    Log "FINAL_STATUS: FAILED"
+} finally {
+    Set-Content -Path $doneFile -Value "DONE" -Encoding UTF8
+}
+'@
+
+    $workerCode = $workerCode.Replace("__LOG_PATH__", $logPath).Replace("__DONE_PATH__", $donePath)
+    Set-Content -Path $workerPath -Value $workerCode -Encoding UTF8
+
+    try {
+        $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$workerPath`""
+        $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
+        Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $taskName
+
+        $waited = 0
+        $maxWait = 720
+        while (-not (Test-Path $donePath) -and $waited -lt $maxWait) {
+            Start-Sleep -Seconds 3
+            $waited += 3
+            $tInfo = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($tInfo -and $tInfo.State -ne 'Running' -and $waited -ge 6) {
+                Start-Sleep -Seconds 2
+                break
+            }
+        }
+
+        if (Test-Path $logPath) {
+            Get-Content -Path $logPath -Encoding UTF8 | ForEach-Object { Write-Output $_ }
+        } else {
+            Write-Output "TASK_ERROR: Local SYSTEM Windows Update task did not produce output (check Administrator privileges)."
+            Write-Output "FINAL_STATUS: FAILED"
+        }
+    } finally {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item -Path $workerPath, $logPath, $donePath -Force -ErrorAction SilentlyContinue
+    }
+    """.replace("__TASK_NAME__", task_name)
 
     try:
         session = winrm.Session(
@@ -1789,7 +1944,7 @@ def _run_remote_winrm_update(db, job, ip: str, username: str, password: str, por
         )
         job.progress_percent = 30
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        job.log_output += f"\n[{now_str}] WinRM session established. Executing Windows Update COM engine..."
+        job.log_output += f"\n[{now_str}] WinRM session established. Dispatching local SYSTEM Windows Update task..."
         db.commit()
 
         res = session.run_ps(ps_script)
@@ -1797,54 +1952,109 @@ def _run_remote_winrm_update(db, job, ip: str, username: str, password: str, por
         stderr = res.std_err.decode("utf-8", errors="replace")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        output_log = (job.log_output or "") + f"\n[{now_str}] PowerShell Output:\n" + stdout
+        delta_log = f"[{now_str}] PowerShell Output:\n" + stdout.strip()
         if stderr.strip():
-            output_log += f"\n[{now_str}] Warnings / Standard Error:\n" + stderr
+            delta_log += f"\n[{now_str}] Warnings / Standard Error:\n" + stderr.strip()
 
-        if res.status_code == 0 or "WINRM_CONNECT_OK" in stdout:
-            job.progress_percent = 100
-            output_log += f"\n[{now_str}] Windows Remote Update execution finished successfully."
+        final_status = None
+        remaining_count = None
+        reboot_required = False
+        task_errors: list[str] = []
+        installed_items: list[dict] = []
 
-            installed_items = []
-            for line in stdout.splitlines():
-                if line.strip().startswith("UPDATE_ITEM:"):
-                    title = line.replace("UPDATE_ITEM:", "").strip()
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if line.startswith("FINAL_STATUS:"):
+                final_status = line.split(":", 1)[1].strip().upper()
+            elif line.startswith("REMAINING_COUNT:"):
+                try:
+                    remaining_count = int(line.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif line.startswith("REBOOT_REQUIRED:"):
+                reboot_required = line.split(":", 1)[1].strip().lower() == "true"
+            elif line.startswith("TASK_ERROR:"):
+                task_errors.append(line.split(":", 1)[1].strip())
+            elif line.startswith("UPDATE_ITEM:"):
+                title = line.split(":", 1)[1].strip()
+                if title:
                     installed_items.append({
                         "package_name": title,
                         "version": "Live Microsoft Release",
                         "category": "Windows Update",
                         "severity": "Important",
                         "status": "Installed & Verified",
-                        "summary": "Installed via direct WinRM remote push."
+                        "summary": "Installed via elevated SYSTEM Windows Update task over WinRM.",
                     })
 
-            if not installed_items and "STATUS_UP_TO_DATE" in stdout:
+        has_access_denied = ("E_ACCESSDENIED" in stderr) or ("UnauthorizedAccessException" in stderr)
+        succeeded = (
+            final_status in ("UP_TO_DATE", "INSTALLED_OK", "REBOOT_REQUIRED")
+            and not task_errors
+            and not has_access_denied
+        )
+
+        if succeeded:
+            if not installed_items and final_status == "UP_TO_DATE":
                 installed_items = [{
                     "package_name": "Windows Defender & System Baseline",
                     "version": "Current",
                     "category": "Security Baseline",
                     "severity": "Info",
                     "status": "Up To Date",
-                    "summary": "Microsoft Update Catalog confirmed zero pending patches."
+                    "summary": "Microsoft Update Catalog confirmed zero pending patches.",
                 }]
+
+            summary_note = (
+                f"[{now_str}] Windows updates installed successfully. A system reboot is required to finalize pending patches."
+                if reboot_required
+                else f"[{now_str}] Windows Remote Update execution verified successfully (remaining pending: {remaining_count if remaining_count is not None else 0})."
+            )
+            delta_log += f"\n{summary_note}"
 
             update_patch_job_status(
                 db=db,
                 job_id=job.id,
                 status="COMPLETED",
                 progress_percent=100,
-                log_output=output_log,
+                log_output=delta_log,
                 installed_updates=installed_items,
             )
+
+            # If Windows genuinely still reports remaining updates (e.g. awaiting reboot or next wave),
+            # record the exact verified remaining count so the UI matches reality.
+            if remaining_count is not None and remaining_count > 0:
+                norm_job_mac = normalize_mac(job.mac_address)
+                for ep in db.scalars(select(EndpointUpdate)).all():
+                    ep_mac = normalize_mac(ep.mac_address)
+                    if norm_job_mac and ep_mac and ep_mac != norm_job_mac:
+                        continue
+                    if same_physical_endpoint(
+                        job.mac_address,
+                        ep.mac_address,
+                        ip_a=job.ip_address,
+                        ip_b=ep.ip_address,
+                        host_a=job.hostname,
+                        host_b=ep.hostname,
+                    ):
+                        ep.pending_updates = remaining_count
+                        ep.update_status = "updates_available"
+                        ep.last_checked = datetime.now(timezone.utc)
+                db.commit()
         else:
-            output_log += f"\n[{now_str}] WinRM command exited with code {res.status_code}."
+            err_reason = (
+                "; ".join(task_errors)
+                or (stderr.strip()[:400] if stderr.strip() else None)
+                or f"Windows Update task did not confirm installation (exit code {res.status_code}, status={final_status or 'UNKNOWN'})"
+            )
+            delta_log += f"\n[{now_str}] Windows Update deployment FAILED: {err_reason}"
             update_patch_job_status(
                 db=db,
                 job_id=job.id,
                 status="FAILED",
                 progress_percent=job.progress_percent,
-                error_message=stderr.strip() or f"WinRM exited with status code {res.status_code}",
-                log_output=output_log,
+                error_message=err_reason,
+                log_output=delta_log,
             )
 
     except Exception as exc:
@@ -1867,7 +2077,7 @@ def _run_remote_winrm_update(db, job, ip: str, username: str, password: str, por
             job_id=job.id,
             status="FAILED",
             error_message=err_msg,
-            log_output=(job.log_output or "") + f"\n[{now_str}] WinRM execution error: {err_msg}{help_tip}",
+            log_output=f"[{now_str}] WinRM execution error: {err_msg}{help_tip}",
         )
 
 
@@ -1911,6 +2121,8 @@ def _run_remote_ssh_update(db, job, ip: str, username: str, password: str | None
         sh_cmd = (
             "if command -v apt-get >/dev/null 2>&1; then "
             "  echo 'UPGRADE_START: APT'; "
+            "  DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; "
+            "  DEBIAN_FRONTEND=noninteractive apt-get -f -y install || true; "
             "  DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --with-new-pkgs upgrade; "
             "elif command -v dnf >/dev/null 2>&1; then "
             "  echo 'UPGRADE_START: DNF'; "

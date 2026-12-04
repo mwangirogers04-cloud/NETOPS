@@ -623,18 +623,48 @@ function App() {
   const [lanScanResult, setLanScanResult] = useState(null);
   const [lanDevicesScanning, setLanDevicesScanning] = useState(false);
   const [lanDevicesResult, setLanDevicesResult] = useState(null);
+  const isPrivateLanIp = (ip) => {
+    if (!ip || typeof ip !== "string") return false;
+    const parts = ip.trim().split(".").map((p) => parseInt(p, 10));
+    if (parts.length !== 4 || parts.some((n) => isNaN(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts;
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    return false;
+  };
+
+  const isPrivateLanCidr = (cidr) => {
+    if (!cidr || typeof cidr !== "string") return false;
+    const trimmed = cidr.trim();
+    const [ipPart, maskPart] = trimmed.split("/");
+    if (!isPrivateLanIp(ipPart)) return false;
+    if (maskPart !== undefined) {
+      const bits = parseInt(maskPart, 10);
+      if (isNaN(bits) || bits < 8 || bits > 32) return false;
+    }
+    return true;
+  };
+
   const [detectedSubnet, setDetectedSubnet] = useState(() => {
     try {
       const custom = localStorage.getItem("netops_custom_subnet");
-      if (custom && custom !== "192.168.0.0/24") return custom;
+      if (custom) {
+        if (!isPrivateLanCidr(custom)) {
+          // Purge any previously cached public ISP IP (e.g. 102.0.19.0/24)
+          localStorage.removeItem("netops_custom_subnet");
+        } else if (custom !== "192.168.0.0/24") {
+          return custom.trim();
+        }
+      }
       const host = window.location.hostname;
-      if (host && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/.test(host) && !host.startsWith("127.")) {
+      if (host && isPrivateLanIp(host)) {
         const parts = host.split(".");
         return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
       }
-      return custom || "192.168.0.0/24";
+      return (custom && isPrivateLanCidr(custom)) ? custom.trim() : "";
     } catch {
-      return "192.168.0.0/24";
+      return "";
     }
   });
   const [showCustomSubnetOverride, setShowCustomSubnetOverride] = useState(false);
@@ -648,7 +678,9 @@ function App() {
       if (newSubnet && newSubnet.trim()) {
         subnetManuallyClearedRef.current = false;
         try {
-          localStorage.setItem("netops_custom_subnet", newSubnet.trim());
+          if (isPrivateLanCidr(newSubnet.trim())) {
+            localStorage.setItem("netops_custom_subnet", newSubnet.trim());
+          }
         } catch {
           // ignore
         }
@@ -687,18 +719,27 @@ function App() {
       selectedInterface !== "all" && Array.isArray(detectedInterfaces)
         ? detectedInterfaces.find((i) => i.interface === selectedInterface)?.network
         : null;
-    const autoNet =
+    const candidateAuto =
       ifaceSubnet ||
       activeNetworkDetails?.client_network ||
       activeNetworkDetails?.default_network;
-    if (autoNet) {
-      setDetectedSubnet(autoNet);
+    if (candidateAuto && isPrivateLanCidr(candidateAuto)) {
+      setDetectedSubnet(candidateAuto);
     }
     loadDetectedSubnets();
   };
 
   const getConnectedNetworkLabel = () => {
-    const activeSubnet = detectedSubnet || activeNetworkDetails?.client_network || activeNetworkDetails?.default_network || "Auto";
+    const rawSub = detectedSubnet || activeNetworkDetails?.client_network || activeNetworkDetails?.default_network || "";
+    const activeSubnet = isPrivateLanCidr(rawSub) ? rawSub : "Auto-Detecting Private LAN";
+    if (activeNetworkDetails?.agent_connected && activeNetworkDetails?.agent_info) {
+      const hostLabel = activeNetworkDetails.agent_info.hostname || "Local Machine";
+      const ssidPart = activeNetworkDetails.active_ssid ? ` • Wi-Fi (${activeNetworkDetails.active_ssid})` : "";
+      return `Connected: ${hostLabel}${ssidPart} • ${activeSubnet}`;
+    }
+    if (activeNetworkDetails?.detection_source === "remote_unpaired") {
+      return `Remote Browser • Connect Machine to Detect Local LAN`;
+    }
     if (selectedInterface === "wlan0") {
       const wlan = detectedInterfaces.find((i) => i.interface === "wlan0" || i.is_wireless);
       return `${wlan?.ssid ? `Wi-Fi (${wlan.ssid})` : "Wi-Fi"} • ${activeSubnet}`;
@@ -727,9 +768,13 @@ function App() {
       localStorage.setItem("netops_selected_interface", val);
     } catch (_) {}
     if (val !== "all" && Array.isArray(detectedInterfaces)) {
-      const match = detectedInterfaces.find((i) => i.interface === val);
-      if (match && match.network) {
-        updateCustomSubnet(match.network);
+      const match = detectedInterfaces.find((i) =>
+        i.interface === val ||
+        (val === "wlan0" && i.is_wireless) ||
+        (val === "eth0" && !i.is_wireless && !i.is_virtual)
+      );
+      if (match && match.network && isPrivateLanCidr(match.network)) {
+        setDetectedSubnet(match.network);
       }
     }
   };
@@ -844,30 +889,39 @@ function App() {
     const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
       const host = window.location.hostname;
-      const clientParam = (host && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/.test(host) && !host.startsWith("127."))
+      const clientParam = (host && isPrivateLanIp(host))
         ? `?client_ip=${encodeURIComponent(host)}`
         : "";
       const response = await fetch(`${API_URL}/discovery/local-subnets${clientParam}`, {
+        headers: getAuthHeaders(),
         signal: controller.signal,
       });
       if (response.ok) {
         const data = await response.json();
         setActiveNetworkDetails(data);
-        const autoNet = data.client_network || data.default_network;
+        const candidateAuto = data.client_network || data.default_network;
+        const autoNet = isPrivateLanCidr(candidateAuto) ? candidateAuto : null;
         if (autoNet) {
           setDetectedSubnet((prev) => {
             if (subnetManuallyClearedRef.current) {
               return prev;
             }
             const custom = localStorage.getItem("netops_custom_subnet");
-            if (custom && custom.trim()) {
+            if (custom && !isPrivateLanCidr(custom)) {
+              try { localStorage.removeItem("netops_custom_subnet"); } catch (_) {}
+            }
+            // When a live local agent connects for this site, prioritize its real private LAN subnet
+            if (data.agent_connected) {
+              return autoNet;
+            }
+            if (custom && custom.trim() && isPrivateLanCidr(custom.trim())) {
               return custom.trim();
             }
             return autoNet;
           });
         }
         if (Array.isArray(data.interfaces)) {
-          setDetectedInterfaces(data.interfaces);
+          setDetectedInterfaces(data.interfaces.filter((i) => !i?.network || isPrivateLanCidr(i.network)));
         }
       }
     } catch (err) {
@@ -884,36 +938,48 @@ function App() {
     let targetNetwork = (overrideNetwork || detectedSubnet || "auto").trim();
     let wasAutoResolved = false;
 
-    // Dynamically auto-resolve connected network if none or "auto"
+    // Never allow a public ISP IP (e.g. 102.0.19.0/24) to be scanned as a LAN target
+    if (targetNetwork && targetNetwork !== "auto" && targetNetwork !== "current") {
+      const normalizedCheck = targetNetwork.includes("/") ? targetNetwork : `${targetNetwork}/24`;
+      if (!isPrivateLanCidr(normalizedCheck)) {
+        try { localStorage.removeItem("netops_custom_subnet"); } catch (_) {}
+        targetNetwork = "auto";
+      }
+    }
+
+    // Dynamically auto-resolve connected private LAN/WLAN network if none or "auto"
     if (!targetNetwork || targetNetwork === "auto" || targetNetwork === "current") {
       wasAutoResolved = true;
       try {
         const host = window.location.hostname;
-        const clientParam = (host && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/.test(host) && !host.startsWith("127."))
+        const clientParam = (host && isPrivateLanIp(host))
           ? `?client_ip=${encodeURIComponent(host)}`
           : "";
-        const netRes = await fetch(`${API_URL}/discovery/local-subnets${clientParam}`);
+        const netRes = await fetch(`${API_URL}/discovery/local-subnets${clientParam}`, {
+          headers: getAuthHeaders(),
+        });
         if (netRes.ok) {
           const netData = await netRes.json();
-          const autoNet = netData.client_network || netData.default_network;
-          if (autoNet) {
-            targetNetwork = autoNet;
+          setActiveNetworkDetails(netData);
+          const candidateAuto = netData.client_network || netData.default_network;
+          if (candidateAuto && isPrivateLanCidr(candidateAuto)) {
+            targetNetwork = candidateAuto;
             subnetManuallyClearedRef.current = false;
-            setDetectedSubnet(autoNet);
+            setDetectedSubnet(candidateAuto);
           }
           if (Array.isArray(netData.interfaces)) {
-            setDetectedInterfaces(netData.interfaces);
+            setDetectedInterfaces(netData.interfaces.filter((i) => !i?.network || isPrivateLanCidr(i.network)));
           }
         }
       } catch (_) {}
     }
 
     if (!targetNetwork || targetNetwork === "auto") {
-      targetNetwork = detectedSubnet || "192.168.0.0/24";
+      targetNetwork = isPrivateLanCidr(detectedSubnet) ? detectedSubnet : "auto";
     }
 
-    // Auto-normalize CIDR mask if omitted by user (e.g. "192.168.1.0" -> "192.168.1.0/24")
-    if (targetNetwork && !targetNetwork.includes("/")) {
+    // Auto-normalize CIDR mask if omitted by user (e.g. "192.168.50.1" -> "192.168.50.0/24")
+    if (targetNetwork && targetNetwork !== "auto" && !targetNetwork.includes("/")) {
       const parts = targetNetwork.split(".");
       if (parts.length === 4) {
         targetNetwork = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
@@ -925,22 +991,20 @@ function App() {
     }
 
     handleSelectInterface(targetInterface);
-    if (wasAutoResolved) {
+    if (wasAutoResolved && isPrivateLanCidr(targetNetwork)) {
       subnetManuallyClearedRef.current = false;
       setDetectedSubnet(targetNetwork);
-    } else {
-      updateCustomSubnet(targetNetwork);
     }
     setLanDevicesScanning(true);
 
     // Live continuous polling so devices start appearing immediately as the scan progresses!
     const pollInterval = setInterval(() => {
-      loadDevices();
+      loadDevices(undefined, isPrivateLanCidr(targetNetwork) ? targetNetwork : undefined);
     }, 1200);
 
     // Initial instant poll after 300ms for immediate kernel ARP cache hits
     const quickTimer = setTimeout(() => {
-      loadDevices();
+      loadDevices(undefined, isPrivateLanCidr(targetNetwork) ? targetNetwork : undefined);
     }, 300);
 
     const controller = new AbortController();
@@ -956,7 +1020,7 @@ function App() {
           network: targetNetwork,
           interface: targetInterface,
           network_name: (!selectedNetwork || selectedNetwork === "all" || selectedNetwork === "current")
-            ? (targetNetwork.startsWith("192.168.0.") ? "Home Network" : "Remote Network")
+            ? "auto"
             : selectedNetwork,
         }),
         signal: controller.signal,
@@ -970,9 +1034,15 @@ function App() {
       }
       const data = await response.json();
       setLanDevicesResult(data);
-      await loadDevices();
+      const resolvedNet = (data.network && isPrivateLanCidr(data.network)) ? data.network : undefined;
+      if (resolvedNet) {
+        subnetManuallyClearedRef.current = false;
+        setDetectedSubnet(resolvedNet);
+      }
+      await loadDevices(undefined, resolvedNet);
       await loadEvents();
       await loadAccessSchedules();
+      await loadDetectedSubnets();
     } catch (err) {
       clearTimeout(timeoutId);
       clearInterval(pollInterval);
@@ -1542,15 +1612,18 @@ function App() {
     if (!selectedNetwork || selectedNetwork === "all") return true;
 
     if (selectedNetwork === "current") {
-      // Strictly match devices belonging to the currently connected network subnet
-      if (detectedSubnet && device.ip_address) {
+      const validDetected = detectedSubnet && isPrivateLanCidr(detectedSubnet);
+      const validIfaces = Array.isArray(detectedInterfaces)
+        ? detectedInterfaces.filter((iface) => !iface.is_virtual && iface.network && isPrivateLanCidr(iface.network))
+        : [];
+      // Before subnets finish loading, do not hide devices returned by the backend
+      if (!validDetected && validIfaces.length === 0) return true;
+      if (validDetected && device.ip_address) {
         if (isIpInCidr(device.ip_address, detectedSubnet)) return true;
       }
-      if (Array.isArray(detectedInterfaces) && detectedInterfaces.length > 0 && device.ip_address) {
-        for (const iface of detectedInterfaces) {
-          if (!iface.is_virtual && iface.network) {
-            if (isIpInCidr(device.ip_address, iface.network)) return true;
-          }
+      if (validIfaces.length > 0 && device.ip_address) {
+        for (const iface of validIfaces) {
+          if (isIpInCidr(device.ip_address, iface.network)) return true;
         }
       }
       return false;
@@ -1596,13 +1669,14 @@ function App() {
     (device) => device.enforcement_status === "isolated"
   ).length;
 
-  const loadDevices = async (networkOverride) => {
+  const loadDevices = async (networkOverride, subnetOverride) => {
     if (loadingDevicesRef.current) return;
     loadingDevicesRef.current = true;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const net = networkOverride !== undefined ? networkOverride : selectedNetwork;
+      const effectiveSubnet = subnetOverride !== undefined ? subnetOverride : detectedSubnet;
       const params = new URLSearchParams();
       if (isAdmin || isSuperAdmin) {
         params.set("scope", "all");
@@ -1610,8 +1684,8 @@ function App() {
       if (net && net !== "all") {
         params.set("network_name", net);
       }
-      if (net === "current" && detectedSubnet) {
-        params.set("subnet", detectedSubnet);
+      if (net === "current" && effectiveSubnet && isPrivateLanCidr(effectiveSubnet)) {
+        params.set("subnet", effectiveSubnet);
       }
       const response = await fetch(`${API_URL}/devices/?${params.toString()}`, {
         headers: getAuthHeaders(),
@@ -1870,7 +1944,18 @@ const loadEvents = async () => {
   useEffect(() => {
     if (!currentUser) return;
     loadDevices();
-  }, [selectedNetwork]);
+  }, [selectedNetwork, detectedSubnet]);
+
+  // Fast-poll agent connection status while the Connect Machine modal is open
+  useEffect(() => {
+    if (!currentUser || !showProbeModal) return;
+    loadDetectedSubnets();
+    const probePoll = setInterval(() => {
+      loadDetectedSubnets();
+      loadDevices();
+    }, 3000);
+    return () => clearInterval(probePoll);
+  }, [currentUser, showProbeModal]);
 
   // ------------------------------------------------------------
   // REAL-TIME BACKGROUND AUTO-REFRESH & DATA SYNCHRONIZATION
@@ -5450,6 +5535,7 @@ const LanScannerPage = () => {
               display: "flex",
               alignItems: "center",
               gap: "8px",
+              flexWrap: "wrap",
             }}>
               <span>
                 {selectedInterface === "wlan0"
@@ -5458,17 +5544,31 @@ const LanScannerPage = () => {
                   ? "Wired LAN (eth0) Network Scanner"
                   : "All Interfaces (Wired LAN + Wi-Fi) Scanner"}
               </span>
-              <span className="status-badge allowed" style={{ fontSize: "10px", padding: "1px 6px" }}>
-                ACTIVE ENGINE
-              </span>
+              {activeNetworkDetails?.agent_connected ? (
+                <span className="status-badge allowed" style={{ fontSize: "10px", padding: "2px 7px", display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                  <span className="status-dot online" /> MACHINE CONNECTED ({activeNetworkDetails.agent_info?.hostname || "Local Agent"})
+                </span>
+              ) : activeNetworkDetails?.detection_source === "remote_unpaired" ? (
+                <span className="status-badge warning" style={{ fontSize: "10px", padding: "2px 7px", background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b" }}>
+                  REMOTE BROWSER • CONNECT MACHINE TO SCAN LOCAL LAN
+                </span>
+              ) : (
+                <span className="status-badge allowed" style={{ fontSize: "10px", padding: "1px 6px" }}>
+                  ACTIVE ENGINE
+                </span>
+              )}
             </div>
             <div style={{ fontSize: "12px", color: "#475569", marginTop: "2px" }}>
-              {selectedInterface === "wlan0" ? (
-                <>Scanning <strong>Wi-Fi only (wlan0)</strong> on subnet <strong>{detectedSubnet || "192.168.0.0/24"}</strong>. Wired LAN devices will be excluded from this sweep.</>
+              {activeNetworkDetails?.detection_source === "remote_unpaired" ? (
+                <>
+                  Browsing remotely (ISP WAN IP <code>{activeNetworkDetails.client_public_ip || "external"}</code> ignored for LAN scanning). Click <strong>Connect This Machine</strong> so NETOPS auto-detects your site&apos;s private LAN/WLAN subnet and streams all devices live.
+                </>
+              ) : selectedInterface === "wlan0" ? (
+                <>Scanning <strong>Wi-Fi only (wlan0)</strong> on private subnet <strong>{detectedSubnet || activeNetworkDetails?.default_network || "Auto"}</strong>. Wired LAN devices will be excluded from this sweep.</>
               ) : selectedInterface === "eth0" ? (
-                <>Scanning <strong>Wired Ethernet only (eth0)</strong> on subnet <strong>{detectedSubnet || "192.168.0.0/24"}</strong>. Wi-Fi devices will be excluded from this sweep.</>
+                <>Scanning <strong>Wired Ethernet only (eth0)</strong> on private subnet <strong>{detectedSubnet || activeNetworkDetails?.default_network || "Auto"}</strong>. Wi-Fi devices will be excluded from this sweep.</>
               ) : (
-                <>Scanning across <strong>all physical interfaces (eth0 Wired + wlan0 Wi-Fi)</strong> on subnet <strong>{detectedSubnet || "192.168.0.0/24"}</strong>.</>
+                <>Scanning across <strong>all physical interfaces (Wired LAN + Wi-Fi WLAN)</strong> on private subnet <strong>{detectedSubnet || activeNetworkDetails?.default_network || "Auto"}</strong>.</>
               )}
             </div>
           </div>
@@ -5481,21 +5581,22 @@ const LanScannerPage = () => {
             onClick={() => setShowProbeModal(true)}
             style={{
               fontSize: "13px",
-              fontWeight: "600",
+              fontWeight: "700",
               padding: "9px 16px",
               display: "inline-flex",
               alignItems: "center",
               gap: "6px",
-              background: "#0f172a",
-              color: "#38bdf8",
-              border: "1px solid #334155",
+              background: activeNetworkDetails?.agent_connected ? "#064e3b" : "#0f172a",
+              color: activeNetworkDetails?.agent_connected ? "#6ee7b7" : "#38bdf8",
+              border: activeNetworkDetails?.agent_connected ? "1px solid #10b981" : "1px solid #334155",
               cursor: "pointer",
               borderRadius: "6px",
               boxShadow: "0 2px 6px rgba(0, 0, 0, 0.15)",
             }}
-            title="Scan a remote branch or office network using the lightweight NetOps client probe"
+            title="Connect this machine to NETOPS so it auto-detects your private LAN/WLAN and responds live to Scan & access actions"
           >
-            <Radio size={14} style={{ marginRight: "4px" }} /> Remote Probe
+            <Radio size={14} style={{ marginRight: "4px" }} />
+            {activeNetworkDetails?.agent_connected ? "Machine Connected" : "Connect This Machine"}
           </button>
           <button
             type="button"
@@ -5848,16 +5949,23 @@ const LanScannerPage = () => {
         </div>
 
         {/* SCAN RESULT BANNER */}
-        {lanDevicesResult && (
+        {lanDevicesResult && (() => {
+          const isAgentNeeded = ["agent_required", "waiting_for_agent", "unreachable_network", "public_ip_rejected"].includes(lanDevicesResult.status);
+          const hasConflicts = (lanDevicesResult.duplicate_ips && lanDevicesResult.duplicate_ips.length > 0) || duplicateIpsList.length > 0;
+          return (
           <div
             style={{
               marginTop: "16px",
               padding: "12px 16px",
               borderRadius: "8px",
-              background: (lanDevicesResult.duplicate_ips && lanDevicesResult.duplicate_ips.length > 0) || duplicateIpsList.length > 0
+              background: isAgentNeeded
+                ? "#fffbeb"
+                : hasConflicts
                 ? "rgba(239, 68, 68, 0.08)"
                 : "rgba(16, 185, 129, 0.12)",
-              border: (lanDevicesResult.duplicate_ips && lanDevicesResult.duplicate_ips.length > 0) || duplicateIpsList.length > 0
+              border: isAgentNeeded
+                ? "1.5px solid #f59e0b"
+                : hasConflicts
                 ? "1.5px solid #ef4444"
                 : "1px solid #10b981",
               display: "flex",
@@ -5867,24 +5975,54 @@ const LanScannerPage = () => {
               gap: "10px",
             }}
           >
-            <div style={{ fontSize: "13px", color: (lanDevicesResult.duplicate_ips && lanDevicesResult.duplicate_ips.length > 0) || duplicateIpsList.length > 0 ? "#991b1b" : "#10b981" }}>
-              <CheckCircle2 size={16} color="#16a34a" style={{ marginRight: "6px" }} /> <strong>Network Scan Completed ({lanDevicesResult.interface && lanDevicesResult.interface !== "all" ? lanDevicesResult.interface : "All LAN + WLAN Interfaces"}):</strong> Discovered <strong>{lanDevicesResult.devices_discovered}</strong> active device(s) on network <code>{lanDevicesResult.network}</code>. Reconciled and synced with NETOPS database.
-              {((lanDevicesResult.duplicate_ips && lanDevicesResult.duplicate_ips.length > 0) || duplicateIpsList.length > 0) && (
-                <div style={{ marginTop: "6px", fontWeight: "700", color: "#b91c1c", display: "flex", alignItems: "center", gap: "6px" }}>
-                  <AlertTriangle size={14} color="#d97706" />
-                  <span><strong>IP Conflict Alert:</strong> {lanDevicesResult.duplicate_ips?.length || duplicateIpsList.length} duplicate IP address(es) detected ({(lanDevicesResult.duplicate_ips?.map(d => d.ip_address) || duplicateIpsList).join(", ")}). See highlighted duplicate machines below to avoid network collision.</span>
+            <div style={{ fontSize: "13px", color: isAgentNeeded ? "#92400e" : (hasConflicts ? "#991b1b" : "#065f46"), flex: 1 }}>
+              {isAgentNeeded ? (
+                <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
+                  <AlertTriangle size={16} color="#d97706" style={{ flexShrink: 0, marginTop: "2px" }} />
+                  <div>
+                    <strong>Local Machine Connection Required to Scan This Site:</strong>{" "}
+                    {lanDevicesResult.message}
+                  </div>
                 </div>
+              ) : (
+                <>
+                  <CheckCircle2 size={16} color="#16a34a" style={{ marginRight: "6px" }} />{" "}
+                  <strong>
+                    Network Scan Completed ({lanDevicesResult.interface && lanDevicesResult.interface !== "all" ? lanDevicesResult.interface : "All LAN + WLAN Interfaces"}
+                    {lanDevicesResult.scan_source === "remote_agent" && lanDevicesResult.agent_hostname ? ` via ${lanDevicesResult.agent_hostname}` : ""}):
+                  </strong>{" "}
+                  Discovered <strong>{lanDevicesResult.devices_discovered}</strong> active device(s) on private network <code>{lanDevicesResult.network}</code>. Reconciled and synced with NETOPS database.
+                  {hasConflicts && (
+                    <div style={{ marginTop: "6px", fontWeight: "700", color: "#b91c1c", display: "flex", alignItems: "center", gap: "6px" }}>
+                      <AlertTriangle size={14} color="#d97706" />
+                      <span><strong>IP Conflict Alert:</strong> {lanDevicesResult.duplicate_ips?.length || duplicateIpsList.length} duplicate IP address(es) detected ({(lanDevicesResult.duplicate_ips?.map(d => d.ip_address) || duplicateIpsList).join(", ")}). See highlighted duplicate machines below to avoid network collision.</span>
+                    </div>
+                  )}
+                </>
               )}
             </div>
-            <button
-              className="secondary-button small"
-              onClick={() => setLanDevicesResult(null)}
-              style={{ padding: "2px 8px", fontSize: "11px" }}
-            >
-              Dismiss
-            </button>
+            <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+              {isAgentNeeded && (
+                <button
+                  type="button"
+                  className="primary-button small"
+                  onClick={() => setShowProbeModal(true)}
+                  style={{ background: "#d97706", borderColor: "#b45309", color: "#ffffff", fontWeight: "700", padding: "6px 12px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "5px" }}
+                >
+                  <Radio size={13} /> Connect This Machine
+                </button>
+              )}
+              <button
+                className="secondary-button small"
+                onClick={() => setLanDevicesResult(null)}
+                style={{ padding: "2px 8px", fontSize: "11px" }}
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
-        )}
+          );
+        })()}
         {/* ACTIVE FILTER NOTICE */}
         {((!isAllInterfaces && filterTableByInterface) || hasInterfaceMismatch) && (
           <div
@@ -16206,17 +16344,20 @@ const EndpointUpdatesPage = () => {
   };
 
   // ------------------------------------------------------------
-  // REMOTE CLIENT SCANNER PROBE MODAL
+  // CONNECT THIS MACHINE / REMOTE LAN & WLAN CONNECTOR MODAL
   // ------------------------------------------------------------
   const renderProbeModal = () => {
     if (!showProbeModal) return null;
 
     const token = localStorage.getItem("netops_token") || "";
-    const siteName = selectedNetwork && selectedNetwork !== "all" ? selectedNetwork : "Remote Network";
-    const targetNet = detectedSubnet || "192.168.1.0/24";
+    const siteName = (selectedNetwork && selectedNetwork !== "all" && selectedNetwork !== "current") ? selectedNetwork : "auto";
+    // Never pass public ISP IPs or stale hardcoded subnets — let the connector auto-detect the machine's real private LAN/WLAN!
     const ifaceParam = selectedInterface && selectedInterface !== "all" ? ` --interface "${selectedInterface}"` : "";
-    const curlCmd = `curl -sSL "${API_URL}/discovery/probe-script" | python3 - --server "${API_URL}" --token "${token}" --network "${targetNet}" --network-name "${siteName}"${ifaceParam}`;
-    const winCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-RestMethod -Uri '${API_URL}/discovery/probe-script' | python - --server '${API_URL}' --token '${token}' --network '${targetNet}' --network-name '${siteName}'${ifaceParam}"`;
+    const siteParam = siteName !== "auto" ? ` --network-name "${siteName}"` : "";
+    const curlCmd = `curl -sSL "${API_URL}/discovery/probe-script" | python3 - --watch --server "${API_URL}" --token "${token}"${siteParam}${ifaceParam}`;
+    const winCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-RestMethod -Uri '${API_URL}/discovery/probe-script' | python - --watch --server '${API_URL}' --token '${token}'${siteParam}${ifaceParam}"`;
+    const isAgentConnected = Boolean(activeNetworkDetails?.agent_connected);
+    const agentInfo = activeNetworkDetails?.agent_info || null;
 
     return (
       <div
@@ -16266,10 +16407,10 @@ const EndpointUpdatesPage = () => {
           >
             <div>
               <div style={{ color: "#38bdf8", fontSize: "11px", fontWeight: "700", textTransform: "uppercase", letterSpacing: "0.08em" }}>
-                REMOTE NETWORK DISCOVERY
+                LIVE LOCAL LAN &amp; WLAN CONNECTOR
               </div>
               <div style={{ fontSize: "18px", fontWeight: "700", display: "flex", alignItems: "center", gap: "8px", marginTop: "4px" }}>
-                <Radio size={18} style={{ marginRight: "8px" }} /> NETOPS Remote LAN Probe
+                <Radio size={18} style={{ marginRight: "8px" }} /> Connect This Machine to NETOPS
               </div>
             </div>
             <button
@@ -16289,19 +16430,51 @@ const EndpointUpdatesPage = () => {
 
           {/* Body */}
           <div style={{ padding: "20px", display: "flex", flexDirection: "column", gap: "16px" }}>
-            <div style={{ background: "rgba(56, 189, 248, 0.08)", border: "1px solid rgba(56, 189, 248, 0.25)", borderRadius: "8px", padding: "12px 16px" }}>
-              <div style={{ fontWeight: "600", color: "#38bdf8", marginBottom: "4px", fontSize: "13px" }}>
-                Why is the remote probe required?
-              </div>
-              <div style={{ fontSize: "12px", color: "#cbd5e1", lineHeight: "1.5" }}>
-                When you are at a remote site or when the NETOPS server is hosted in the cloud, web browsers cannot directly broadcast raw Layer 2 ARP packets to remote private subnets. Running this zero-dependency Python probe from any computer at that site discovers all local devices and syncs them directly into your dashboard.
-              </div>
+            {/* Live Connection Status */}
+            <div
+              style={{
+                background: isAgentConnected ? "rgba(16, 185, 129, 0.14)" : "rgba(56, 189, 248, 0.08)",
+                border: isAgentConnected ? "1.5px solid #10b981" : "1px solid rgba(56, 189, 248, 0.25)",
+                borderRadius: "8px",
+                padding: "12px 16px",
+              }}
+            >
+              {isAgentConnected ? (
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
+                  <div>
+                    <div style={{ fontWeight: "700", color: "#34d399", marginBottom: "3px", fontSize: "13px", display: "flex", alignItems: "center", gap: "6px" }}>
+                      <CheckCircle2 size={15} /> Machine Connected Live: {agentInfo?.hostname || "Local Agent"}
+                    </div>
+                    <div style={{ fontSize: "12px", color: "#d1fae5", lineHeight: "1.45" }}>
+                      Auto-detected private LAN/WLAN: <strong>{agentInfo?.default_network || activeNetworkDetails?.default_network}</strong>
+                      {agentInfo?.active_ssid ? <> (Wi-Fi: <strong>{agentInfo.active_ssid}</strong>)</> : null}. Clicking <strong>Scan</strong> will immediately discover all devices on this network so you can approve, block, reject, schedule, or control internet access.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="primary-button small"
+                    style={{ background: "#10b981", borderColor: "#059669", color: "#ffffff", fontWeight: "700", padding: "7px 14px", fontSize: "12px" }}
+                    onClick={() => scanAllLanDevices(agentInfo?.default_network || activeNetworkDetails?.default_network, "all")}
+                  >
+                    <Radar size={13} style={{ marginRight: "5px" }} /> Scan All Devices Now
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div style={{ fontWeight: "600", color: "#38bdf8", marginBottom: "4px", fontSize: "13px" }}>
+                    Why connect your machine?
+                  </div>
+                  <div style={{ fontSize: "12px", color: "#cbd5e1", lineHeight: "1.5" }}>
+                    From the browser, websites only see your ISP&apos;s public WAN IP (not private LAN addresses like <code>192.168.50.0/24</code>) and cannot send Layer-2 ARP discovery packets. Running this lightweight connector on your laptop or PC auto-detects your site&apos;s real private LAN/WLAN subnet, streams all devices live whenever you click <strong>Scan</strong>, and syncs Approve, Block, Reject, Schedule, and Allow/Deny Internet actions.
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Quick 1-Liner Linux / macOS */}
             <div>
               <div style={{ fontSize: "13px", fontWeight: "600", color: "#f1f5f9", marginBottom: "6px" }}>
-                <Terminal size={14} style={{ marginRight: "6px" }} /> Linux / macOS / WSL (1-Liner)
+                <Terminal size={14} style={{ marginRight: "6px" }} /> Linux / macOS / WSL (Live 1-Liner)
               </div>
               <div style={{ background: "#020617", border: "1px solid #1e293b", borderRadius: "6px", padding: "10px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
                 <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "monospace" }}>
@@ -16325,7 +16498,7 @@ const EndpointUpdatesPage = () => {
             {/* Quick 1-Liner Windows */}
             <div>
               <div style={{ fontSize: "13px", fontWeight: "600", color: "#f1f5f9", marginBottom: "6px" }}>
-                <Laptop size={14} style={{ marginRight: "6px" }} /> Windows PowerShell (1-Liner)
+                <Laptop size={14} style={{ marginRight: "6px" }} /> Windows PowerShell (Live 1-Liner)
               </div>
               <div style={{ background: "#020617", border: "1px solid #1e293b", borderRadius: "6px", padding: "10px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
                 <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "monospace" }}>
@@ -16349,24 +16522,24 @@ const EndpointUpdatesPage = () => {
             {/* 1-Click Launchers */}
             <div>
               <div style={{ fontSize: "13px", fontWeight: "600", color: "#f1f5f9", marginBottom: "6px" }}>
-                <Download size={15} style={{ marginRight: "6px" }} /> 1-Click Launcher Scripts
+                <Download size={15} style={{ marginRight: "6px" }} /> 1-Click Live Connector Scripts
               </div>
               <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
                 <a
                   href={`${API_URL}/discovery/launcher/windows?token=${encodeURIComponent(token)}&network_name=${encodeURIComponent(siteName)}`}
                   className="secondary-button"
                   style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", padding: "8px 14px", color: "#f8fafc", background: "#1e293b", border: "1px solid #334155", borderRadius: "6px" }}
-                  download="scan_wifi.bat"
+                  download="connect_netops_windows.bat"
                 >
-                  <Download size={13} style={{ marginRight: "4px" }} /> Download scan_wifi.bat (Windows)
+                  <Download size={13} style={{ marginRight: "4px" }} /> Download Windows Connector (.bat)
                 </a>
                 <a
                   href={`${API_URL}/discovery/launcher/linux-mac?token=${encodeURIComponent(token)}&network_name=${encodeURIComponent(siteName)}`}
                   className="secondary-button"
                   style={{ textDecoration: "none", display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", padding: "8px 14px", color: "#f8fafc", background: "#1e293b", border: "1px solid #334155", borderRadius: "6px" }}
-                  download="scan_wifi.sh"
+                  download="connect_netops_linux_mac.sh"
                 >
-                  <Download size={13} style={{ marginRight: "4px" }} /> Download scan_wifi.sh (Linux/macOS)
+                  <Download size={13} style={{ marginRight: "4px" }} /> Download Linux/macOS Connector (.sh)
                 </a>
                 <a
                   href={`${API_URL}/discovery/probe-script`}

@@ -3,12 +3,13 @@ import subprocess
 import threading
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..services.discovery import detect_local_subnets
+from ..services.agent_registry import get_online_agents
+from ..services.discovery import detect_local_subnets, is_private_lan_network
 from ..models.device import Device
 from ..models.device_vulnerability import DeviceVulnerability
 from ..models.endpoint_update import EndpointUpdate
@@ -43,6 +44,12 @@ from ..services.auth_service import get_optional_current_user, require_admin, re
 from ..services.firewall.manager import get_active_firewall_driver
 from ..services.l2_quarantine import quarantine_device_l2, restore_device_l2, add_iptables_quarantine_ip, is_protected
 from ..services.endpoint_health_monitor import suppress_mac_from_auto_registration
+from ..services.hostname_utils import (
+    is_synthetic_hostname,
+    normalize_mac,
+    reconcile_hostname_for_ip,
+    same_physical_endpoint,
+)
 from ..services.sophos_enforcement import is_sophos_configured, sophos_block_device
 from ..services.device_troubleshooter import run_device_diagnostics, apply_diagnostic_fix
 from ..services.cve_scanner_service import (
@@ -165,30 +172,45 @@ def attach_update_information(devices: list[Device], db: Session):
     hostname_to_update = {}
 
     for report in endpoint_updates:
-        if report.mac_address:
-            norm_mac = (
-                report.mac_address.replace(":", "").replace("-", "").upper()
-            )
+        norm_mac = normalize_mac(report.mac_address)
+        if norm_mac:
             if norm_mac not in mac_to_update:
                 mac_to_update[norm_mac] = report
 
-        if report.ip_address and report.ip_address not in ip_to_update:
-            ip_to_update[report.ip_address] = report
+        # Only index MAC-less reports in IP/hostname fallback tables so two different physical MACs never collide
+        if not norm_mac:
+            if report.ip_address and report.ip_address not in ip_to_update:
+                ip_to_update[report.ip_address] = report
 
-        if report.hostname and report.hostname.strip().lower() not in hostname_to_update:
-            hostname_to_update[report.hostname.strip().lower()] = report
+            if (
+                report.hostname
+                and not is_synthetic_hostname(report.hostname)
+                and report.hostname.strip().lower() not in hostname_to_update
+            ):
+                hostname_to_update[report.hostname.strip().lower()] = report
 
     try:
         completed_jobs = db.scalars(
             select(PatchJob)
-            .where(PatchJob.status == "COMPLETED")
+            .where(
+                PatchJob.status == "COMPLETED",
+                or_(PatchJob.action.is_(None), PatchJob.action != "REBOOT_MACHINE"),
+            )
             .order_by(PatchJob.completed_at.desc())
             .limit(500)
         ).all()
         comp_job_device_ids = {j.device_id for j in completed_jobs if isinstance(j, PatchJob) and j.device_id}
-        comp_job_macs = {j.mac_address.replace(":", "").replace("-", "").upper() for j in completed_jobs if isinstance(j, PatchJob) and j.mac_address}
-        comp_job_hosts = {j.hostname.lower() for j in completed_jobs if isinstance(j, PatchJob) and j.hostname}
-        comp_job_ips = {j.ip_address for j in completed_jobs if isinstance(j, PatchJob) and j.ip_address}
+        comp_job_macs = {normalize_mac(j.mac_address) for j in completed_jobs if isinstance(j, PatchJob) and normalize_mac(j.mac_address)}
+        comp_job_hosts = {
+            j.hostname.strip().lower()
+            for j in completed_jobs
+            if isinstance(j, PatchJob) and not normalize_mac(j.mac_address) and j.hostname and not is_synthetic_hostname(j.hostname)
+        }
+        comp_job_ips = {
+            j.ip_address
+            for j in completed_jobs
+            if isinstance(j, PatchJob) and not normalize_mac(j.mac_address) and j.ip_address
+        }
     except Exception:
         comp_job_device_ids = set()
         comp_job_macs = set()
@@ -196,15 +218,11 @@ def attach_update_information(devices: list[Device], db: Session):
         comp_job_ips = set()
 
     for device in devices:
-        norm_dev_mac = (
-            device.mac_address.replace(":", "").replace("-", "").upper()
-            if device.mac_address
-            else None
-        )
+        norm_dev_mac = normalize_mac(device.mac_address)
         has_completed_job = (
             (device.id in comp_job_device_ids)
             or (norm_dev_mac and norm_dev_mac in comp_job_macs)
-            or (device.hostname and device.hostname.strip().lower() in comp_job_hosts)
+            or (device.hostname and not is_synthetic_hostname(device.hostname) and device.hostname.strip().lower() in comp_job_hosts)
             or (device.ip_address and device.ip_address in comp_job_ips)
         )
         is_non_comp = (
@@ -223,10 +241,25 @@ def attach_update_information(devices: list[Device], db: Session):
             matched_report = mac_to_update.get(norm_dev_mac)
 
         if not matched_report and device.ip_address:
-            matched_report = ip_to_update.get(device.ip_address)
+            cand = ip_to_update.get(device.ip_address)
+            if cand is not None and same_physical_endpoint(device.mac_address, cand.mac_address, ip_a=device.ip_address, ip_b=cand.ip_address):
+                matched_report = cand
 
-        if not matched_report and device.hostname:
-            matched_report = hostname_to_update.get(device.hostname.strip().lower())
+        if not matched_report and device.hostname and not is_synthetic_hostname(device.hostname):
+            cand = hostname_to_update.get(device.hostname.strip().lower())
+            if cand is not None and same_physical_endpoint(device.mac_address, cand.mac_address, host_a=device.hostname, host_b=cand.hostname):
+                matched_report = cand
+
+        reconciled_h = reconcile_hostname_for_ip(
+            current_hostname=device.hostname,
+            incoming_hostname=matched_report.hostname if matched_report else None,
+            ip_address=device.ip_address,
+            device_type=device.device_type,
+            mac_address=device.mac_address,
+            fallback_id=device.id,
+        )
+        if reconciled_h:
+            device.hostname = reconciled_h
 
         if has_completed_job or is_non_comp:
             device.update_status = "up_to_date"
@@ -241,8 +274,6 @@ def attach_update_information(devices: list[Device], db: Session):
                 device.os_version = "Latest"
                 device.last_update_check = getattr(device, "last_update_check", None) or datetime.now(timezone.utc)
         elif matched_report:
-            if not device.hostname and matched_report.hostname:
-                device.hostname = matched_report.hostname
             device.update_status = matched_report.update_status
             device.pending_updates = matched_report.pending_updates
             if (device.pending_updates is not None and device.pending_updates == 0) and device.update_status == "updates_available":
@@ -276,10 +307,11 @@ def attach_update_information(devices: list[Device], db: Session):
                 device.update_status = "updates_available" if existing_pend > 0 else "up_to_date"
             elif existing_up:
                 device.update_status = existing_up
-                device.pending_updates = 0 if existing_up == "up_to_date" else 3
+                device.pending_updates = 0
             else:
-                device.update_status = "updates_available" if is_comp else "up_to_date"
-                device.pending_updates = 3 if is_comp else 0
+                # Never fabricate fake pending updates when no agent/live check has reported any
+                device.update_status = "up_to_date"
+                device.pending_updates = 0
 
             device.security_updates = 1 if (device.pending_updates and device.pending_updates > 0) else 0
             device.last_update_check = getattr(device, "last_update_check", None) or datetime.now(timezone.utc)
@@ -299,6 +331,7 @@ def get_devices(
     scope: str | None = None,
     network_name: str | None = None,
     subnet: str | None = None,
+    http_request: Request = None,
     current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
@@ -342,22 +375,47 @@ def get_devices(
 
     devices = list(db.scalars(query).all())
 
-    # If network_name is 'current' or specific subnet requested, filter strictly by IP subnet
+    # If network_name is 'current' or specific private subnet requested, filter strictly by IP subnet
+    # Never let a public ISP CIDR (e.g. 102.0.19.0/24) filter out legitimate private LAN devices.
     if clean_net == "current" or subnet:
         subnets_to_match = []
-        if subnet and "/" in subnet:
+        if subnet and "/" in subnet and is_private_lan_network(subnet.strip()):
             try:
                 subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
             except Exception:
                 pass
         if clean_net == "current":
+            # Include any live connected agent's private LAN/WLAN subnets for this user/site
             try:
-                subnets_info = detect_local_subnets()
-                for if_info in subnets_info.get("interfaces", []):
-                    if not if_info.get("is_virtual") and if_info.get("network"):
-                        subnets_to_match.append(ipaddress.ip_network(if_info["network"], strict=False))
+                req_pub_ip = None
+                if http_request is not None:
+                    cf_ip = http_request.headers.get("cf-connecting-ip")
+                    fwd = http_request.headers.get("x-forwarded-for")
+                    req_pub_ip = (cf_ip or (fwd.split(",")[0] if fwd else None) or http_request.headers.get("x-real-ip") or "").strip() or None
+                agents = get_online_agents(
+                    owner_id=current_user.id,
+                    client_public_ip=req_pub_ip,
+                    include_all_owners=is_admin,
+                )
+                for ag in agents:
+                    if req_pub_ip and ag.get("client_public_ip") and ag.get("client_public_ip") != req_pub_ip:
+                        continue
+                    for a_if in ag.get("interfaces", []):
+                        a_net = a_if.get("network")
+                        if a_net and is_private_lan_network(a_net):
+                            subnets_to_match.append(ipaddress.ip_network(a_net, strict=False))
+                    if ag.get("default_network") and is_private_lan_network(ag["default_network"]):
+                        subnets_to_match.append(ipaddress.ip_network(ag["default_network"], strict=False))
             except Exception:
                 pass
+            if not subnets_to_match:
+                try:
+                    subnets_info = detect_local_subnets()
+                    for if_info in subnets_info.get("interfaces", []):
+                        if not if_info.get("is_virtual") and if_info.get("network") and is_private_lan_network(if_info["network"]):
+                            subnets_to_match.append(ipaddress.ip_network(if_info["network"], strict=False))
+                except Exception:
+                    pass
 
         if subnets_to_match:
             def _in_any_subnet(ip_str: str | None) -> bool:
@@ -1583,11 +1641,15 @@ def _purge_device_records(db: Session, device: Device):
         )
     )
 
-    # 4. Endpoint update telemetry reports
+    # 4. Endpoint update telemetry reports (avoid deleting another MAC's telemetry via synthetic hostname collision)
     if mac:
-        conditions = [EndpointUpdate.mac_address == mac]
-        if hostname:
-            conditions.append(EndpointUpdate.hostname == hostname)
+        norm_del_mac = normalize_mac(mac)
+        conditions = [
+            EndpointUpdate.mac_address == mac,
+            func.upper(func.replace(func.replace(EndpointUpdate.mac_address, ":", ""), "-", "")) == norm_del_mac,
+        ]
+        if hostname and not is_synthetic_hostname(hostname):
+            conditions.append((EndpointUpdate.hostname == hostname) & (EndpointUpdate.mac_address.is_(None)))
         db.execute(delete(EndpointUpdate).where(or_(*conditions)))
 
     # 5. Device events

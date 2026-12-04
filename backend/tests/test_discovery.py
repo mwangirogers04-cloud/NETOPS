@@ -355,12 +355,248 @@ def test_agent_sync_marks_disconnected_device_offline(db_session):
 def test_detect_local_subnets_with_connected_client_ip():
     from backend.app.services.discovery import detect_local_subnets
 
-    # When client connects from 192.168.88.100
+    # When client connects from private LAN 192.168.88.100
     res = detect_local_subnets(client_ip="192.168.88.100")
     assert res["default_network"] == "192.168.88.0/24"
     assert res["client_ip"] == "192.168.88.100"
     assert res["client_network"] == "192.168.88.0/24"
+    assert res["is_remote_client"] is False
     assert any(i.get("network") == "192.168.88.0/24" for i in res["interfaces"])
+
+
+@pytest.mark.parametrize("public_ip", ["102.0.19.252", "41.89.10.5", "8.8.8.8", "100.64.12.34"])
+def test_detect_local_subnets_rejects_isp_public_ip(public_ip):
+    from backend.app.services.discovery import detect_local_subnets, is_private_lan_network
+
+    res = detect_local_subnets(client_ip=public_ip)
+    assert res["client_ip"] is None
+    assert res["client_network"] is None
+    assert res["client_public_ip"] == public_ip
+    assert res["is_remote_client"] is True
+    assert is_private_lan_network(res["default_network"])
+    assert not any(public_ip.rsplit(".", 1)[0] in (i.get("network") or "") for i in res["interfaces"])
+
+
+@pytest.mark.parametrize("public_cidr", ["102.0.19.0/24", "8.8.8.0/24", "100.64.0.0/24", "169.254.1.0/24"])
+def test_discovery_rejects_public_isp_network_without_scanning(public_cidr):
+    with patch("backend.app.services.discovery.subprocess.run") as mock_run:
+        with pytest.raises(ValueError):
+            discover_devices(public_cidr)
+    mock_run.assert_not_called()
+
+
+def test_local_subnets_uses_connected_remote_agent_private_lan():
+    from starlette.requests import Request
+    from backend.app.api.discovery import get_local_subnets
+    from backend.app.services.agent_registry import clear_agent_registry, register_agent_heartbeat
+
+    clear_agent_registry()
+    try:
+        register_agent_heartbeat(
+            agent_id="laptop-office-50",
+            owner_id=1,
+            hostname="field-laptop",
+            os_name="Linux",
+            network="192.168.50.0/24",
+            network_name="Wi-Fi (ClientOfficeWiFi)",
+            interface="wlan0",
+            interfaces=[
+                {
+                    "interface": "wlan0",
+                    "ip": "192.168.50.42",
+                    "cidr": "192.168.50.42/24",
+                    "network": "192.168.50.0/24",
+                    "is_virtual": False,
+                    "is_wireless": True,
+                    "medium": "wireless",
+                    "ssid": "ClientOfficeWiFi",
+                    "label": "Wi-Fi WLAN (wlan0 • ClientOfficeWiFi)",
+                    "gateway": "192.168.50.1",
+                    "is_default": True,
+                }
+            ],
+            default_gateway="192.168.50.1",
+            active_ssid="ClientOfficeWiFi",
+            client_public_ip="102.0.19.252",
+        )
+
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/discovery/local-subnets",
+            "headers": [(b"cf-connecting-ip", b"102.0.19.252")],
+            "client": ("127.0.0.1", 12345),
+        }
+        req = Request(scope)
+        res = get_local_subnets(request=req, client_ip=None, current_user=None)
+
+        assert res["agent_connected"] is True
+        assert res["default_network"] == "192.168.50.0/24"
+        assert res["client_network"] == "192.168.50.0/24"
+        assert res["client_public_ip"] == "102.0.19.252"
+        assert res["active_ssid"] == "ClientOfficeWiFi"
+        assert res["agent_info"]["hostname"] == "field-laptop"
+        assert any(i.get("network") == "192.168.50.0/24" for i in res["interfaces"])
+    finally:
+        clear_agent_registry()
+
+
+def test_scan_rejects_public_isp_cidr_when_no_agent_connected(db_session):
+    from starlette.requests import Request
+    from backend.app.api.discovery import run_discovery_scan, DiscoveryRequest
+    from backend.app.services.agent_registry import clear_agent_registry
+
+    clear_agent_registry()
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/discovery/scan",
+        "headers": [(b"cf-connecting-ip", b"102.0.19.252")],
+        "client": ("127.0.0.1", 12345),
+    }
+    req = Request(scope)
+    res = run_discovery_scan(
+        request=DiscoveryRequest(network="102.0.19.252"),
+        http_request=req,
+        current_user=None,
+        db=db_session,
+    )
+    assert res["status"] == "public_ip_rejected"
+    assert res["devices_discovered"] == 0
+    assert res["devices"] == []
+
+
+def test_remote_agent_ondemand_scan_dispatch_end_to_end(db_session):
+    import threading
+    import time
+    from starlette.requests import Request
+    from backend.app.api.discovery import (
+        run_discovery_scan,
+        sync_agent_devices,
+        DiscoveryRequest,
+        AgentSyncRequest,
+        AgentDeviceItem,
+    )
+    from backend.app.services.agent_registry import (
+        clear_agent_registry,
+        pop_pending_scan_commands,
+        register_agent_heartbeat,
+    )
+
+    clear_agent_registry()
+    try:
+        register_agent_heartbeat(
+            agent_id="remote-office-50",
+            owner_id=1,
+            hostname="office-pc",
+            os_name="Windows 11",
+            network="192.168.50.0/24",
+            network_name="Wi-Fi (Office50)",
+            interface="wlan0",
+            active_ssid="Office50",
+            client_public_ip="102.0.19.252",
+        )
+
+        # Simulate connected agent picking up the queued scan command and syncing discovered devices
+        def _agent_worker():
+            for _ in range(40):
+                cmds = pop_pending_scan_commands("remote-office-50")
+                if cmds:
+                    cmd = cmds[0]
+                    worker_db = TestingSessionLocal()
+                    try:
+                        sync_req = AgentSyncRequest(
+                            network="192.168.50.0/24",
+                            interface="wlan0",
+                            network_name="Wi-Fi (Office50)",
+                            agent_id="remote-office-50",
+                            hostname="office-pc",
+                            scan_request_id=cmd["scan_request_id"],
+                            devices=[
+                                AgentDeviceItem(
+                                    mac_address="50:0F:F5:11:22:33",
+                                    ip_address="192.168.50.1",
+                                    hostname="Router-Gateway",
+                                    vendor="TP-Link Technologies",
+                                    device_type="router",
+                                    network_interface="wlan0",
+                                ),
+                                AgentDeviceItem(
+                                    mac_address="A4:83:E7:44:55:66",
+                                    ip_address="192.168.50.25",
+                                    hostname="Staff-Laptop",
+                                    vendor="Apple Inc.",
+                                    device_type="computer",
+                                    network_interface="wlan0",
+                                ),
+                            ],
+                        )
+                        sync_agent_devices(request=sync_req, current_user=None, db=worker_db)
+                    finally:
+                        worker_db.close()
+                    return
+                time.sleep(0.05)
+
+        t = threading.Thread(target=_agent_worker, daemon=True)
+        t.start()
+
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/discovery/scan",
+            "headers": [(b"cf-connecting-ip", b"102.0.19.252")],
+            "client": ("127.0.0.1", 12345),
+        }
+        req = Request(scope)
+
+        # Temporarily clear PYTEST_CURRENT_TEST so remote-agent dispatch path executes live
+        with patch.dict("os.environ", {"PYTEST_CURRENT_TEST": ""}):
+            res = run_discovery_scan(
+                request=DiscoveryRequest(network="102.0.19.0/24", interface="all"),
+                http_request=req,
+                current_user=None,
+                db=db_session,
+            )
+
+        t.join(timeout=3)
+        assert res["status"] == "completed"
+        assert res["scan_source"] == "remote_agent"
+        assert res["agent_hostname"] == "office-pc"
+        assert res["network"] == "192.168.50.0/24"
+        assert res["devices_discovered"] == 2
+        returned_ips = {d["ip_address"] for d in res["devices"]}
+        assert returned_ips == {"192.168.50.1", "192.168.50.25"}
+    finally:
+        clear_agent_registry()
+
+
+def test_netops_probe_private_lan_filters():
+    from agent.netops_probe import (
+        is_private_lan_ip,
+        is_private_lan_network,
+        is_virtual_or_vpn_interface,
+    )
+
+    assert is_private_lan_ip("192.168.50.10") is True
+    assert is_private_lan_ip("10.10.0.5") is True
+    assert is_private_lan_ip("172.16.4.8") is True
+    assert is_private_lan_ip("102.0.19.252") is False
+    assert is_private_lan_ip("100.64.1.1") is False
+    assert is_private_lan_ip("169.254.1.5") is False
+    assert is_private_lan_ip("127.0.0.1") is False
+
+    assert is_private_lan_network("192.168.50.0/24") is True
+    assert is_private_lan_network("102.0.19.0/24") is False
+    assert is_private_lan_network("100.64.0.0/24") is False
+
+    assert is_virtual_or_vpn_interface("docker0") is True
+    assert is_virtual_or_vpn_interface("wg0") is True
+    assert is_virtual_or_vpn_interface("tailscale0") is True
+    assert is_virtual_or_vpn_interface("vEthernet (WSL)") is True
+    assert is_virtual_or_vpn_interface("wlan0") is False
+    assert is_virtual_or_vpn_interface("wlp2s0") is False
+    assert is_virtual_or_vpn_interface("eth0") is False
+
 
 
 

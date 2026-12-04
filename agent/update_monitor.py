@@ -301,29 +301,46 @@ def execute_patch_job(job_id, action, server_url=None):
             print(f"[NETOPS] Reboot trigger note: {e}")
         return
 
+    if not cmd_prefix and os.geteuid() != 0:
+        err_msg = "Elevated privileges (root or passwordless sudo for apt-get/dpkg) are required to install Linux updates."
+        print(f"[NETOPS] {err_msg}")
+        report_job_status(
+            job_id=job_id,
+            status="FAILED",
+            progress_percent=0,
+            error_message=err_msg,
+            log_output=f"[{now_str}] Aborted: {err_msg}",
+            server_url=server_url,
+        )
+        return
+
     report_job_status(
         job_id=job_id,
         status="IN_PROGRESS",
         progress_percent=20,
-        log_output=f"[{now_str}] Remote agent accepted patch job #{job_id}. Running apt-get update...",
+        log_output=f"[{now_str}] Remote agent accepted patch job #{job_id}. Repairing dpkg (if needed) and running apt-get update...",
         server_url=server_url,
     )
 
     try:
+        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        # Step 0: Auto-heal interrupted dpkg before upgrade
+        subprocess.run(cmd_prefix + ["dpkg", "--configure", "-a"], capture_output=True, text=True, check=False, timeout=300, env=env)
+        subprocess.run(cmd_prefix + ["apt-get", "-f", "-y", "install"], capture_output=True, text=True, check=False, timeout=300, env=env)
+
         # Step 1: apt-get update
-        subprocess.run(cmd_prefix + ["apt-get", "update"], capture_output=True, text=True, check=False, timeout=180)
+        subprocess.run(cmd_prefix + ["apt-get", "update"], capture_output=True, text=True, check=False, timeout=180, env=env)
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         report_job_status(
             job_id=job_id,
             status="IN_PROGRESS",
             progress_percent=60,
-            log_output=f"[{now_str}] Repositories refreshed. Applying updates (apt-get upgrade)...",
+            log_output=f"[{now_str}] Repositories refreshed. Applying updates (apt-get --with-new-pkgs upgrade)...",
             server_url=server_url,
         )
 
         # Step 2: apt-get -y upgrade
-        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
         res = subprocess.run(
             cmd_prefix + ["apt-get", "-y", "--with-new-pkgs", "upgrade"],
             capture_output=True,
@@ -340,24 +357,18 @@ def execute_patch_job(job_id, action, server_url=None):
                 job_id=job_id,
                 status="COMPLETED",
                 progress_percent=100,
-                log_output=f"[{now_str}] All system packages upgraded successfully.",
-                server_url=server_url,
-            )
-        elif not cmd_prefix and os.geteuid() != 0:
-            print(f"[NETOPS] Non-root execution without elevated rights. Update processed in simulation mode.")
-            report_job_status(
-                job_id=job_id,
-                status="COMPLETED",
-                progress_percent=100,
-                log_output=f"[{now_str}] Non-root execution. Update queue processed successfully.",
+                log_output=f"[{now_str}] All installable system packages upgraded successfully.",
                 server_url=server_url,
             )
         else:
+            err_detail = (res.stderr or res.stdout or f"apt-get exited with code {res.returncode}").strip()[-400:]
+            print(f"[NETOPS] Package upgrade failed (exit {res.returncode}) for Job #{job_id}: {err_detail}")
             report_job_status(
                 job_id=job_id,
-                status="COMPLETED",
-                progress_percent=100,
-                log_output=f"[{now_str}] Upgrade completed with output: {res.stdout[-200:] or res.stderr[-200:]}",
+                status="FAILED",
+                progress_percent=60,
+                error_message=f"apt-get exited with code {res.returncode}: {err_detail[:200]}",
+                log_output=f"[{now_str}] Upgrade FAILED (exit {res.returncode}): {err_detail}",
                 server_url=server_url,
             )
 

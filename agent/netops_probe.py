@@ -1,36 +1,47 @@
 #!/usr/bin/env python3
 """
-NETOPS Remote LAN Scanner Probe
---------------------------------
-Cross-platform client scanner that discovers devices connected to the local
-physical network (home, office, or remote branch) and securely syncs them to
-your cloud-hosted NETOPS dashboard.
+NETOPS Remote LAN / WLAN Connector & Scanner Agent
+---------------------------------------------------
+Cross-platform client agent that connects your machine on any home, office, or
+remote branch network to your NETOPS dashboard (https://www.netops.co.ke).
 
-Features Zero-Blindspot Discovery:
-- Multi-protocol device awakening (NetBIOS, mDNS, SSDP, LLMNR)
-- Multi-vector probing (Layer 2 ARP, Layer 3 ICMP, Layer 4 TCP SYN connect)
-- Full OS ARP / Neighbour cache harvesting (Windows, Linux, macOS)
-- Authentic IEEE OUI MAC vendor resolution & device classification
+Key Capabilities:
+- Strictly detects private RFC 1918 LAN & WLAN subnets (10/8, 172.16/12, 192.168/16)
+  and NEVER selects public ISP WAN IPs, CGNAT, loopback, VPN, or virtual adapters.
+- Multi-layer Zero-Blindspot Discovery across wired LAN and Wi-Fi WLAN:
+  * Multi-protocol device awakening (NetBIOS, mDNS, SSDP, LLMNR)
+  * Layer 2 ARP sweep (arp-scan on Linux when available) + OS ARP/neighbor harvest
+  * Concurrent ICMP ping & TCP SYN connect probes
+  * Expanded IEEE OUI MAC vendor resolution & device classification
+- Live Connected Mode (--watch):
+  * Registers this machine's real private LAN/WLAN subnet(s) with NETOPS Cloud
+  * Automatically adapts when switching Wi-Fi or Ethernet networks
+  * Responds within seconds when you click the Scan icon in netops.co.ke
+  * Continuously syncs Approve, Reject, Block, Allow/Deny Internet & Schedule policies
 
 Usage:
-    python netops_probe.py --server https://your-netops-domain.com --token YOUR_JWT_TOKEN
-    python netops_probe.py --interactive
+    python netops_probe.py --watch --server https://api.netops.co.ke --token YOUR_JWT_TOKEN
+    python netops_probe.py --once  --server https://api.netops.co.ke --token YOUR_JWT_TOKEN
 """
 
 import argparse
 import concurrent.futures
+import hashlib
 import ipaddress
 import json
 import os
 import platform
 import re
+import shutil
 import socket
 import subprocess
 import sys
-import urllib.request
+import threading
+import time
 import urllib.error
+import urllib.request
 
-# Ensure agent directory is on sys.path for host_firewall
+# Ensure agent directory is on sys.path for optional host_firewall
 PROBE_DIR = os.path.dirname(os.path.abspath(__file__))
 if PROBE_DIR not in sys.path:
     sys.path.insert(0, PROBE_DIR)
@@ -40,6 +51,51 @@ try:
 except ImportError:
     host_firewall = None
 
+
+RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+
+VIRTUAL_OR_VPN_KEYWORDS = (
+    "lo",
+    "loopback",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "vmnet",
+    "vmware",
+    "vbox",
+    "virtualbox",
+    "hyper-v",
+    "vethernet",
+    "wsl",
+    "cni",
+    "flannel",
+    "cali",
+    "tun",
+    "tap",
+    "wg",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "zt",
+    "utun",
+    "ppp",
+    "openvpn",
+    "nordlynx",
+    "warp",
+    "cloudflare",
+    "wwan",
+    "rmnet",
+    "ccmni",
+    "bluetooth",
+    "teredo",
+    "isatap",
+    "npcap",
+)
 
 COMMON_OUI_MAP = {
     # Sophos Security Gateways
@@ -121,16 +177,16 @@ COMMON_OUI_MAP = {
     # VMware
     "00:0C:29": "VMware Inc.",
     "00:50:56": "VMware Inc.",
-    # Espressif IoT (ESP32, ESP8266, smart plugs)
+    # Espressif IoT
     "24:0A:C4": "Espressif Inc.",
     "30:AE:A4": "Espressif Inc.",
     "84:F3:EB": "Espressif Inc.",
     "A4:CF:12": "Espressif Inc.",
-    # Amazon (Echo, Fire TV, Ring)
+    # Amazon
     "FC:65:DE": "Amazon Technologies",
     "50:DC:E7": "Amazon Technologies",
     "74:C2:46": "Amazon Technologies",
-    # Google (Chromecast, Nest, Home)
+    # Google
     "54:60:09": "Google LLC",
     "F4:F5:D8": "Google LLC",
     "D8:6C:63": "Google LLC",
@@ -138,7 +194,7 @@ COMMON_OUI_MAP = {
     "F0:9F:C2": "Ubiquiti Networks",
     "B4:FB:E4": "Ubiquiti Networks",
     "78:8A:20": "Ubiquiti Networks",
-    # Hikvision & Dahua (CCTV Cameras)
+    # Hikvision & Dahua
     "C4:2F:90": "Hikvision Digital",
     "BC:BA:C2": "Dahua Technology",
     # Brother / Epson
@@ -147,11 +203,52 @@ COMMON_OUI_MAP = {
     # Synology / QNAP NAS
     "00:11:32": "Synology Inc.",
     "00:08:9B": "QNAP Systems",
-    # Lenovo / Huawei / Xiaomi
+    # Lenovo / Huawei / Xiaomi / ZTE / ASUS / Netgear / D-Link
     "70:72:3C": "Lenovo",
     "00:E0:FC": "Huawei Technologies",
     "64:09:80": "Xiaomi Communications",
+    "00:1F:C6": "ASUSTek Computer",
+    "00:14:6C": "Netgear",
+    "00:1B:11": "D-Link Corporation",
 }
+
+
+def is_private_lan_ip(ip_address):
+    """Return True strictly for RFC 1918 private IPv4 LAN addresses (excludes public/ISP, CGNAT, loopback, link-local)."""
+    if not ip_address or not isinstance(ip_address, str):
+        return False
+    try:
+        obj = ipaddress.ip_address(ip_address.strip())
+        if obj.version != 4:
+            return False
+        return any(obj in block for block in RFC1918_NETWORKS)
+    except Exception:
+        return False
+
+
+def is_private_lan_network(network_cidr):
+    """Return True strictly for RFC 1918 private IPv4 CIDR subnets."""
+    if not network_cidr or not isinstance(network_cidr, str) or "/" not in network_cidr:
+        return False
+    try:
+        net = ipaddress.ip_network(network_cidr.strip(), strict=False)
+        if net.version != 4 or net.prefixlen < 8:
+            return False
+        return any(net.subnet_of(block) for block in RFC1918_NETWORKS)
+    except Exception:
+        return False
+
+
+def is_virtual_or_vpn_interface(name, description=""):
+    """Return True if an interface name/description corresponds to a virtual, loopback, Docker, or VPN adapter."""
+    n = (name or "").strip().lower()
+    d = (description or "").strip().lower()
+    if not n or n == "lo":
+        return True
+    for kw in VIRTUAL_OR_VPN_KEYWORDS:
+        if n.startswith(kw) or (len(kw) >= 4 and (kw in n or kw in d)):
+            return True
+    return False
 
 
 def resolve_mac_vendor(mac_address):
@@ -176,15 +273,23 @@ def classify_device_type(mac, hostname, vendor):
     v_low = (vendor or "").lower()
     h_low = (hostname or "").lower()
 
-    if any(k in v_low for k in ("sophos", "routerboard", "cisco", "tenda")) or any(k in h_low for k in ("router", "gateway", "modem")):
+    if any(k in v_low for k in ("sophos", "routerboard", "cisco", "tenda", "tp-link", "netgear", "d-link")) or any(
+        k in h_low for k in ("router", "gateway", "modem")
+    ):
         return "router"
-    if any(k in v_low for k in ("canon", "brother", "epson")) or any(k in h_low for k in ("printer", "laserjet", "deskjet")):
+    if any(k in v_low for k in ("canon", "brother", "epson")) or any(
+        k in h_low for k in ("printer", "laserjet", "deskjet")
+    ):
         return "printer"
     if any(k in v_low for k in ("apple", "xiaomi", "mobile", "phone")) or "phone" in h_low:
         return "phone"
-    if any(k in v_low for k in ("espressif", "amazon", "google", "hikvision", "dahua", "raspberry")) or any(k in h_low for k in ("tv", "cam", "iot", "sensor", "echo", "chromecast")):
+    if any(k in v_low for k in ("espressif", "amazon", "google", "hikvision", "dahua", "raspberry")) or any(
+        k in h_low for k in ("tv", "cam", "iot", "sensor", "echo", "chromecast")
+    ):
         return "iot"
-    if any(k in v_low for k in ("dell", "hp", "intel", "lenovo", "microsoft", "vmware", "realtek")) or any(k in h_low for k in ("pc", "laptop", "workstation", "desktop", "server")):
+    if any(k in v_low for k in ("dell", "hp", "intel", "lenovo", "microsoft", "vmware", "realtek", "asus")) or any(
+        k in h_low for k in ("pc", "laptop", "workstation", "desktop", "server")
+    ):
         return "computer"
 
     try:
@@ -197,54 +302,381 @@ def classify_device_type(mac, hostname, vendor):
     return "computer"
 
 
-def get_local_ip_and_subnet():
-    """Detect local IP and approximate subnet range (defaults to /24)."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def _normalize_mac(mac):
+    if not mac:
+        return None
+    clean = mac.strip().upper().replace("-", ":")
+    octets = clean.split(":")
+    if len(octets) != 6:
+        return None
     try:
-        s.connect(("8.8.8.8", 80))
-        local_ip = s.getsockname()[0]
+        norm = ":".join(f"{int(o, 16):02X}" for o in octets)
     except Exception:
-        local_ip = "127.0.0.1"
-    finally:
-        s.close()
+        return None
+    if norm in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+        return None
+    return norm
 
-    if local_ip.startswith("127."):
-        return "127.0.0.1", "127.0.0.1/32"
 
-    parts = local_ip.split(".")
-    subnet = f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
-    return local_ip, subnet
+def _is_linux_wireless(iface):
+    if not iface:
+        return False
+    low = iface.lower()
+    if low.startswith(("wlan", "wl", "wifi", "ath", "ra")):
+        return True
+    return os.path.isdir(f"/sys/class/net/{iface}/wireless") or os.path.isdir(f"/sys/class/net/{iface}/phy80211")
+
+
+def _get_linux_ssid(iface):
+    try:
+        out = subprocess.check_output(["iw", "dev", iface, "link"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("SSID:"):
+                return s.split("SSID:", 1)[1].strip() or None
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(["iwgetid", iface, "-r"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        if out.strip():
+            return out.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _get_windows_wifi_ssid():
+    try:
+        out = subprocess.check_output(["netsh", "wlan", "show", "interfaces"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        for line in out.splitlines():
+            if re.match(r"^\s*SSID\s*:", line) and "BSSID" not in line:
+                ssid = line.split(":", 1)[1].strip()
+                if ssid:
+                    return ssid
+    except Exception:
+        pass
+    return None
+
+
+def _detect_linux_private_interfaces():
+    interfaces = []
+    default_iface = None
+    default_gw = None
+    default_src = None
+
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        for line in out.splitlines():
+            parts = line.split()
+            if "via" in parts and "dev" in parts:
+                gw = parts[parts.index("via") + 1]
+                dev = parts[parts.index("dev") + 1]
+                src = parts[parts.index("src") + 1] if "src" in parts else None
+                if not is_virtual_or_vpn_interface(dev):
+                    default_iface = dev
+                    default_gw = gw if is_private_lan_ip(gw) else None
+                    default_src = src if is_private_lan_ip(src) else None
+                    break
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "scope", "global"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            iface = parts[1]
+            cidr = parts[3]
+            ip_only = cidr.split("/")[0]
+            if not is_private_lan_ip(ip_only):
+                continue
+            if is_virtual_or_vpn_interface(iface):
+                continue
+            try:
+                net_obj = ipaddress.ip_interface(cidr).network
+                # Clamp overly wide masks to /24 for local scanning if > /22
+                scan_net = str(net_obj) if net_obj.prefixlen >= 22 else str(ipaddress.ip_network(f"{ip_only}/24", strict=False))
+                if not is_private_lan_network(scan_net):
+                    continue
+            except Exception:
+                continue
+
+            wireless = _is_linux_wireless(iface)
+            ssid = _get_linux_ssid(iface) if wireless else None
+            mac = None
+            sysfs_mac = f"/sys/class/net/{iface}/address"
+            if os.path.exists(sysfs_mac):
+                try:
+                    with open(sysfs_mac, "r", encoding="utf-8") as f:
+                        mac = _normalize_mac(f.read().strip())
+                except Exception:
+                    pass
+
+            is_default = (default_src and ip_only == default_src) or (default_iface and iface == default_iface)
+            interfaces.append({
+                "interface": iface,
+                "ip": ip_only,
+                "mac": mac,
+                "cidr": cidr,
+                "network": scan_net,
+                "is_virtual": False,
+                "is_wireless": wireless,
+                "medium": "wireless" if wireless else "wired",
+                "ssid": ssid,
+                "label": f"{'Wi-Fi WLAN' if wireless else 'Wired LAN'} ({iface}{f' • {ssid}' if ssid else ''})",
+                "gateway": default_gw if iface == default_iface else None,
+                "is_default": bool(is_default),
+            })
+    except Exception:
+        pass
+
+    return interfaces, default_iface, default_gw
+
+
+def _detect_windows_private_interfaces():
+    interfaces = []
+    default_iface = None
+    default_gw = None
+    wifi_ssid = _get_windows_wifi_ssid()
+
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' };"
+        "$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric;"
+        "$defIdx = if ($routes) { $routes[0].ifIndex } else { -1 };"
+        "$defGw = if ($routes) { $routes[0].NextHop } else { '' };"
+        "$out = @();"
+        "foreach ($a in $adapters) {"
+        "  $ips = Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4;"
+        "  foreach ($ip in $ips) {"
+        "    $out += [PSCustomObject]@{"
+        "      alias=$a.Name; desc=$a.InterfaceDescription; mac=$a.MacAddress;"
+        "      ip=$ip.IPAddress; prefix=$ip.PrefixLength; ifIndex=$a.ifIndex;"
+        "      isDefault=($a.ifIndex -eq $defIdx); gw=if($a.ifIndex -eq $defIdx){$defGw}else{''}"
+        "    }"
+        "  }"
+        "};"
+        "$out | ConvertTo-Json -Compress"
+    )
+    try:
+        raw = subprocess.check_output(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=6,
+        ).strip()
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            for item in parsed:
+                ip_only = (item.get("ip") or "").strip()
+                alias = (item.get("alias") or "").strip()
+                desc = (item.get("desc") or "").strip()
+                if not is_private_lan_ip(ip_only):
+                    continue
+                if is_virtual_or_vpn_interface(alias, desc):
+                    continue
+                prefix = int(item.get("prefix") or 24)
+                cidr = f"{ip_only}/{prefix}"
+                net_obj = ipaddress.ip_interface(cidr).network
+                scan_net = str(net_obj) if net_obj.prefixlen >= 22 else str(ipaddress.ip_network(f"{ip_only}/24", strict=False))
+                if not is_private_lan_network(scan_net):
+                    continue
+                wireless = any(k in f"{alias} {desc}".lower() for k in ("wi-fi", "wifi", "wireless", "wlan", "802.11"))
+                norm_iface = "wlan0" if wireless else "eth0"
+                gw = (item.get("gw") or "").strip()
+                if gw and not is_private_lan_ip(gw):
+                    gw = None
+                is_def = bool(item.get("isDefault"))
+                if is_def:
+                    default_iface = norm_iface
+                    default_gw = gw
+                ssid = wifi_ssid if wireless else None
+                interfaces.append({
+                    "interface": norm_iface,
+                    "os_interface": alias,
+                    "ip": ip_only,
+                    "mac": _normalize_mac(item.get("mac")),
+                    "cidr": cidr,
+                    "network": scan_net,
+                    "is_virtual": False,
+                    "is_wireless": wireless,
+                    "medium": "wireless" if wireless else "wired",
+                    "ssid": ssid,
+                    "label": f"{'Wi-Fi WLAN' if wireless else 'Wired LAN'} ({alias}{f' • {ssid}' if ssid else ''})",
+                    "gateway": gw,
+                    "is_default": is_def,
+                })
+    except Exception:
+        pass
+
+    return interfaces, default_iface, default_gw
+
+
+def _detect_macos_private_interfaces():
+    interfaces = []
+    default_iface = None
+    default_gw = None
+    try:
+        out = subprocess.check_output(["route", "-n", "get", "default"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("interface:"):
+                default_iface = s.split(":", 1)[1].strip()
+            elif s.startswith("gateway:"):
+                gw = s.split(":", 1)[1].strip()
+                if is_private_lan_ip(gw):
+                    default_gw = gw
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(["ifconfig"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+        current_iface = None
+        current_mac = None
+        for line in out.splitlines():
+            if not line.startswith(("\t", " ")) and ":" in line:
+                current_iface = line.split(":", 1)[0].strip()
+                current_mac = None
+                continue
+            if not current_iface or is_virtual_or_vpn_interface(current_iface):
+                continue
+            s = line.strip()
+            if s.startswith("ether "):
+                current_mac = _normalize_mac(s.split()[1])
+            elif s.startswith("inet "):
+                pts = s.split()
+                ip_only = pts[1]
+                if not is_private_lan_ip(ip_only):
+                    continue
+                mask_prefix = 24
+                if "netmask" in pts:
+                    try:
+                        hex_mask = pts[pts.index("netmask") + 1]
+                        mask_int = int(hex_mask, 16)
+                        mask_prefix = bin(mask_int).count("1")
+                    except Exception:
+                        mask_prefix = 24
+                cidr = f"{ip_only}/{mask_prefix}"
+                net_obj = ipaddress.ip_interface(cidr).network
+                scan_net = str(net_obj) if net_obj.prefixlen >= 22 else str(ipaddress.ip_network(f"{ip_only}/24", strict=False))
+                if not is_private_lan_network(scan_net):
+                    continue
+                wireless = current_iface == "en0"
+                is_def = current_iface == default_iface
+                interfaces.append({
+                    "interface": current_iface,
+                    "ip": ip_only,
+                    "mac": current_mac,
+                    "cidr": cidr,
+                    "network": scan_net,
+                    "is_virtual": False,
+                    "is_wireless": wireless,
+                    "medium": "wireless" if wireless else "wired",
+                    "ssid": None,
+                    "label": f"{'Wi-Fi WLAN' if wireless else 'Wired LAN'} ({current_iface})",
+                    "gateway": default_gw if is_def else None,
+                    "is_default": is_def,
+                })
+    except Exception:
+        pass
+
+    return interfaces, default_iface, default_gw
+
+
+def detect_private_interfaces():
+    """
+    Detect all active private RFC 1918 LAN & WLAN interfaces on this machine.
+    Guarantees ISP public IPs, CGNAT, loopback, VPNs, and virtual bridges are excluded.
+    """
+    system = platform.system().lower()
+    if system == "linux":
+        interfaces, default_iface, default_gw = _detect_linux_private_interfaces()
+    elif system == "windows":
+        interfaces, default_iface, default_gw = _detect_windows_private_interfaces()
+    elif system == "darwin":
+        interfaces, default_iface, default_gw = _detect_macos_private_interfaces()
+    else:
+        interfaces, default_iface, default_gw = [], None, None
+
+    # Socket fallback (strictly verified as private RFC 1918 IP)
+    if not interfaces:
+        local_ip = None
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("8.8.8.8", 80))
+            cand = s.getsockname()[0]
+            if is_private_lan_ip(cand):
+                local_ip = cand
+        except Exception:
+            pass
+        finally:
+            s.close()
+
+        if local_ip:
+            subnet = str(ipaddress.ip_network(f"{local_ip}/24", strict=False))
+            iface_name = default_iface or ("wlan0" if system == "windows" else "eth0")
+            interfaces.append({
+                "interface": iface_name,
+                "ip": local_ip,
+                "mac": None,
+                "cidr": f"{local_ip}/24",
+                "network": subnet,
+                "is_virtual": False,
+                "is_wireless": iface_name.startswith(("wl", "wifi")),
+                "medium": "wireless" if iface_name.startswith(("wl", "wifi")) else "wired",
+                "ssid": _get_windows_wifi_ssid() if system == "windows" else None,
+                "label": f"Local Network ({iface_name})",
+                "gateway": default_gw,
+                "is_default": True,
+            })
+
+    # Ensure exactly one primary/default interface appears first
+    interfaces.sort(key=lambda x: (not x.get("is_default", False), x.get("is_virtual", False)))
+    if interfaces and not any(i.get("is_default") for i in interfaces):
+        interfaces[0]["is_default"] = True
+
+    primary = interfaces[0] if interfaces else None
+    return {
+        "default_network": primary["network"] if primary else None,
+        "default_ip": primary["ip"] if primary else None,
+        "default_interface": (primary["interface"] if primary else default_iface) or "wlan0",
+        "default_gateway": (primary.get("gateway") if primary else None) or default_gw,
+        "active_ssid": primary.get("ssid") if primary else None,
+        "interfaces": interfaces,
+    }
+
+
+def get_local_ip_and_subnet():
+    """Detect primary private RFC 1918 local IP and subnet range."""
+    info = detect_private_interfaces()
+    if info.get("default_ip") and info.get("default_network"):
+        return info["default_ip"], info["default_network"]
+    return "127.0.0.1", "127.0.0.1/32"
 
 
 def get_local_interface():
-    """Detect local active network interface name (e.g. wlan0, eth0, Wi-Fi, Ethernet)."""
-    system = platform.system().lower()
-    try:
-        if system == "linux":
-            out = subprocess.check_output(["ip", "-4", "route", "get", "8.8.8.8"], text=True, stderr=subprocess.DEVNULL)
-            parts = out.split()
-            if "dev" in parts:
-                return parts[parts.index("dev") + 1]
-        elif system == "darwin":
-            out = subprocess.check_output(["route", "-n", "get", "default"], text=True, stderr=subprocess.DEVNULL)
-            for line in out.splitlines():
-                if "interface:" in line:
-                    return line.split(":")[1].strip()
-        elif system == "windows":
-            out = subprocess.check_output(["netsh", "wlan", "show", "interfaces"], text=True, stderr=subprocess.DEVNULL)
-            if "State" in out and "connected" in out.lower():
-                return "wlan0"
-    except Exception:
-        pass
-    return "wlan0"
+    """Detect primary local active private LAN/WLAN interface name."""
+    info = detect_private_interfaces()
+    return info.get("default_interface") or "wlan0"
+
+
+def get_stable_agent_id(net_info):
+    """Build a deterministic agent ID for this host machine."""
+    host = socket.gethostname() or platform.node() or "netops-host"
+    macs = sorted({i.get("mac") for i in net_info.get("interfaces", []) if i.get("mac")})
+    seed = f"{host}|{'|'.join(macs)}|{platform.system()}"
+    short_hash = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:10]
+    safe_host = re.sub(r"[^a-zA-Z0-9_-]", "-", host)[:24]
+    return f"{safe_host}-{short_hash}"
 
 
 def awaken_silent_devices(network_cidr):
     """
     Transmit multi-protocol awakening broadcast and multicast frames
     (NetBIOS UDP 137, mDNS UDP 5353, SSDP UDP 1900, LLMNR UDP 5355).
-    Forces sleeping smartphones in 802.11 PSM, firewalled Windows endpoints,
-    and smart home IoT devices to wake up and reply.
     """
     try:
         net = ipaddress.ip_network(network_cidr, strict=False)
@@ -302,6 +734,44 @@ def awaken_silent_devices(network_cidr):
     except Exception:
         pass
 
+    # LLMNR Multicast (UDP 5355 to 224.0.0.252)
+    try:
+        llmnr_query = (
+            b'\x12\x34\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+            b'\x04wpad\x00\x00\x01\x00\x01'
+        )
+        s_l = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        s_l.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        s_l.settimeout(0.2)
+        try:
+            s_l.sendto(llmnr_query, ("224.0.0.252", 5355))
+        finally:
+            s_l.close()
+    except Exception:
+        pass
+
+
+def _run_linux_arp_scan(network_cidr, interface=None):
+    """Use arp-scan on Linux when available for fast Layer-2 LAN/WLAN discovery."""
+    if platform.system().lower() != "linux" or not shutil.which("arp-scan"):
+        return {}
+    found = {}
+    cmd = ["arp-scan", "--retry=2", "--timeout=600"]
+    if interface and interface != "all" and os.path.exists(f"/sys/class/net/{interface}"):
+        cmd.extend(["--interface", interface])
+    cmd.append(network_cidr)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and is_private_lan_ip(parts[0]):
+                mac = _normalize_mac(parts[1])
+                if mac:
+                    found[parts[0]] = mac
+    except Exception:
+        pass
+    return found
+
 
 def get_arp_table():
     """Read local OS ARP / Neighbour cache across Windows, Linux, and macOS."""
@@ -310,58 +780,52 @@ def get_arp_table():
 
     try:
         if system == "windows":
-            output = subprocess.check_output(["arp", "-a"], text=True, stderr=subprocess.DEVNULL)
+            output = subprocess.check_output(["arp", "-a"], text=True, stderr=subprocess.DEVNULL, timeout=4)
             for line in output.splitlines():
                 parts = line.split()
-                if len(parts) >= 2:
-                    ip = parts[0]
-                    mac = parts[1].replace("-", ":").upper()
-                    if re.match(r"^([0-9A-F]{2}[:-]){5}([0-9A-F]{2})$", mac) and mac != "00:00:00:00:00:00":
-                        mac_table[ip] = mac
+                if len(parts) >= 2 and is_private_lan_ip(parts[0]):
+                    mac = _normalize_mac(parts[1])
+                    if mac:
+                        mac_table[parts[0]] = mac
         else:
-            # Linux: check /proc/net/arp first for direct kernel bindings
             if os.path.exists("/proc/net/arp"):
                 try:
-                    with open("/proc/net/arp", "r") as f:
+                    with open("/proc/net/arp", "r", encoding="utf-8") as f:
                         for line in f.readlines()[1:]:
                             p = line.split()
-                            if len(p) >= 4:
-                                ip = p[0]
-                                flags = p[2]
-                                mac = p[3].upper().replace("-", ":")
-                                if flags in ("0x2", "0x6", "0x4") and len(mac) == 17 and mac != "00:00:00:00:00:00":
-                                    mac_table[ip] = mac
+                            if len(p) >= 4 and is_private_lan_ip(p[0]) and p[2] in ("0x2", "0x6", "0x4"):
+                                mac = _normalize_mac(p[3])
+                                if mac:
+                                    mac_table[p[0]] = mac
                 except Exception:
                     pass
 
-            # Linux: ip neigh show
             try:
-                output = subprocess.check_output(["ip", "neigh"], text=True, stderr=subprocess.DEVNULL)
+                output = subprocess.check_output(["ip", "-4", "neigh", "show"], text=True, stderr=subprocess.DEVNULL, timeout=3)
                 for line in output.splitlines():
                     parts = line.split()
                     if len(parts) >= 5 and "lladdr" in parts:
-                        idx = parts.index("lladdr")
+                        state = parts[-1].upper()
+                        if state in ("FAILED", "INCOMPLETE"):
+                            continue
                         ip = parts[0]
-                        mac = parts[idx + 1].upper().replace("-", ":")
-                        if len(mac) == 17 and mac != "00:00:00:00:00:00":
-                            mac_table[ip] = mac
+                        if is_private_lan_ip(ip):
+                            mac = _normalize_mac(parts[parts.index("lladdr") + 1])
+                            if mac:
+                                mac_table[ip] = mac
             except Exception:
                 pass
 
-            # macOS / BSD: arp -an
             try:
-                output = subprocess.check_output(["arp", "-an"], text=True, stderr=subprocess.DEVNULL)
+                output = subprocess.check_output(["arp", "-an"], text=True, stderr=subprocess.DEVNULL, timeout=3)
                 for line in output.splitlines():
                     parts = line.split()
                     if len(parts) >= 4:
                         ip = parts[1].strip("()")
-                        mac = parts[3].upper()
-                        # Normalize single-digit hex e.g. 0:1a:2b -> 00:1A:2B
-                        octets = mac.split(":")
-                        if len(octets) == 6:
-                            norm_mac = ":".join(f"{int(o, 16):02X}" for o in octets if o)
-                            if len(norm_mac) == 17 and norm_mac != "00:00:00:00:00:00":
-                                mac_table[ip] = norm_mac
+                        if is_private_lan_ip(ip):
+                            mac = _normalize_mac(parts[3])
+                            if mac:
+                                mac_table[ip] = mac
             except Exception:
                 pass
     except Exception:
@@ -375,11 +839,10 @@ def probe_host(ip):
     Multi-vector probe for a single IP address:
     1. ICMP ping
     2. TCP SYN connect probes to high-frequency service ports (80, 443, 445, 139, 22, 5357)
-    Returns ip if host responded to ping OR TCP.
-    Even if firewalled, the TCP probe forces the local kernel to issue an ARP request!
+    Even if firewalled, the TCP probe forces the local OS kernel to issue a Layer 2 ARP request.
     """
     system = platform.system().lower()
-    ping_cmd = ["ping", "-n", "1", "-w", "400", ip] if system == "windows" else ["ping", "-c", "1", "-W", "1", ip]
+    ping_cmd = ["ping", "-n", "1", "-w", "350", ip] if system == "windows" else ["ping", "-c", "1", "-W", "1", ip]
 
     try:
         res = subprocess.run(ping_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.2)
@@ -388,14 +851,12 @@ def probe_host(ip):
     except Exception:
         pass
 
-    # Quick TCP socket connect probes (forces local OS to resolve ARP)
-    for port in (80, 443, 445, 139, 22, 5357):
+    for port in (80, 443, 445, 139, 22, 5357, 8080, 3389):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.12)
+            s.settimeout(0.10)
             code = s.connect_ex((ip, port))
             s.close()
-            # 0 is open, 111 (ECONNREFUSED) / 10061 on Windows means host responded with TCP RST
             if code in (0, 111, 10061):
                 return ip
         except Exception:
@@ -405,53 +866,71 @@ def probe_host(ip):
 
 
 def resolve_hostname(ip):
-    """Attempt reverse DNS resolution with fallback."""
+    """Attempt reverse DNS resolution with clean fallback."""
     try:
-        name = socket.gethostbyaddr(ip)[0]
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(0.5)
+        try:
+            name = socket.gethostbyaddr(ip)[0]
+        finally:
+            socket.setdefaulttimeout(old_timeout)
         if name and name != ip:
             return name
     except Exception:
         pass
-    return f"Host-{ip.replace('.', '-')}"
+    return f"HOST-{ip.replace('.', '-')}"
 
 
-def scan_local_subnet(network_cidr, max_workers=60, interface=None):
+def scan_local_subnet(network_cidr, max_workers=64, interface=None, local_ip=None, local_mac=None):
     """
-    Zero-Blindspot local subnet scan:
-    1. Transmits multi-protocol awakening broadcast/multicasts.
-    2. Concurrently probes all hosts with ICMP ping & TCP connect sweeps.
-    3. Harvests all active ARP/neighbour bindings from OS tables.
-    Guarantees no active endpoint (wired, wireless, sleeping, or firewalled) is left out.
+    Zero-Blindspot local subnet scan for a private RFC 1918 LAN/WLAN CIDR.
     """
+    if not is_private_lan_network(network_cidr):
+        print(f"[!] Refusing to scan non-private/ISP subnet '{network_cidr}'. Only private LAN/WLAN ranges are allowed.")
+        return []
+
     if not interface:
         interface = get_local_interface()
-    print(f"[*] Initiating Zero-Blindspot sweep on subnet: {network_cidr} (Interface: {interface}) ...")
+    print(f"[*] Sweeping private subnet {network_cidr} (Interface: {interface}) ...")
     net = ipaddress.ip_network(network_cidr, strict=False)
     hosts = [str(ip) for ip in net.hosts()][:254]
 
     # Step 1: Awaken quiet, sleeping, and firewalled endpoints
-    print("[*] Broadcasting multi-protocol awakening probes (NetBIOS, mDNS, SSDP, LLMNR)...")
     awaken_silent_devices(network_cidr)
 
-    # Step 2: Multi-vector probing sweep across all subnet IPs
-    print(f"[*] Concurrently probing {len(hosts)} IP addresses with ICMP and TCP SYN sweeps...")
-    live_ips = set()
+    # Step 2: Optional fast Layer-2 arp-scan on Linux
+    arp_scan_map = _run_linux_arp_scan(network_cidr, interface=interface)
+
+    # Step 3: Concurrent ICMP + TCP SYN sweep across subnet IPs
+    live_ips = set(arp_scan_map.keys())
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(probe_host, ip): ip for ip in hosts}
         for future in concurrent.futures.as_completed(futures):
-            res = future.result()
-            if res:
-                live_ips.add(res)
+            try:
+                res = future.result()
+                if res:
+                    live_ips.add(res)
+            except Exception:
+                pass
 
-    print(f"[+] Probing complete. Gathering kernel ARP and neighbor cache...")
     arp_cache = get_arp_table()
+    arp_cache.update(arp_scan_map)
 
-    # Step 3: Combine all IPs that responded OR exist in the ARP cache within this subnet!
     all_candidate_ips = set(live_ips)
     for arp_ip in arp_cache:
         try:
             if ipaddress.ip_address(arp_ip) in net:
                 all_candidate_ips.add(arp_ip)
+        except Exception:
+            pass
+
+    # Always include this machine itself if its IP belongs to this subnet
+    if local_ip and is_private_lan_ip(local_ip):
+        try:
+            if ipaddress.ip_address(local_ip) in net:
+                all_candidate_ips.add(local_ip)
+                if local_mac:
+                    arp_cache[local_ip] = local_mac
         except Exception:
             pass
 
@@ -461,18 +940,19 @@ def scan_local_subnet(network_cidr, max_workers=60, interface=None):
     for ip in sorted_ips:
         mac = arp_cache.get(ip)
         if not mac:
-            # Deterministic synthetic MAC fallback if host answered ping/TCP but ARP resolution was masked
             hex_ip = "".join(f"{int(o):02X}" for o in ip.split("."))
             mac = f"02:00:{hex_ip[:2]}:{hex_ip[2:4]}:{hex_ip[4:6]}:{hex_ip[6:]}"
 
-        hostname = resolve_hostname(ip)
-        vendor = resolve_mac_vendor(mac) or "Local Network Device"
-        dev_type = classify_device_type(mac, hostname, vendor)
+        is_self = bool(local_ip and ip == local_ip)
+        hostname = socket.gethostname() if is_self else resolve_hostname(ip)
+        vendor = "Local Machine" if is_self else (resolve_mac_vendor(mac) or "Local Network Device")
+        dev_type = "computer" if is_self else classify_device_type(mac, hostname, vendor)
 
-        if dev_type == "router" and not hostname.lower().startswith("router"):
-            hostname = f"Router-Gateway"
-        elif dev_type == "phone" and (not hostname or hostname.startswith("Host-")):
-            hostname = f"Phone-{ip.replace('.', '-')}"
+        if not is_self:
+            if dev_type == "router" and not hostname.lower().startswith("router"):
+                hostname = "Router-Gateway"
+            elif dev_type == "phone" and (not hostname or hostname.lower().startswith(("host-", "lan-host-"))):
+                hostname = f"Phone-{ip.replace('.', '-')}"
 
         devices.append({
             "ip_address": ip,
@@ -481,10 +961,67 @@ def scan_local_subnet(network_cidr, max_workers=60, interface=None):
             "vendor": vendor,
             "device_type": dev_type,
             "network_interface": interface,
+            "status": "online",
         })
 
-    print(f"[✓] Zero-Blindspot scan complete: Discovered {len(devices)} active LAN/WLAN endpoint(s).")
+    print(f"[✓] Discovered {len(devices)} active LAN/WLAN device(s) on {network_cidr} ({interface}).")
     return devices
+
+
+def scan_all_private_interfaces(net_info, target_network=None, target_interface=None):
+    """
+    Scan all active private LAN & WLAN interfaces (or a specific requested interface/subnet),
+    returning deduplicated devices plus the primary scanned private network.
+    """
+    ifaces = net_info.get("interfaces") or []
+    clean_req_iface = (target_interface or "").strip().lower()
+    if clean_req_iface in ("", "all"):
+        clean_req_iface = None
+
+    clean_req_net = (target_network or "").strip()
+    if clean_req_net and not is_private_lan_network(clean_req_net):
+        print(f"[!] Ignoring non-private requested network '{clean_req_net}'; using auto-detected private LAN.")
+        clean_req_net = ""
+
+    selected_targets = []
+    for item in ifaces:
+        if item.get("is_virtual"):
+            continue
+        if_name = item.get("interface") or "wlan0"
+        if clean_req_iface:
+            if clean_req_iface in ("wlan0", "wifi", "wireless") and not item.get("is_wireless") and if_name.lower() != clean_req_iface:
+                continue
+            if clean_req_iface in ("eth0", "lan", "wired") and item.get("is_wireless") and if_name.lower() != clean_req_iface:
+                continue
+            if clean_req_iface not in ("wlan0", "wifi", "wireless", "eth0", "lan", "wired") and if_name.lower() != clean_req_iface:
+                continue
+        net_cidr = clean_req_net or item.get("network")
+        if net_cidr and is_private_lan_network(net_cidr):
+            selected_targets.append((net_cidr, if_name, item.get("ip"), item.get("mac")))
+
+    if not selected_targets:
+        fb_net = clean_req_net or net_info.get("default_network")
+        if fb_net and is_private_lan_network(fb_net):
+            selected_targets.append((fb_net, net_info.get("default_interface") or "wlan0", net_info.get("default_ip"), None))
+
+    # Avoid scanning the exact same subnet twice on identical interface
+    seen_targets = set()
+    by_mac = {}
+    primary_net = None
+    for net_cidr, if_name, lip, lmac in selected_targets:
+        key = (net_cidr, if_name)
+        if key in seen_targets:
+            continue
+        seen_targets.add(key)
+        if not primary_net:
+            primary_net = net_cidr
+        found = scan_local_subnet(net_cidr, interface=if_name, local_ip=lip, local_mac=lmac)
+        for dev in found:
+            mac = (dev.get("mac_address") or "").upper()
+            if mac and mac not in by_mac:
+                by_mac[mac] = dev
+
+    return list(by_mac.values()), (primary_net or net_info.get("default_network") or "192.168.0.0/24")
 
 
 def login_for_token(server_url, username, password):
@@ -494,7 +1031,7 @@ def login_for_token(server_url, username, password):
     req = urllib.request.Request(
         endpoint,
         data=payload,
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", "User-Agent": "NETOPS-Agent/3.0"},
         method="POST",
     )
     try:
@@ -506,84 +1043,281 @@ def login_for_token(server_url, username, password):
         return None
 
 
-def sync_to_netops(server_url, token, network, devices, network_name="Remote Network", interface=None):
-    """Upload discovered devices to NETOPS cloud endpoint."""
+def _apply_host_enforcement(server_url, res_body, net_info):
+    """Apply router-agnostic OS host firewall quarantine/restore for THIS endpoint when instructed."""
+    if host_firewall is None or not isinstance(res_body, dict):
+        return
+    q_devs = res_body.get("quarantined_devices", [])
+    q_ips = {d.get("ip_address") for d in q_devs if d.get("ip_address")}
+    a_devs = res_body.get("allowed_devices", [])
+    a_ips = {d.get("ip_address") for d in a_devs if d.get("ip_address")}
+
+    local_ips = {i.get("ip") for i in net_info.get("interfaces", []) if i.get("ip")}
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if is_private_lan_ip(item[4][0]):
+                local_ips.add(item[4][0])
+    except Exception:
+        pass
+
+    if any(lip in q_ips for lip in local_ips):
+        if not host_firewall.is_host_quarantined():
+            print("[🔒 HOST QUARANTINE] This machine was blocked/quarantined in NETOPS. Engaging OS host firewall...")
+            host_firewall.quarantine_host(server_url)
+    elif any(lip in a_ips for lip in local_ips):
+        if host_firewall.is_host_quarantined():
+            print("[🔓 HOST RESTORE] This machine was allowed in NETOPS. Releasing OS host firewall...")
+            host_firewall.release_host()
+
+
+def send_heartbeat(server_url, token, agent_id, net_info, network_name="Remote Network"):
+    """Register/refresh this machine's private LAN/WLAN subnets and poll for browser Scan triggers & policies."""
+    endpoint = f"{server_url.rstrip('/')}/discovery/agent-heartbeat"
+    payload = {
+        "agent_id": agent_id,
+        "hostname": socket.gethostname() or platform.node(),
+        "os_name": f"{platform.system()} {platform.release()}",
+        "network": net_info.get("default_network"),
+        "network_name": network_name,
+        "interface": net_info.get("default_interface"),
+        "interfaces": net_info.get("interfaces", []),
+        "default_gateway": net_info.get("default_gateway"),
+        "active_ssid": net_info.get("active_ssid"),
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "NETOPS-Agent/3.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            res_body = json.loads(resp.read().decode())
+            _apply_host_enforcement(server_url, res_body, net_info)
+            return res_body
+    except Exception as exc:
+        print(f"[!] Heartbeat note: {exc}")
+        return None
+
+
+def sync_to_netops(
+    server_url,
+    token,
+    network,
+    devices,
+    network_name="Remote Network",
+    interface=None,
+    agent_id=None,
+    net_info=None,
+    scan_request_id=None,
+):
+    """Upload discovered devices to NETOPS cloud endpoint and apply returned policies."""
     if not interface:
-        interface = get_local_interface()
+        interface = (net_info.get("default_interface") if net_info else None) or get_local_interface()
     endpoint = f"{server_url.rstrip('/')}/discovery/agent-sync"
     payload = {
         "network": network,
         "interface": interface,
         "network_name": network_name,
         "devices": devices,
+        "agent_id": agent_id,
+        "hostname": socket.gethostname() or platform.node(),
+        "os_name": f"{platform.system()} {platform.release()}",
+        "interfaces": (net_info.get("interfaces") if net_info else None),
+        "default_gateway": (net_info.get("default_gateway") if net_info else None),
+        "active_ssid": (net_info.get("active_ssid") if net_info else None),
+        "scan_request_id": scan_request_id,
     }
-    data = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "NETOPS-Agent/3.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
     req = urllib.request.Request(
         endpoint,
-        data=data,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "NETOPS-Probe/2.0",
-        },
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
         method="POST",
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             res_body = json.loads(resp.read().decode())
-            print(f"[✓] Synchronization successful! Saved {res_body.get('devices_saved', len(devices))} devices under your account.")
-
-            # Universal Host Firewall Quarantine check
-            if host_firewall is not None:
-                q_devs = res_body.get("quarantined_devices", [])
-                q_ips = {d.get("ip_address") for d in q_devs if d.get("ip_address")}
-                a_devs = res_body.get("allowed_devices", [])
-                a_ips = {d.get("ip_address") for d in a_devs if d.get("ip_address")}
-
-                local_ips = set()
-                try:
-                    for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                        local_ips.add(item[4][0])
-                except Exception:
-                    pass
-
-                if any(lip in q_ips for lip in local_ips):
-                    if not host_firewall.is_host_quarantined():
-                        print("[🔒 HOST QUARANTINE] Device is quarantined in NETOPS. Engaging OS Host Firewall...")
-                        host_firewall.quarantine_host(server_url)
-                elif any(lip in a_ips for lip in local_ips):
-                    if host_firewall.is_host_quarantined():
-                        print("[🔓 HOST RESTORE] Device is allowed in NETOPS. Releasing OS Host Firewall...")
-                        host_firewall.release_host()
-
-            return True
+            print(
+                f"[✓] Synced {res_body.get('devices_saved', len(devices))} device(s) on "
+                f"{res_body.get('network', network)} ({res_body.get('network_name', network_name)})"
+            )
+            if net_info:
+                _apply_host_enforcement(server_url, res_body, net_info)
+            return res_body
     except urllib.error.HTTPError as e:
         print(f"[!] Server returned error: HTTP {e.code} - {e.read().decode()}")
-        return False
+        return None
     except Exception as e:
         print(f"[!] Failed to connect to NETOPS server: {e}")
-        return False
+        return None
+
+
+def _derive_site_name(explicit_name, net_info):
+    clean = (explicit_name or "").strip()
+    if clean and clean.lower() not in ("auto", "current", "remote network"):
+        return clean
+    if net_info.get("active_ssid"):
+        return f"Wi-Fi ({net_info['active_ssid']})"
+    if net_info.get("default_network"):
+        if net_info["default_network"].startswith("192.168.0."):
+            return "Home Network"
+        return f"Network ({net_info['default_network']})"
+    return clean or "Remote Network"
+
+
+def run_watch_loop(server_url, token, network_override=None, network_name_arg=None, interface_override=None, poll_interval=2.5, rescan_interval=45.0):
+    """
+    Live connected agent loop:
+    1. Auto-detects private LAN/WLAN subnets (re-detects automatically if Wi-Fi/LAN changes).
+    2. Registers with NETOPS Cloud so https://www.netops.co.ke immediately shows the real private subnet.
+    3. Immediately scans and streams all LAN/WLAN devices on startup.
+    4. Responds within seconds whenever the user clicks Scan in the browser.
+    5. Keeps device status and Approve/Block/Reject/Allow/Deny/Schedule enforcement in sync.
+    """
+    net_info = detect_private_interfaces()
+    agent_id = get_stable_agent_id(net_info)
+    site_name = _derive_site_name(network_name_arg, net_info)
+
+    print("=" * 68)
+    print("  NETOPS Live Local LAN / WLAN Connector (Connected Mode)")
+    print(f"  Server       : {server_url}")
+    print(f"  Agent ID     : {agent_id}")
+    print(f"  Private LAN  : {net_info.get('default_network') or 'Detecting...'}")
+    if net_info.get("active_ssid"):
+        print(f"  Wi-Fi SSID   : {net_info['active_ssid']}")
+    print("  Active NICs  :")
+    for item in net_info.get("interfaces", []):
+        print(f"    - {item.get('label')} -> {item.get('ip')} ({item.get('network')})")
+    print("=" * 68)
+    print("[*] Connected! Keep this window open while scanning or managing devices at https://www.netops.co.ke")
+    print("[*] Press Ctrl+C to disconnect.\n")
+
+    # 1. Immediate heartbeat so UI lights up "Machine Connected" right away
+    send_heartbeat(server_url, token, agent_id, net_info, network_name=site_name)
+
+    # 2. Immediate initial LAN/WLAN scan so devices appear right away
+    devices, primary_net = scan_all_private_interfaces(
+        net_info,
+        target_network=network_override,
+        target_interface=interface_override,
+    )
+    sync_to_netops(
+        server_url,
+        token,
+        primary_net,
+        devices,
+        network_name=site_name,
+        interface=interface_override or "all",
+        agent_id=agent_id,
+        net_info=net_info,
+    )
+
+    last_rescan_at = time.time()
+    last_subnet = net_info.get("default_network")
+    scan_lock = threading.Lock()
+
+    def _execute_scan_job(cmd_net, cmd_iface, cmd_site, scan_req_id=None):
+        if not scan_lock.acquire(blocking=False):
+            return
+        try:
+            fresh_info = detect_private_interfaces()
+            eff_site = _derive_site_name(cmd_site or network_name_arg, fresh_info)
+            found_devs, scanned_net = scan_all_private_interfaces(
+                fresh_info,
+                target_network=cmd_net or network_override,
+                target_interface=cmd_iface or interface_override,
+            )
+            sync_to_netops(
+                server_url,
+                token,
+                scanned_net,
+                found_devs,
+                network_name=eff_site,
+                interface=cmd_iface or "all",
+                agent_id=agent_id,
+                net_info=fresh_info,
+                scan_request_id=scan_req_id,
+            )
+        finally:
+            scan_lock.release()
+
+    try:
+        while True:
+            time.sleep(poll_interval)
+            net_info = detect_private_interfaces()
+            site_name = _derive_site_name(network_name_arg, net_info)
+            current_subnet = net_info.get("default_network")
+
+            # Auto-detect network change (e.g. switched Wi-Fi or plugged into a different site LAN)
+            if current_subnet and current_subnet != last_subnet:
+                print(f"[*] Network change detected: {last_subnet} -> {current_subnet} ({site_name}). Rescanning...")
+                last_subnet = current_subnet
+                last_rescan_at = time.time()
+                threading.Thread(
+                    target=_execute_scan_job,
+                    args=(current_subnet, interface_override, site_name, None),
+                    daemon=True,
+                ).start()
+
+            hb = send_heartbeat(server_url, token, agent_id, net_info, network_name=site_name)
+            if hb and hb.get("scan_commands"):
+                for cmd in hb["scan_commands"]:
+                    print(
+                        f"[⚡ SCAN TRIGGERED FROM WEB CONSOLE] "
+                        f"subnet={cmd.get('network') or current_subnet} iface={cmd.get('interface') or 'all'}"
+                    )
+                    last_rescan_at = time.time()
+                    threading.Thread(
+                        target=_execute_scan_job,
+                        args=(cmd.get("network"), cmd.get("interface"), cmd.get("network_name"), cmd.get("scan_request_id")),
+                        daemon=True,
+                    ).start()
+
+            # Periodic background sweep so newly connected/disconnected devices stay fresh
+            if (time.time() - last_rescan_at) >= rescan_interval:
+                last_rescan_at = time.time()
+                threading.Thread(
+                    target=_execute_scan_job,
+                    args=(network_override, interface_override, site_name, None),
+                    daemon=True,
+                ).start()
+    except KeyboardInterrupt:
+        print("\n[*] Disconnecting NETOPS Connector. Goodbye!")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NETOPS Remote Physical LAN Scanner Probe (Zero-Blindspot)")
+    parser = argparse.ArgumentParser(description="NETOPS Remote Physical LAN/WLAN Connector & Scanner")
     parser.add_argument("--server", default="https://api.netops.co.ke", help="NETOPS backend URL (defaults to https://api.netops.co.ke)")
     parser.add_argument("--token", help="Your NETOPS user authentication JWT token")
     parser.add_argument("--username", help="Your NETOPS account username")
     parser.add_argument("--password", help="Your NETOPS account password")
-    parser.add_argument("--network", help="Subnet to scan (defaults to auto-detected local LAN e.g. 192.168.1.0/24)")
-    parser.add_argument("--network-name", default=os.environ.get("NETOPS_NETWORK_NAME", "Remote Network"), help="Site / network label (defaults to 'Remote Network')")
-    parser.add_argument("--interface", default=None, help="Network interface being scanned (e.g. wlan0, eth0, auto-detected)")
-    parser.add_argument("--interactive", action="store_true", help="Prompt interactively for credentials and network")
+    parser.add_argument("--network", help="Optional private RFC 1918 subnet override (auto-detected by default)")
+    parser.add_argument("--network-name", default=os.environ.get("NETOPS_NETWORK_NAME", ""), help="Site / network label")
+    parser.add_argument("--interface", default=None, help="Optional interface filter (all, wlan0, eth0)")
+    parser.add_argument("--watch", "--daemon", dest="watch", action="store_true", help="Stay connected live to respond to browser scans & access actions")
+    parser.add_argument("--once", action="store_true", help="Run a single scan and exit")
+    parser.add_argument("--interval", type=float, default=2.5, help="Heartbeat polling interval in seconds (default: 2.5)")
+    parser.add_argument("--interactive", action="store_true", help="Prompt interactively for credentials")
 
     args = parser.parse_args()
 
     server_url = (args.server or "https://api.netops.co.ke").strip().rstrip("/")
     token = args.token
-    network = args.network
-    network_name = args.network_name or "Remote Network"
-    interface = args.interface or get_local_interface()
 
     if not token and (args.username and args.password):
         print(f"[*] Authenticating with {server_url} as {args.username}...")
@@ -594,7 +1328,7 @@ def main():
 
     if not token:
         print("=" * 64)
-        print("  NETOPS Remote Physical LAN Scanner (Zero-Blindspot)")
+        print("  NETOPS Remote Physical LAN / WLAN Connector")
         print(f"  Target Cloud Server: {server_url}")
         print("=" * 64)
         try:
@@ -610,18 +1344,45 @@ def main():
             print("\n[!] Canceled.")
             sys.exit(0)
 
-    local_ip, auto_subnet = get_local_ip_and_subnet()
-    if not network:
-        network = auto_subnet
-        print(f"[*] Auto-detected local IP: {local_ip} on subnet {network}")
+    if args.watch and not args.once:
+        run_watch_loop(
+            server_url=server_url,
+            token=token,
+            network_override=args.network,
+            network_name_arg=args.network_name,
+            interface_override=args.interface,
+            poll_interval=max(1.5, args.interval),
+        )
+        return
 
-    devices = scan_local_subnet(network, interface=interface)
-    print(f"[*] Discovered {len(devices)} device(s) on local physical network.")
+    # Single-shot scan mode
+    net_info = detect_private_interfaces()
+    agent_id = get_stable_agent_id(net_info)
+    site_name = _derive_site_name(args.network_name, net_info)
+
+    if args.network and not is_private_lan_network(args.network):
+        print(f"[!] Ignoring public/invalid --network '{args.network}'. Auto-detecting private LAN instead...")
+        args.network = None
+
+    devices, primary_net = scan_all_private_interfaces(
+        net_info,
+        target_network=args.network,
+        target_interface=args.interface,
+    )
+    print(f"[*] Discovered {len(devices)} device(s) on private network {primary_net}.")
     for d in devices:
         print(f"    - IP: {d['ip_address']:16} MAC: {d['mac_address']:17} [{d['vendor']}] Name: {d['hostname']}")
 
-    print(f"[*] Syncing {len(devices)} device(s) to {server_url} (Site: {network_name}, Interface: {interface}) ...")
-    sync_to_netops(server_url, token, network, devices, network_name=network_name, interface=interface)
+    sync_to_netops(
+        server_url,
+        token,
+        primary_net,
+        devices,
+        network_name=site_name,
+        interface=args.interface or net_info.get("default_interface") or "all",
+        agent_id=agent_id,
+        net_info=net_info,
+    )
     print("=" * 64)
     print("  All done! Refresh your dashboard at https://www.netops.co.ke")
     print("=" * 64)

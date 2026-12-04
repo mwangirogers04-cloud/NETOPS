@@ -39,6 +39,7 @@ from .api.user_monitoring import router as user_monitoring_router
 from .api.web_activity import router as web_activity_router
 
 from .services.auth_service import seed_default_users
+from .services.hostname_utils import reconcile_all_device_hostname_ip_collisions
 from .services.webhook_service import dispatch_security_alert, map_event_type_to_trigger
 from .services.switch_backup_service import execute_automated_backup_cycle, get_backup_schedule_settings
 
@@ -341,7 +342,12 @@ async def lifespan(app: FastAPI):
         try:
             seed_default_users(db)
             sync_quarantined_targets_from_db(db)
+            reconcile_stats = reconcile_all_device_hostname_ip_collisions(db)
+            if any(reconcile_stats.values()):
+                db.commit()
+                print(f"[STARTUP] Reconciled hostname/IP collisions: {reconcile_stats}")
         except Exception as exc:
+            db.rollback()
             print(f"[AUTH/L2] Error during startup sync: {exc}")
         finally:
             db.close()
