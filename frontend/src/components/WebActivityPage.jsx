@@ -54,7 +54,6 @@ export default function WebActivityPage({
   currentUser,
   getAuthHeaders,
 }) {
-  const [logs, setLogs] = useState([]);
   const [activeSessions, setActiveSessions] = useState([]);
   const [analytics, setAnalytics] = useState(null);
   const [policy, setPolicy] = useState(null);
@@ -63,7 +62,6 @@ export default function WebActivityPage({
   const [refreshing, setRefreshing] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [violationsOnly, setViolationsOnly] = useState(false);
-  const [timeRange, setTimeRange] = useState("1h"); // 'live' (<5m), '15m', '1h', '24h', 'all'
   const [searchQuery, setSearchQuery] = useState("");
   const [showPolicyModal, setShowPolicyModal] = useState(false);
   const [showSetupGuide, setShowSetupGuide] = useState(false);
@@ -78,7 +76,6 @@ export default function WebActivityPage({
   const [clearingHistory, setClearingHistory] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [viewMode, setViewMode] = useState("grouped"); // 'grouped' | 'flat'
-  const [tableMode, setTableMode] = useState("stream"); // 'stream' | 'grouped'
   const [hideNoise, setHideNoise] = useState(true);
   const [activeMinutes, setActiveMinutes] = useState(15);
 
@@ -130,36 +127,6 @@ export default function WebActivityPage({
     }
   };
 
-  // Fetch activity logs with time filter
-  const fetchLogs = async () => {
-    try {
-      let url = `${API_URL}/web-activity/logs?limit=200`;
-      if (timeRange === "live") {
-        url += "&minutes=5";
-      } else if (timeRange === "15m") {
-        url += "&minutes=15";
-      } else if (timeRange === "1h") {
-        url += "&minutes=60";
-      } else if (timeRange === "24h") {
-        url += "&minutes=1440";
-      }
-
-      if (categoryFilter !== "all") {
-        url += `&category=${encodeURIComponent(categoryFilter)}`;
-      }
-      if (violationsOnly) {
-        url += "&violations_only=true";
-      }
-      const res = await fetch(url, { headers: getAuthHeaders() });
-      if (res.ok) {
-        const data = await res.json();
-        setLogs(data);
-      }
-    } catch (err) {
-      console.error("Error fetching web activity logs:", err);
-    }
-  };
-
   // Fetch summary analytics
   const fetchAnalytics = async () => {
     try {
@@ -195,7 +162,6 @@ export default function WebActivityPage({
     try {
       await Promise.all([
         fetchActiveSessions(),
-        fetchLogs(),
         fetchAnalytics(),
         fetchPolicy(),
         fetchDnsStatus(),
@@ -211,7 +177,7 @@ export default function WebActivityPage({
 
   useEffect(() => {
     loadAll();
-  }, [categoryFilter, violationsOnly, timeRange]);
+  }, [categoryFilter, violationsOnly]);
 
   // Smart auto-refresh: skips when tab is hidden or previous request still in flight
   useEffect(() => {
@@ -222,7 +188,6 @@ export default function WebActivityPage({
       try {
         await Promise.all([
           fetchActiveSessions(activeMinutes),
-          fetchLogs(),
           fetchAnalytics(),
           fetchDnsStatus(),
         ]);
@@ -232,7 +197,7 @@ export default function WebActivityPage({
       }
     }, autoRefreshSecs * 1000);
     return () => clearInterval(interval);
-  }, [autoRefreshSecs, categoryFilter, violationsOnly, timeRange, activeMinutes]);
+  }, [autoRefreshSecs, categoryFilter, violationsOnly, activeMinutes]);
 
   // Scan all connected endpoints for browsing and DNS activity
   const handleScanWebActivity = async () => {
@@ -244,7 +209,6 @@ export default function WebActivityPage({
       });
       await Promise.all([
         fetchActiveSessions(activeMinutes),
-        fetchLogs(),
         fetchAnalytics(),
         fetchDnsStatus(),
       ]);
@@ -385,19 +349,6 @@ export default function WebActivityPage({
     }
   };
 
-  const formatTimestamp = (ts) => {
-    if (!ts) return "—";
-    const dt = new Date(ts.endsWith("Z") ? ts : `${ts}Z`);
-    if (Number.isNaN(dt.getTime())) return ts;
-    return dt.toLocaleString([], {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  };
-
   // Domains representing background OS pings and internal API telemetry
   const isSystemNoise = (domain) => {
     if (!domain) return false;
@@ -453,77 +404,6 @@ export default function WebActivityPage({
     ];
     return noiseList.some((n) => d === n || d.endsWith(`.${n}`));
   };
-
-  // Filter logs by search query, category, and optional background noise
-  const filteredLogs = useMemo(
-    () =>
-      logs.filter((log) => {
-        if (hideNoise && isSystemNoise(log.domain) && !searchQuery) {
-          return false;
-        }
-        if (!searchQuery) return true;
-        const q = searchQuery.toLowerCase().trim();
-        return (
-          (log.domain || "").toLowerCase().includes(q) ||
-          (log.hostname || "").toLowerCase().includes(q) ||
-          (log.ip_address || "").toLowerCase().includes(q) ||
-          (log.category || "").toLowerCase().includes(q) ||
-          (log.action || "").toLowerCase().includes(q)
-        );
-      }),
-    [logs, hideNoise, searchQuery]
-  );
-
-  // Group filtered logs by machine for consolidated table viewing
-  const groupedMachineLogs = useMemo(
-    () =>
-      Object.values(
-        filteredLogs.reduce((acc, log) => {
-          const key = log.ip_address || log.hostname || "unknown";
-          if (!acc[key]) {
-            acc[key] = {
-              ip_address: log.ip_address,
-              hostname: log.hostname || log.ip_address,
-              mac_address: log.mac_address,
-              lastActive: log.timestamp,
-              hasViolation: log.is_violation,
-              blockedCount: 0,
-              totalHits: 0,
-              sites: {},
-            };
-          }
-          acc[key].totalHits += log.hit_count || 1;
-          if (log.is_violation) acc[key].hasViolation = true;
-          if (log.action === "blocked") acc[key].blockedCount += log.hit_count || 1;
-          if (new Date(log.timestamp) > new Date(acc[key].lastActive)) {
-            acc[key].lastActive = log.timestamp;
-          }
-          if (!acc[key].sites[log.domain]) {
-            acc[key].sites[log.domain] = {
-              domain: log.domain,
-              category: log.category,
-              is_violation: log.is_violation,
-              action: log.action,
-              protocol: log.protocol,
-              hit_count: log.hit_count || 1,
-              last_timestamp: log.timestamp,
-            };
-          } else {
-            acc[key].sites[log.domain].hit_count += log.hit_count || 1;
-            if (log.is_violation) acc[key].sites[log.domain].is_violation = true;
-            if (log.action === "blocked") acc[key].sites[log.domain].action = "blocked";
-            if (
-              new Date(log.timestamp) >
-              new Date(acc[key].sites[log.domain].last_timestamp)
-            ) {
-              acc[key].sites[log.domain].last_timestamp = log.timestamp;
-            }
-          }
-          return acc;
-        }, {})
-      ).sort((a, b) => new Date(b.lastActive) - new Date(a.lastActive)),
-    [filteredLogs]
-  );
 
   const getCategoryBadge = (cat) => {
     switch (cat) {
@@ -2283,402 +2163,6 @@ export default function WebActivityPage({
             <div style={{ fontSize: "12px", color: "var(--text-muted)", fontStyle: "italic", padding: "8px 0" }}>
               No gaming activity detected in the last 24h.
             </div>
-          )}
-        </div>
-      </div>
-
-      {/* Network Web Activity Audit Log Table */}
-      <div
-        style={{
-          background: "var(--bg-surface)",
-          border: "1px solid var(--border)",
-          borderRadius: "10px",
-          padding: "16px",
-          boxShadow: "var(--shadow-sm)",
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            marginBottom: "12px",
-            flexWrap: "wrap",
-            gap: "10px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <Globe size={16} color="var(--accent)" />
-            <span style={{ fontSize: "14px", fontWeight: "700", color: "var(--text-primary)" }}>
-              Recent Network Browsing Log
-            </span>
-            <span
-              style={{
-                fontSize: "11px",
-                fontWeight: "700",
-                color: "var(--text-muted)",
-                background: "var(--bg-subtle)",
-                border: "1px solid var(--border)",
-                padding: "2px 8px",
-                borderRadius: "10px",
-              }}
-            >
-              {filteredLogs.length} record{filteredLogs.length === 1 ? "" : "s"}
-            </span>
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            {/* History Time Window */}
-            <div
-              style={{
-                display: "flex",
-                background: "var(--bg-subtle)",
-                padding: "2px",
-                borderRadius: "6px",
-                border: "1px solid var(--border-strong)",
-                gap: "2px",
-              }}
-            >
-              {[
-                { key: "live", label: "5m" },
-                { key: "15m", label: "15m" },
-                { key: "1h", label: "1h" },
-                { key: "24h", label: "24h" },
-                { key: "all", label: "All" },
-              ].map((t) => (
-                <button
-                  key={t.key}
-                  type="button"
-                  onClick={() => setTimeRange(t.key)}
-                  style={{
-                    background: timeRange === t.key ? "var(--accent)" : "transparent",
-                    color: timeRange === t.key ? "#ffffff" : "var(--text-muted)",
-                    border: "none",
-                    borderRadius: "4px",
-                    padding: "4px 8px",
-                    fontSize: "11px",
-                    fontWeight: timeRange === t.key ? "700" : "600",
-                    cursor: "pointer",
-                  }}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
-
-            <div
-              style={{
-                display: "flex",
-                background: "var(--bg-subtle)",
-                padding: "2px",
-                borderRadius: "6px",
-                border: "1px solid var(--border-strong)",
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => setTableMode("stream")}
-                style={{
-                  background: tableMode === "stream" ? "var(--accent)" : "transparent",
-                  color: tableMode === "stream" ? "#ffffff" : "var(--text-muted)",
-                  border: "none",
-                  borderRadius: "4px",
-                  padding: "4px 9px",
-                  fontSize: "11px",
-                  fontWeight: "600",
-                  cursor: "pointer",
-                }}
-              >
-                Live Stream
-              </button>
-              <button
-                type="button"
-                onClick={() => setTableMode("grouped")}
-                style={{
-                  background: tableMode === "grouped" ? "var(--accent)" : "transparent",
-                  color: tableMode === "grouped" ? "#ffffff" : "var(--text-muted)",
-                  border: "none",
-                  borderRadius: "4px",
-                  padding: "4px 9px",
-                  fontSize: "11px",
-                  fontWeight: "600",
-                  cursor: "pointer",
-                }}
-              >
-                By Machine
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div style={{ overflowX: "auto" }}>
-          {tableMode === "stream" ? (
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
-              <thead>
-                <tr
-                  style={{
-                    background: "var(--table-header-bg)",
-                    color: "var(--table-header-text)",
-                    textAlign: "left",
-                  }}
-                >
-                  <th style={{ padding: "9px 10px" }}>Time</th>
-                  <th style={{ padding: "9px 10px" }}>Device / IP</th>
-                  <th style={{ padding: "9px 10px" }}>Website / Domain</th>
-                  <th style={{ padding: "9px 10px" }}>Category</th>
-                  <th style={{ padding: "9px 10px" }}>Source</th>
-                  <th style={{ padding: "9px 10px" }}>Hits</th>
-                  <th style={{ padding: "9px 10px" }}>Status</th>
-                  {isAdmin && <th style={{ padding: "9px 10px", textAlign: "right" }}>Action</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {filteredLogs.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={isAdmin ? 8 : 7}
-                      style={{
-                        padding: "20px",
-                        textAlign: "center",
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      No browsing logs found for the selected time range and filter.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredLogs.slice(0, 100).map((log) => {
-                    const badge = getCategoryBadge(log.category);
-                    const isCustomBlocked = domainMatchesList(log.domain, customBlockedList);
-                    const isBlocked = log.action === "blocked" || isCustomBlocked;
-                    return (
-                      <tr
-                        key={log.id}
-                        style={{
-                          borderBottom: "1px solid var(--border)",
-                          background: isBlocked ? "rgba(220, 38, 38, 0.04)" : "transparent",
-                        }}
-                      >
-                        <td style={{ padding: "8px 10px", color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-                          {formatTimestamp(log.timestamp)}
-                        </td>
-                        <td style={{ padding: "8px 10px" }}>
-                          <div style={{ fontWeight: "600", color: "var(--text-primary)" }}>
-                            {log.hostname || log.ip_address}
-                          </div>
-                          <div style={{ fontSize: "11px", color: "var(--text-muted)", fontFamily: "monospace" }}>
-                            {log.ip_address}
-                          </div>
-                        </td>
-                        <td
-                          style={{
-                            padding: "8px 10px",
-                            fontFamily: "monospace",
-                            fontWeight: "600",
-                            color: isBlocked ? "#dc2626" : "var(--accent-text)",
-                          }}
-                        >
-                          {log.domain}
-                        </td>
-                        <td style={{ padding: "8px 10px" }}>
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              fontWeight: "700",
-                              padding: "2px 7px",
-                              borderRadius: "4px",
-                              background: badge.bg,
-                              color: badge.color,
-                              border: `1px solid ${badge.border}`,
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: "3px",
-                            }}
-                          >
-                            {badge.Icon && <badge.Icon size={10} />}
-                            {badge.label}
-                          </span>
-                        </td>
-                        <td style={{ padding: "8px 10px" }}>
-                          <span
-                            style={{
-                              fontSize: "10px",
-                              fontWeight: "700",
-                              fontFamily: "monospace",
-                              padding: "2px 6px",
-                              borderRadius: "4px",
-                              background: "var(--bg-subtle)",
-                              border: "1px solid var(--border)",
-                              color: "var(--text-secondary)",
-                            }}
-                          >
-                            {log.protocol || "DNS"}
-                          </span>
-                        </td>
-                        <td style={{ padding: "8px 10px", fontWeight: "700", color: "var(--text-primary)" }}>
-                          {log.hit_count || 1}
-                        </td>
-                        <td style={{ padding: "8px 10px" }}>
-                          {isBlocked ? (
-                            <span
-                              style={{
-                                fontSize: "10px",
-                                fontWeight: "800",
-                                padding: "2px 7px",
-                                borderRadius: "4px",
-                                background: "#dc2626",
-                                color: "#ffffff",
-                              }}
-                            >
-                              BLOCKED
-                            </span>
-                          ) : log.is_violation ? (
-                            <span
-                              style={{
-                                fontSize: "10px",
-                                fontWeight: "700",
-                                padding: "2px 7px",
-                                borderRadius: "4px",
-                                background: "rgba(245, 158, 11, 0.16)",
-                                color: "#d97706",
-                                border: "1px solid rgba(245, 158, 11, 0.4)",
-                              }}
-                            >
-                              FLAGGED
-                            </span>
-                          ) : (
-                            <span
-                              style={{
-                                fontSize: "10px",
-                                fontWeight: "600",
-                                padding: "2px 7px",
-                                borderRadius: "4px",
-                                background: "rgba(16, 185, 129, 0.12)",
-                                color: "#059669",
-                              }}
-                            >
-                              Monitored
-                            </span>
-                          )}
-                        </td>
-                        {isAdmin && (
-                          <td style={{ padding: "8px 10px", textAlign: "right" }}>
-                            <button
-                              type="button"
-                              disabled={blockingDomain === (log.domain || "").toLowerCase()}
-                              onClick={() =>
-                                handleToggleBlockDomain(log.domain, isCustomBlocked)
-                              }
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: "4px",
-                                fontSize: "11px",
-                                fontWeight: "700",
-                                padding: "3px 8px",
-                                borderRadius: "5px",
-                                border: isCustomBlocked
-                                  ? "1px solid var(--border-strong)"
-                                  : "1px solid rgba(220, 38, 38, 0.45)",
-                                background: isCustomBlocked
-                                  ? "var(--bg-subtle)"
-                                  : "rgba(220, 38, 38, 0.1)",
-                                color: isCustomBlocked ? "var(--text-secondary)" : "#dc2626",
-                                cursor: "pointer",
-                              }}
-                            >
-                              {isCustomBlocked ? <Unlock size={11} /> : <Ban size={11} />}
-                              {isCustomBlocked ? "Unblock" : "Block"}
-                            </button>
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          ) : (
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
-              <thead>
-                <tr
-                  style={{
-                    background: "var(--table-header-bg)",
-                    color: "var(--table-header-text)",
-                    textAlign: "left",
-                  }}
-                >
-                  <th style={{ padding: "9px 10px" }}>Device</th>
-                  <th style={{ padding: "9px 10px" }}>IP / MAC</th>
-                  <th style={{ padding: "9px 10px" }}>Visited Domains</th>
-                  <th style={{ padding: "9px 10px" }}>Total Hits</th>
-                  <th style={{ padding: "9px 10px" }}>Last Seen</th>
-                </tr>
-              </thead>
-              <tbody>
-                {groupedMachineLogs.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={5}
-                      style={{ padding: "20px", textAlign: "center", color: "var(--text-muted)" }}
-                    >
-                      No machine activity found for this window.
-                    </td>
-                  </tr>
-                ) : (
-                  groupedMachineLogs.map((m) => (
-                    <tr key={m.ip_address} style={{ borderBottom: "1px solid var(--border)" }}>
-                      <td style={{ padding: "9px 10px", fontWeight: "700", color: "var(--text-primary)" }}>
-                        {m.hostname}
-                      </td>
-                      <td style={{ padding: "9px 10px", fontFamily: "monospace", color: "var(--text-muted)" }}>
-                        <div>{m.ip_address}</div>
-                        {m.mac_address && <div style={{ fontSize: "10px" }}>{m.mac_address}</div>}
-                      </td>
-                      <td style={{ padding: "9px 10px" }}>
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: "5px" }}>
-                          {Object.values(m.sites)
-                            .slice(0, 12)
-                            .map((s) => {
-                              const isBlocked =
-                                s.action === "blocked" ||
-                                domainMatchesList(s.domain, customBlockedList);
-                              return (
-                                <span
-                                  key={s.domain}
-                                  style={{
-                                    fontSize: "11px",
-                                    fontFamily: "monospace",
-                                    padding: "2px 7px",
-                                    borderRadius: "4px",
-                                    background: isBlocked
-                                      ? "rgba(220, 38, 38, 0.14)"
-                                      : s.is_violation
-                                      ? "rgba(245, 158, 11, 0.14)"
-                                      : "var(--bg-subtle)",
-                                    color: isBlocked
-                                      ? "#dc2626"
-                                      : s.is_violation
-                                      ? "#d97706"
-                                      : "var(--text-primary)",
-                                    border: "1px solid var(--border)",
-                                  }}
-                                >
-                                  {s.domain} ({s.hit_count})
-                                </span>
-                              );
-                            })}
-                        </div>
-                      </td>
-                      <td style={{ padding: "9px 10px", fontWeight: "700" }}>{m.totalHits}</td>
-                      <td style={{ padding: "9px 10px", color: "var(--text-muted)", whiteSpace: "nowrap" }}>
-                        {formatTimestamp(m.lastActive)}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
           )}
         </div>
       </div>
