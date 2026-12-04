@@ -347,3 +347,15 @@ def test_dns_status_quick_block_and_syslog_ingest(client, db_session):
     logs_res = client.get("/web-activity/logs?ip_address=192.168.0.155")
     assert logs_res.status_code == 200
     assert any(row["domain"] == "betika.com" and row["protocol"] == "ROUTER_DNS" for row in logs_res.json())
+
+
+def test_extract_dns_query_name_parses_query_and_ignores_responses():
+    from backend.app.services.web_traffic_sniffer import extract_dns_query_name
+
+    question = b"\x07youtube\x03com\x00\x00\x01\x00\x01"
+    query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + question
+    response = b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + question
+    assert extract_dns_query_name(query) == "youtube.com"
+    assert extract_dns_query_name(response) is None
+    assert extract_dns_query_name(b"") is None
+

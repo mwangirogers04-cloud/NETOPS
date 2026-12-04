@@ -1595,21 +1595,32 @@ def _check_tcp_port(ip: str, port: int, timeout: float = 1.5) -> bool:
         return False
 
 
-def _probe_winrm(ip: str, username: str, password: str | None, port: int = 5985) -> dict:
-    """Test WinRM connectivity against a Windows machine."""
+def _cloud_private_lan_block(ip: str, protocol: str) -> dict | None:
+    """In cloud mode a private-LAN target is unreachable for direct push; point to agent pull."""
     try:
         import ipaddress
-        if os.environ.get("CLOUD_MODE") == "true" and ipaddress.ip_address(ip).is_private:
+        if os.environ.get("CLOUD_MODE", "").lower() in ("true", "1") and ipaddress.ip_address(ip).is_private:
             return {
                 "connected": False,
-                "protocol": "winrm",
+                "protocol": protocol,
                 "message": (
-                    f"Target {ip} is on your local private LAN. Direct network push requires accessing NetOps from your local appliance URL "
-                    f"(http://192.168.0.111:5173), or deploying via the 1-Click Client Updater."
+                    f"Direct push to {ip} is not possible from the cloud (private LAN address). "
+                    f"This is expected and no credentials are needed: deploy the update and it is queued, "
+                    f"then installed by the NetOps agent running on that machine (outbound connection only). "
+                    f"If no agent is installed there, run the 1-Click Client Updater on it. "
+                    f"Alternatively, use your local appliance URL for direct push."
                 ),
             }
     except Exception:
         pass
+    return None
+
+
+def _probe_winrm(ip: str, username: str, password: str | None, port: int = 5985) -> dict:
+    """Test WinRM connectivity against a Windows machine."""
+    blocked = _cloud_private_lan_block(ip, "winrm")
+    if blocked:
+        return blocked
 
     try:
         import winrm
@@ -1661,6 +1672,9 @@ def _probe_winrm(ip: str, username: str, password: str | None, port: int = 5985)
 
 def _probe_ssh(ip: str, username: str, password: str | None = None, ssh_key: str | None = None, port: int = 22) -> dict:
     """Test SSH connectivity against a Linux/Unix machine."""
+    blocked = _cloud_private_lan_block(ip, "ssh")
+    if blocked:
+        return blocked
     import paramiko
     import io
     client = paramiko.SSHClient()
@@ -1947,7 +1961,24 @@ try {
         job.log_output += f"\n[{now_str}] WinRM session established. Dispatching local SYSTEM Windows Update task..."
         db.commit()
 
-        res = session.run_ps(ps_script)
+        # run_ps passes the script as a UTF-16 base64 -EncodedCommand, which exceeds
+        # the Windows 8191-char command-line limit for large scripts. Stage the script
+        # in small base64 chunks, then execute it with one short command.
+        import base64 as _b64
+        _b64_script = _b64.b64encode(ps_script.encode("utf-8")).decode("ascii")
+        _stage = f"$env:SystemRoot\\Temp\\{task_name}_launcher.b64"
+        session.run_ps(f'Remove-Item -Path "{_stage}" -Force -ErrorAction SilentlyContinue')
+        for _i in range(0, len(_b64_script), 1500):
+            _chunk = _b64_script[_i:_i + 1500]
+            _r = session.run_ps(f"Add-Content -Path \"{_stage}\" -Value '{_chunk}' -NoNewline -Encoding ASCII")
+            if _r.status_code != 0:
+                raise RuntimeError("Failed to stage update script: " + _r.std_err.decode("utf-8", errors="replace"))
+        res = session.run_ps(
+            f'$p = "{_stage}"; '
+            "$code = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((Get-Content -Path $p -Raw))); "
+            "Remove-Item -Path $p -Force -ErrorAction SilentlyContinue; "
+            "Invoke-Expression $code"
+        )
         stdout = res.std_out.decode("utf-8", errors="replace")
         stderr = res.std_err.decode("utf-8", errors="replace")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

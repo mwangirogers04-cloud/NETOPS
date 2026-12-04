@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import sys
@@ -496,6 +497,81 @@ def _handle_reboot_commands(server_url: str, reboot_commands: list[dict], token:
                 )
 
 
+_handled_update_job_ids: set = set()
+
+
+def _is_this_host(cmd: dict) -> bool:
+    """True if a job targets the machine this agent runs on (hostname, IP or MAC)."""
+    host = (cmd.get("hostname") or "").strip().lower()
+    ip = (cmd.get("ip_address") or "").strip()
+    mac = (cmd.get("mac_address") or "").replace(":", "").replace("-", "").upper()
+    if host and host in {socket.gethostname().lower(), platform.node().lower()}:
+        return True
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=False).stdout
+        if ip and any(p.split("/")[0] == ip for l in out.splitlines() for p in l.split()[3:4]):
+            return True
+        out = subprocess.run(["ip", "link", "show"], capture_output=True, text=True, check=False).stdout
+        for l in out.splitlines():
+            pts = l.strip().split()
+            if mac and len(pts) >= 2 and pts[0] == "link/ether" and pts[1].replace(":", "").upper() == mac:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _handle_update_commands(server_url: str, update_commands: list[dict], token: str | None = None):
+    """Install OS package updates locally on Linux when the cloud queued a job for this host."""
+    if platform.system() != "Linux":
+        return
+    for cmd in update_commands:
+        job_id = cmd.get("job_id")
+        if not job_id or job_id in _handled_update_job_ids or not _is_this_host(cmd):
+            continue
+        _handled_update_job_ids.add(job_id)
+
+        if os.geteuid() != 0:
+            _report_job_status_to_cloud(
+                server_url, job_id, "FAILED", 100,
+                log_output="Agent is not running as root; cannot install packages. Restart the agent with sudo.",
+                error_message="Agent lacks root privileges",
+                token=token,
+            )
+            continue
+
+        if shutil.which("apt-get"):
+            steps = [["apt-get", "update"], ["apt-get", "-y", "--with-new-pkgs", "upgrade"]]
+        elif shutil.which("dnf"):
+            steps = [["dnf", "-y", "upgrade"]]
+        elif shutil.which("yum"):
+            steps = [["yum", "-y", "update"]]
+        else:
+            _report_job_status_to_cloud(
+                server_url, job_id, "FAILED", 100,
+                error_message="No supported package manager (apt/dnf/yum) found", token=token,
+            )
+            continue
+
+        logger.info(f"[UPDATE] Installing updates for job #{job_id}...")
+        _report_job_status_to_cloud(server_url, job_id, "IN_PROGRESS", 25,
+                                    log_output="Agent accepted update job; installing packages.", token=token)
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        output = ""
+        try:
+            for step in steps:
+                res = subprocess.run(step, capture_output=True, text=True, timeout=1800, env=env, check=False)
+                output += res.stdout[-500:] + res.stderr[-300:]
+                if res.returncode != 0:
+                    raise RuntimeError(f"`{' '.join(step)}` exited with code {res.returncode}")
+            _report_job_status_to_cloud(server_url, job_id, "COMPLETED", 100,
+                                        log_output=f"Packages upgraded via native package manager.\n{output[-600:]}",
+                                        token=token)
+        except Exception as exc:
+            _report_job_status_to_cloud(server_url, job_id, "FAILED", 100,
+                                        log_output=output[-600:], error_message=str(exc), token=token)
+
+
 def _background_discovery_sweep(interval: float = 45.0):
     """Background worker that executes deep subnet discovery without blocking enforcement polling."""
     global _cached_devices
@@ -722,6 +798,15 @@ def sync_to_cloud(
                     args=(server_url, reboot_commands, token),
                     daemon=True,
                     name="RebootWorker",
+                ).start()
+
+            update_commands = body.get("update_commands", [])
+            if update_commands:
+                threading.Thread(
+                    target=_handle_update_commands,
+                    args=(server_url, update_commands, token),
+                    daemon=True,
+                    name="UpdateWorker",
                 ).start()
 
             # 5. Handle on-demand Scan triggers from the NETOPS browser UI

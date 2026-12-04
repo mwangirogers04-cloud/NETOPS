@@ -315,6 +315,29 @@ class AgentHeartbeatRequest(BaseModel):
     active_ssid: str | None = None
 
 
+def _build_linux_update_commands(db: Session) -> list[dict]:
+    """Pending package-update jobs for non-Windows endpoints; the matching agent installs them locally."""
+    try:
+        jobs = db.scalars(
+            select(PatchJob)
+            .where(PatchJob.status == "PENDING", PatchJob.action != "REBOOT_MACHINE")
+            .order_by(PatchJob.created_at.asc())
+        ).all()
+    except Exception:
+        return []
+    return [
+        {
+            "job_id": pj.id,
+            "hostname": pj.hostname,
+            "ip_address": pj.ip_address,
+            "mac_address": pj.mac_address,
+            "action": pj.action,
+        }
+        for pj in jobs
+        if "windows" not in (pj.operating_system or "").lower()
+    ]
+
+
 def _build_site_enforcement_state(
     db: Session,
     *,
@@ -1023,6 +1046,7 @@ def agent_heartbeat(
         "quarantined_devices": quarantined_devices,
         "allowed_devices": allowed_devices,
         "reboot_commands": reboot_commands,
+        "update_commands": _build_linux_update_commands(db),
     }
 
 
@@ -1204,6 +1228,7 @@ def sync_agent_devices(
             "allowed_devices": allowed_devices,
             "reboot_commands": reboot_commands,
             "scan_commands": scan_commands,
+            "update_commands": _build_linux_update_commands(db),
         }
     except Exception as exc:
         import logging
