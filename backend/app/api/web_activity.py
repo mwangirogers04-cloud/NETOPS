@@ -1,6 +1,8 @@
 from datetime import datetime, timezone, timedelta
 import logging
+import os
 import re
+import threading
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -23,6 +25,11 @@ from ..models.web_activity import WebActivityLog, WebFilterPolicy
 from ..services.dns_server import (
     get_dns_server_status,
     invalidate_dns_policy_cache,
+)
+from ..services.site_blocker import (
+    apply_blocked_domains,
+    is_cloud_runtime,
+    normalize_block_domain,
 )
 from ..services.web_categorizer import clean_domain, parse_domain_list
 from ..services.web_traffic_sniffer import (
@@ -192,7 +199,43 @@ def update_web_policy(
     db.commit()
     db.refresh(policy)
     invalidate_dns_policy_cache()
+    _dispatch_local_site_block_sync(parse_domain_list(policy.custom_blocked_domains))
     return policy
+
+
+def get_effective_blocked_domains(db: Session) -> list[str]:
+    """Return sorted, normalized custom blocked domains from the active WebFilterPolicy."""
+    try:
+        policy = get_or_create_web_policy(db)
+        raw_list = parse_domain_list(policy.custom_blocked_domains)
+        return sorted({d for d in (normalize_block_domain(x) for x in raw_list) if d})
+    except Exception:
+        return []
+
+
+def _dispatch_local_site_block_sync(domains: list[str]) -> None:
+    """Apply hosts/iptables site blocking asynchronously on local (non-cloud, non-test) hosts."""
+    if is_cloud_runtime() or os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    threading.Thread(
+        target=apply_blocked_domains,
+        args=(list(domains),),
+        kwargs={"force": True},
+        daemon=True,
+        name="NetopsSiteBlockerSync",
+    ).start()
+
+
+@router.get("/blocked-domains")
+def list_effective_blocked_domains(
+    db: Session = Depends(get_db),
+):
+    """Lightweight endpoint for local & Windows endpoint agents to poll active blocked domains."""
+    domains = get_effective_blocked_domains(db)
+    return {
+        "blocked_domains": domains,
+        "count": len(domains),
+    }
 
 
 class DomainRuleRequest(BaseModel):
@@ -260,13 +303,16 @@ def quick_block_domain(
     db.commit()
     db.refresh(policy)
     invalidate_dns_policy_cache()
+    blocked_list = sorted({d for d in (normalize_block_domain(x) for x in blocked) if d})
+    _dispatch_local_site_block_sync(blocked_list)
 
     return {
         "status": "blocked",
         "domain": target,
+        "blocked_domains": blocked_list,
         "custom_blocked_domains": policy.custom_blocked_domains,
         "custom_allowed_domains": policy.custom_allowed_domains,
-        "message": f"Blocked {target} across the NETOPS DNS policy.",
+        "message": f"Blocked {target} — enforced via DNS sinkhole, hosts file, and firewall sync (site will become unreachable within seconds).",
     }
 
 
@@ -288,12 +334,15 @@ def quick_unblock_domain(
     db.commit()
     db.refresh(policy)
     invalidate_dns_policy_cache()
+    blocked_list = sorted({d for d in (normalize_block_domain(x) for x in blocked) if d})
+    _dispatch_local_site_block_sync(blocked_list)
 
     return {
         "status": "unblocked",
         "domain": target,
+        "blocked_domains": blocked_list,
         "custom_blocked_domains": policy.custom_blocked_domains,
-        "message": f"Removed {target} from custom blocklist.",
+        "message": f"Unblocked {target} — removed from DNS, hosts file, and firewall blocklist.",
     }
 
 

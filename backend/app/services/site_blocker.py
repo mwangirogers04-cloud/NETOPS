@@ -1,0 +1,395 @@
+"""
+NETOPS Real-Time Site Blocker
+-----------------------------
+Enforces blocked web domains at the OS and kernel firewall layers so that
+clicking "Block" in Web & App Activities immediately makes unwanted sites
+unreachable—even when browsers use DNS-over-HTTPS (DoH) or cached sockets.
+
+Enforcement layers:
+1. OS Hosts File Sinkhole (/etc/hosts on Linux/macOS, drivers/etc/hosts on Windows)
+   managed cleanly between NETOPS marker lines.
+2. Linux iptables / ip6tables dedicated chain (NETOPS_SITE_BLOCK) hooked into
+   OUTPUT and FORWARD, rejecting TCP with tcp-reset and dropping UDP (QUIC/HTTP3)
+   for the resolved public IPs of blocked domains.
+3. OS DNS cache flush (resolvectl / systemd-resolve / ipconfig /flushdns).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import os
+import platform
+import re
+import socket
+import struct
+import subprocess
+import threading
+from pathlib import Path
+from typing import Iterable
+
+logger = logging.getLogger("netops.site_blocker")
+
+MARKER_START = "# >>> NETOPS-SITE-BLOCKER START"
+MARKER_END = "# <<< NETOPS-SITE-BLOCKER END"
+IPTABLES_CHAIN = "NETOPS_SITE_BLOCK"
+
+_LOCK = threading.Lock()
+_LAST_APPLIED_DOMAINS: frozenset[str] | None = None
+
+_PROTECTED_DOMAINS = {
+    "localhost",
+    "localhost.localdomain",
+    "netops.co.ke",
+    "api.netops.co.ke",
+    "www.netops.co.ke",
+    "github.com",
+}
+
+_PROTECTED_IPS = {
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+}
+
+_DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def normalize_block_domain(raw: str) -> str:
+    """Clean a raw domain/URL into a safe lowercase hostname, or return ''."""
+    if not raw:
+        return ""
+    d = str(raw).strip().lower()
+    if "://" in d:
+        d = d.split("://", 1)[1]
+    d = d.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].split(":", 1)[0]
+    d = d.strip(".")
+    if not d or "." not in d or len(d) > 253:
+        return ""
+    if not _DOMAIN_RE.match(d):
+        return ""
+    if d in _PROTECTED_DOMAINS or d.endswith(".netops.co.ke"):
+        return ""
+    return d
+
+
+def expand_blocked_domains(domains: Iterable[str]) -> list[str]:
+    """
+    Expand a list of domains to include both apex and www. variants
+    (e.g. 'betika.com' -> ['betika.com', 'www.betika.com']).
+    """
+    expanded: set[str] = set()
+    for raw in domains or []:
+        d = normalize_block_domain(raw)
+        if not d:
+            continue
+        expanded.add(d)
+        if d.startswith("www.") and len(d) > 4:
+            apex = d[4:]
+            if normalize_block_domain(apex):
+                expanded.add(apex)
+        else:
+            www_variant = f"www.{d}"
+            if len(www_variant) <= 253:
+                expanded.add(www_variant)
+    return sorted(expanded)
+
+
+def get_hosts_file_path() -> Path:
+    if platform.system().lower() == "windows":
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+        return Path(sys_root) / "System32" / "drivers" / "etc" / "hosts"
+    return Path("/etc/hosts")
+
+
+def build_hosts_content(existing_text: str, domains: Iterable[str]) -> str:
+    """Return updated hosts file text with our managed NETOPS block replaced cleanly."""
+    lines = existing_text.splitlines()
+    out: list[str] = []
+    inside_block = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == MARKER_START:
+            inside_block = True
+            continue
+        if stripped == MARKER_END:
+            inside_block = False
+            continue
+        if not inside_block:
+            out.append(line)
+
+    # Strip trailing blank lines before appending managed block
+    while out and out[-1].strip() == "":
+        out.pop()
+
+    expanded = expand_blocked_domains(domains)
+    if expanded:
+        out.append("")
+        out.append(MARKER_START)
+        for dom in expanded:
+            out.append(f"0.0.0.0 {dom}")
+            out.append(f":: {dom}")
+        out.append(MARKER_END)
+
+    return "\n".join(out) + "\n"
+
+
+def sync_hosts_file(domains: Iterable[str], hosts_path: Path | None = None) -> tuple[bool, str]:
+    """Write the NETOPS blocklist into the OS hosts file."""
+    path = hosts_path or get_hosts_file_path()
+    try:
+        existing = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
+        updated = build_hosts_content(existing, domains)
+        if updated == existing:
+            return True, "unchanged"
+        path.write_text(updated, encoding="utf-8")
+        return True, f"updated ({len(expand_blocked_domains(domains))} hostnames)"
+    except PermissionError:
+        return False, f"permission denied writing {path}"
+    except Exception as exc:
+        return False, f"hosts update error: {exc}"
+
+
+def _dns_query_upstream(domain: str, qtype: int = 1, dns_server: str = "1.1.1.1", timeout: float = 1.5) -> list[str]:
+    """
+    Minimal pure-Python UDP DNS query (A=1, AAAA=28) sent directly to an upstream
+    resolver so /etc/hosts sinkholing never hides the real public IPs needed for iptables.
+    """
+    try:
+        txid = os.urandom(2)
+        header = txid + struct.pack(">HHHHH", 0x0100, 1, 0, 0, 0)
+        qname = b"".join(
+            bytes([len(label)]) + label.encode("ascii")
+            for label in domain.strip(".").split(".")
+            if label
+        ) + b"\x00"
+        question = qname + struct.pack(">HH", qtype, 1)
+        packet = header + question
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(packet, (dns_server, 53))
+            resp, _ = sock.recvfrom(2048)
+
+        if len(resp) < 12 or resp[:2] != txid:
+            return []
+
+        qdcount, ancount = struct.unpack(">HH", resp[4:8])
+        offset = 12
+
+        def _skip_name(buf: bytes, pos: int) -> int:
+            while pos < len(buf):
+                length = buf[pos]
+                if length == 0:
+                    return pos + 1
+                if (length & 0xC0) == 0xC0:
+                    return pos + 2
+                pos += 1 + length
+            return pos
+
+        for _ in range(qdcount):
+            offset = _skip_name(resp, offset) + 4
+
+        ips: list[str] = []
+        for _ in range(ancount):
+            if offset >= len(resp):
+                break
+            offset = _skip_name(resp, offset)
+            if offset + 10 > len(resp):
+                break
+            rtype, _rclass, _ttl, rdlength = struct.unpack(">HHIH", resp[offset : offset + 10])
+            offset += 10
+            rdata = resp[offset : offset + rdlength]
+            offset += rdlength
+            if rtype == 1 and rdlength == 4:
+                ips.append(socket.inet_ntop(socket.AF_INET, rdata))
+            elif rtype == 28 and rdlength == 16:
+                ips.append(socket.inet_ntop(socket.AF_INET6, rdata))
+        return ips
+    except Exception:
+        return []
+
+
+def _is_safe_public_block_ip(ip_str: str) -> bool:
+    """Ensure we NEVER block loopback, private LAN, link-local, or public DNS resolvers."""
+    if not ip_str or ip_str in _PROTECTED_IPS:
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+            or ip_obj.is_reserved
+        ):
+            return False
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_public_ips_for_domains(domains: Iterable[str]) -> tuple[list[str], list[str]]:
+    """Resolve public IPv4 and IPv6 addresses for blocked domains via upstream DNS."""
+    v4_set: set[str] = set()
+    v6_set: set[str] = set()
+    expanded = expand_blocked_domains(domains)
+
+    for dom in expanded:
+        v4 = _dns_query_upstream(dom, qtype=1, dns_server="1.1.1.1")
+        if not v4:
+            v4 = _dns_query_upstream(dom, qtype=1, dns_server="8.8.8.8")
+        for ip in v4:
+            if _is_safe_public_block_ip(ip):
+                v4_set.add(ip)
+
+        v6 = _dns_query_upstream(dom, qtype=28, dns_server="1.1.1.1")
+        for ip in v6:
+            if _is_safe_public_block_ip(ip):
+                v6_set.add(ip)
+
+    return sorted(v4_set), sorted(v6_set)
+
+
+def _run_iptables_cmd(binary: str, args: list[str]) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            [binary, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except Exception:
+        return None
+
+
+def _sync_iptables_chain(binary: str, ips: list[str]) -> tuple[bool, int]:
+    """Create/flush NETOPS_SITE_BLOCK chain and populate reject/drop rules for the given IPs."""
+    # Check if binary is available and we have permission
+    chk = _run_iptables_cmd(binary, ["-L", IPTABLES_CHAIN, "-n"])
+    if chk is None:
+        return False, 0
+
+    if chk.returncode != 0:
+        # Chain might not exist yet; try creating it
+        create_res = _run_iptables_cmd(binary, ["-N", IPTABLES_CHAIN])
+        if create_res is None or create_res.returncode != 0:
+            # No root permission or iptables unavailable
+            return False, 0
+
+    # Ensure chain is hooked into OUTPUT and FORWARD
+    for hook in ("OUTPUT", "FORWARD"):
+        check_hook = _run_iptables_cmd(binary, ["-C", hook, "-j", IPTABLES_CHAIN])
+        if check_hook is None or check_hook.returncode != 0:
+            _run_iptables_cmd(binary, ["-I", hook, "1", "-j", IPTABLES_CHAIN])
+
+    # Flush old rules
+    _run_iptables_cmd(binary, ["-F", IPTABLES_CHAIN])
+
+    added = 0
+    for ip in ips:
+        # TCP: immediate RST so browsers fail right away with "This site can't be reached"
+        r1 = _run_iptables_cmd(binary, ["-A", IPTABLES_CHAIN, "-d", ip, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+        # UDP (QUIC / HTTP3): drop immediately
+        r2 = _run_iptables_cmd(binary, ["-A", IPTABLES_CHAIN, "-d", ip, "-p", "udp", "-j", "DROP"])
+        if (r1 and r1.returncode == 0) or (r2 and r2.returncode == 0):
+            added += 1
+
+    return True, added
+
+
+def flush_os_dns_cache() -> None:
+    """Best-effort OS DNS cache flush so newly blocked/unblocked sites take effect immediately."""
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        try:
+            subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=5, check=False)
+        except Exception:
+            pass
+        return
+
+    for cmd in (
+        ["resolvectl", "flush-caches"],
+        ["systemd-resolve", "--flush-caches"],
+        ["nscd", "-i", "hosts"],
+    ):
+        try:
+            res = subprocess.run(cmd, capture_output=True, timeout=3, check=False)
+            if res.returncode == 0:
+                break
+        except Exception:
+            continue
+
+
+def is_cloud_runtime() -> bool:
+    return (
+        os.environ.get("CLOUD_MODE", "").strip().lower() in ("1", "true", "yes")
+        or bool(os.environ.get("RENDER"))
+    )
+
+
+def apply_blocked_domains(
+    domains: Iterable[str],
+    force: bool = False,
+    hosts_path: Path | None = None,
+    enable_firewall: bool = True,
+) -> dict:
+    """
+    Idempotently enforce the exact list of blocked domains on this machine:
+    - Updates /etc/hosts (or Windows hosts) sinkhole block
+    - On Linux with root privileges, updates iptables/ip6tables NETOPS_SITE_BLOCK chain
+      to defeat browser DoH and active HTTP/2/QUIC connections
+    - Flushes OS DNS caches
+    """
+    global _LAST_APPLIED_DOMAINS
+
+    cleaned = sorted({d for d in (normalize_block_domain(x) for x in (domains or [])) if d})
+    cleaned_set = frozenset(cleaned)
+
+    with _LOCK:
+        if not force and _LAST_APPLIED_DOMAINS is not None and cleaned_set == _LAST_APPLIED_DOMAINS:
+            return {
+                "status": "unchanged",
+                "domains_count": len(cleaned),
+                "hosts_ok": True,
+                "firewall_ok": True,
+                "blocked_ips_count": 0,
+            }
+
+        # Resolve public IPs BEFORE updating /etc/hosts (also uses direct upstream DNS)
+        v4_ips: list[str] = []
+        v6_ips: list[str] = []
+        if enable_firewall and cleaned and platform.system().lower() == "linux" and os.geteuid() == 0:
+            v4_ips, v6_ips = resolve_public_ips_for_domains(cleaned)
+
+        hosts_ok, hosts_msg = sync_hosts_file(cleaned, hosts_path=hosts_path)
+
+        fw_ok = False
+        fw_count = 0
+        if enable_firewall and platform.system().lower() == "linux" and os.geteuid() == 0:
+            v4_ok, v4_added = _sync_iptables_chain("iptables", v4_ips)
+            v6_ok, v6_added = _sync_iptables_chain("ip6tables", v6_ips)
+            fw_ok = v4_ok or v6_ok
+            fw_count = v4_added + v6_added
+
+        if hosts_ok or fw_ok:
+            flush_os_dns_cache()
+            _LAST_APPLIED_DOMAINS = cleaned_set
+            logger.info(
+                f"[SiteBlocker] Enforced {len(cleaned)} blocked domain(s) "
+                f"(hosts={hosts_msg}, firewall_ips={fw_count})"
+            )
+
+        return {
+            "status": "applied" if (hosts_ok or fw_ok) else "skipped",
+            "domains_count": len(cleaned),
+            "domains": cleaned,
+            "hosts_ok": hosts_ok,
+            "hosts_detail": hosts_msg,
+            "firewall_ok": fw_ok,
+            "blocked_ips_count": fw_count,
+        }

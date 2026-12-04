@@ -493,6 +493,84 @@ def send_web_activity(domains, network_info, server_url=None):
         print(f"Web activity sync note: {exc}")
 
 
+_HOSTS_MARKER_START = "# >>> NETOPS-SITE-BLOCKER START"
+_HOSTS_MARKER_END = "# <<< NETOPS-SITE-BLOCKER END"
+
+
+def sync_windows_blocked_sites(server_url: str):
+    """Fetch blocked domains from NETOPS and sinkhole them in Windows hosts file + flush DNS."""
+    base_url = server_url.rstrip("/")
+    if base_url.endswith("/endpoint-updates/report"):
+        base_url = base_url[: -len("/endpoint-updates/report")]
+    endpoint = f"{base_url}/web-activity/blocked-domains"
+
+    try:
+        req = urllib.request.Request(endpoint, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        domains = payload.get("blocked_domains") or []
+    except Exception as exc:
+        print(f"Blocked sites fetch note: {exc}")
+        return
+
+    expanded = set()
+    for raw in domains:
+        d = str(raw or "").strip().lower().strip(".")
+        if not d or "." not in d or d.endswith("netops.co.ke") or d == "localhost":
+            continue
+        expanded.add(d)
+        if d.startswith("www.") and len(d) > 4:
+            expanded.add(d[4:])
+        else:
+            expanded.add(f"www.{d}")
+
+    hosts_path = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "drivers",
+        "etc",
+        "hosts",
+    )
+    try:
+        existing = ""
+        if os.path.exists(hosts_path):
+            with open(hosts_path, "r", encoding="utf-8", errors="ignore") as fh:
+                existing = fh.read()
+
+        out_lines = []
+        inside = False
+        for line in existing.splitlines():
+            s = line.strip()
+            if s == _HOSTS_MARKER_START:
+                inside = True
+                continue
+            if s == _HOSTS_MARKER_END:
+                inside = False
+                continue
+            if not inside:
+                out_lines.append(line)
+
+        while out_lines and out_lines[-1].strip() == "":
+            out_lines.pop()
+
+        if expanded:
+            out_lines.append("")
+            out_lines.append(_HOSTS_MARKER_START)
+            for dom in sorted(expanded):
+                out_lines.append(f"0.0.0.0 {dom}")
+                out_lines.append(f":: {dom}")
+            out_lines.append(_HOSTS_MARKER_END)
+
+        updated = "\n".join(out_lines) + "\n"
+        if updated != existing:
+            with open(hosts_path, "w", encoding="utf-8") as fh:
+                fh.write(updated)
+            subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=5, check=False)
+            print(f"[🚫 SITE BLOCKER] Enforced {len(domains)} blocked domain(s) in Windows hosts file.")
+    except Exception as exc:
+        print(f"Windows hosts enforcement note: {exc}")
+
+
 if __name__ == "__main__":
     REPORT_INTERVAL = 300  # 5 minutes
     run_once = "--once" in sys.argv
@@ -520,6 +598,12 @@ if __name__ == "__main__":
                     send_web_activity(visited_domains, information, target_url)
             except Exception as w_err:
                 print(f"Browsing sync notice: {w_err}")
+
+            # Enforce blocked websites locally via Windows hosts sinkhole + DNS flush
+            try:
+                sync_windows_blocked_sites(target_url)
+            except Exception as b_err:
+                print(f"Site blocker notice: {b_err}")
 
             # Process central remediation instructions & universal quarantine
             try:

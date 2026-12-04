@@ -54,6 +54,7 @@ from backend.app.services.l2_quarantine import (
     is_target_quarantined,
     is_valid_quarantine_ip,
 )
+from backend.app.services.site_blocker import apply_blocked_domains
 try:
     from . import host_firewall
 except ImportError:
@@ -737,6 +738,27 @@ def sync_to_cloud(
                     f"quarantined={len(current_quarantined_map)} | allowed={len(current_allowed_map)}"
                 )
                 _enforcement_initialized = True
+
+            # 2b. Real-time Site Blocking Enforcement (/etc/hosts + iptables/ip6tables)
+            blocked_domains_payload = data.get("blocked_domains")
+            if isinstance(blocked_domains_payload, list):
+                def _apply_site_blocks_async(dom_list):
+                    try:
+                        res = apply_blocked_domains(dom_list)
+                        if res.get("status") == "applied":
+                            logger.info(
+                                f"[🚫 SITE BLOCKER] Enforced {res.get('domains_count', 0)} blocked site(s) "
+                                f"(hosts={res.get('hosts_detail')}, firewall_ips={res.get('blocked_ips_count', 0)})"
+                            )
+                    except Exception as sb_err:
+                        logger.debug(f"Site blocker sync note: {sb_err}")
+
+                threading.Thread(
+                    target=_apply_site_blocks_async,
+                    args=(list(blocked_domains_payload),),
+                    daemon=True,
+                    name="NetopsCloudSiteBlocker",
+                ).start()
 
             # 3. Synchronize external hardware firewall (Sophos) & local router asynchronously
             def _sync_hardware_async(q_list, a_list):

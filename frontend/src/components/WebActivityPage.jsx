@@ -258,11 +258,13 @@ export default function WebActivityPage({
         showBanner(
           data.message ||
             (currentlyBlocked
-              ? `Unblocked ${clean}.`
-              : `Blocked ${clean} across NETOPS DNS policy.`),
+              ? `Unblocked ${clean} — removed from DNS, hosts file, and firewall blocklist.`
+              : `Blocked ${clean} — site is now unreachable (enforced via DNS, hosts file, and firewall sync).`),
           "success"
         );
         fetchDnsStatus();
+        fetchActiveSessions();
+        fetchAnalytics();
       } else {
         showBanner(data.detail || "Failed to update domain block rule.", "error");
       }
@@ -1733,8 +1735,8 @@ export default function WebActivityPage({
                                     }
                                     title={
                                       isCustomBlocked
-                                        ? `Unblock ${site.domain}`
-                                        : `Block ${site.domain} on company DNS`
+                                        ? `Unblock ${site.domain} (restore access)`
+                                        : `Block ${site.domain} (make unreachable via DNS, hosts & firewall)`
                                     }
                                     style={{
                                       display: "inline-flex",

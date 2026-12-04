@@ -1217,6 +1217,8 @@ def sync_agent_devices(
             network=effective_network,
         )
 
+        from .web_activity import get_effective_blocked_domains
+
         return {
             "status": "completed",
             "network": effective_network,
@@ -1229,6 +1231,7 @@ def sync_agent_devices(
             "reboot_commands": reboot_commands,
             "scan_commands": scan_commands,
             "update_commands": _build_linux_update_commands(db),
+            "blocked_domains": get_effective_blocked_domains(db),
         }
     except Exception as exc:
         import logging
