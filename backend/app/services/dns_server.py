@@ -51,6 +51,7 @@ _dns_stats = {
     "queries_blocked": 0,
     "last_query_at": None,
 }
+_dns_bind_errors: list[str] = []
 _dns_clients_seen: set[str] = set()
 
 # DoH / Apple Private Relay bootstrap domains that tell browsers to use company DNS cleanly
@@ -161,6 +162,12 @@ def get_dns_server_status() -> dict:
         "recommended_dns_ip": recommended_ip,
         "upstream_resolvers": UPSTREAM_DNS_SERVERS,
         "unique_clients_seen": unique_clients,
+        "bind_errors": list(_dns_bind_errors),
+        "warning": (
+            "NETOPS DNS is not listening on port 53. Devices cannot use it; free port 53 "
+            "(e.g. systemd-resolved) or run the backend with permission to bind it."
+            if not (_dns_server_running and len(_dns_sockets) > 0) else None
+        ),
         **stats_copy,
     }
 
@@ -269,6 +276,7 @@ def _dns_server_worker():
 
     _dns_sockets = []
     _bound_ips = []
+    _dns_bind_errors.clear()
     for ip in listen_ips:
         s = None
         try:
@@ -284,6 +292,7 @@ def _dns_server_worker():
                     s.close()
                 except Exception:
                     pass
+            _dns_bind_errors.append(f"{ip}:{LISTEN_PORT} - {exc}")
             logger.warning(f"[DNS_SERVER] Could not bind to {ip}:{LISTEN_PORT}: {exc}")
 
     if not _dns_sockets:
@@ -301,6 +310,7 @@ def _dns_server_worker():
                     s.close()
                 except Exception:
                     pass
+            _dns_bind_errors.append(f"0.0.0.0:{LISTEN_PORT} - {exc}")
             logger.error(f"[DNS_SERVER] Total bind failure: {exc}")
             _dns_server_running = False
             return

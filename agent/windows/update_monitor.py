@@ -211,7 +211,7 @@ def get_server_url():
             url += "/endpoint-updates/"
         return url
 
-    return "http://192.168.0.101:8000/endpoint-updates/"
+    return "https://api.netops.co.ke/endpoint-updates/"
 
 
 def send_update_status(data, server_url=None):

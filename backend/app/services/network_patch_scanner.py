@@ -164,7 +164,7 @@ def probe_remote_updates_live(
         try:
             import winrm
             session = winrm.Session(
-                f"http://{ip}:{int(port or 5985)}/wsman",
+                f"{'https' if int(port or 5985) == 5986 else 'http'}://{ip}:{int(port or 5985)}/wsman",
                 auth=(username, password),
                 transport="ntlm",
                 server_cert_validation="ignore",

@@ -1633,7 +1633,7 @@ def _probe_winrm(ip: str, username: str, password: str | None, port: int = 5985)
 
     try:
         session = winrm.Session(
-            f"http://{ip}:{port}/wsman",
+            f"{'https' if int(port) == 5986 else 'http'}://{ip}:{port}/wsman",
             auth=(username, password or ""),
             transport="ntlm",
             server_cert_validation="ignore",
@@ -1949,7 +1949,7 @@ try {
 
     try:
         session = winrm.Session(
-            f"http://{ip}:{port}/wsman",
+            f"{'https' if int(port) == 5986 else 'http'}://{ip}:{port}/wsman",
             auth=(username, password),
             transport="ntlm",
             server_cert_validation="ignore",
@@ -1967,18 +1967,29 @@ try {
         import base64 as _b64
         _b64_script = _b64.b64encode(ps_script.encode("utf-8")).decode("ascii")
         _stage = f"$env:SystemRoot\\Temp\\{task_name}_launcher.b64"
-        session.run_ps(f'Remove-Item -Path "{_stage}" -Force -ErrorAction SilentlyContinue')
-        for _i in range(0, len(_b64_script), 1500):
-            _chunk = _b64_script[_i:_i + 1500]
-            _r = session.run_ps(f"Add-Content -Path \"{_stage}\" -Value '{_chunk}' -NoNewline -Encoding ASCII")
-            if _r.status_code != 0:
-                raise RuntimeError("Failed to stage update script: " + _r.std_err.decode("utf-8", errors="replace"))
-        res = session.run_ps(
-            f'$p = "{_stage}"; '
-            "$code = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((Get-Content -Path $p -Raw))); "
-            "Remove-Item -Path $p -Force -ErrorAction SilentlyContinue; "
-            "Invoke-Expression $code"
-        )
+        _step = "clearing previous staged script"
+        try:
+            session.run_ps(f'Remove-Item -Path "{_stage}" -Force -ErrorAction SilentlyContinue')
+            for _i in range(0, len(_b64_script), 1500):
+                _step = f"staging script chunk {_i // 1500 + 1}/{(len(_b64_script) + 1499) // 1500}"
+                _chunk = _b64_script[_i:_i + 1500]
+                _r = session.run_ps(f"Add-Content -Path \"{_stage}\" -Value '{_chunk}' -NoNewline -Encoding ASCII")
+                if _r.status_code != 0:
+                    raise RuntimeError(_r.std_err.decode("utf-8", errors="replace").strip() or "non-zero exit code")
+            _step = "executing update script"
+            res = session.run_ps(
+                f'$p = "{_stage}"; '
+                "$code = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((Get-Content -Path $p -Raw))); "
+                "Remove-Item -Path $p -Force -ErrorAction SilentlyContinue; "
+                "Invoke-Expression $code"
+            )
+        except Exception as _exc:
+            # Best-effort cleanup of the staged file, then report which step failed.
+            try:
+                session.run_ps(f'Remove-Item -Path "{_stage}" -Force -ErrorAction SilentlyContinue')
+            except Exception:
+                pass
+            raise RuntimeError(f"Failed while {_step}: {_exc}") from _exc
         stdout = res.std_out.decode("utf-8", errors="replace")
         stderr = res.std_err.decode("utf-8", errors="replace")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
