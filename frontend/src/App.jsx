@@ -49,6 +49,10 @@ import {
   Server,
   Radio,
   Moon,
+  Sun,
+  Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   LogOut,
   CheckCheck,
   Shield,
@@ -209,6 +213,54 @@ function App() {
   });
 
   const [activePage, setActivePage] = useState("dashboard");
+  const [theme, setTheme] = useState(() => {
+    try {
+      return localStorage.getItem("netops_theme") === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem("netops_sidebar_collapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("netops_theme", theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const toggleTheme = () => {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  };
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("netops_sidebar_collapsed", String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const navigateToPage = (page, beforeNavigate) => {
+    if (typeof beforeNavigate === "function") {
+      beforeNavigate();
+    }
+    setActivePage(page);
+    setMobileNavOpen(false);
+  };
 
   const isDeveloper =
     currentUser?.role?.toLowerCase() === "super_admin" ||
@@ -16545,6 +16597,11 @@ const EndpointUpdatesPage = () => {
           to { transform: rotate(360deg); }
         }
 
+        @keyframes modalFadeIn {
+          from { opacity: 0; transform: translateY(8px) scale(0.985); }
+          to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+
         * {
           box-sizing: border-box;
         }
@@ -16560,8 +16617,8 @@ const EndpointUpdatesPage = () => {
 
         body {
           min-height: 100vh;
-          background: #f1f5f9;
-          color: #0f172a;
+          background: var(--bg-app);
+          color: var(--text-primary);
           font-family:
             Inter,
             -apple-system,
@@ -16579,136 +16636,295 @@ const EndpointUpdatesPage = () => {
 
         button {
           transition:
-            background 0.15s ease,
-            border-color 0.15s ease,
-            color 0.15s ease,
-            transform 0.15s ease;
+            background 0.16s ease,
+            border-color 0.16s ease,
+            color 0.16s ease,
+            box-shadow 0.16s ease,
+            transform 0.16s ease;
         }
 
         .app {
           min-height: 100vh;
           display: flex;
-          background: #f1f5f9;
+          background: var(--bg-app);
+          color: var(--text-primary);
+        }
+
+        .mobile-nav-backdrop {
+          display: none;
         }
 
         .sidebar {
-          width: 230px;
+          width: 244px;
           min-height: 100vh;
-          background: #ffffff;
-          border-right: 1px solid #cbd5e1;
+          background: var(--bg-surface);
+          border-right: 1px solid var(--border);
           display: flex;
           flex-direction: column;
           position: fixed;
           left: 0;
           top: 0;
           bottom: 0;
-          z-index: 20;
-          box-shadow: 2px 0 8px rgba(15, 23, 42, 0.03);
+          z-index: 40;
+          box-shadow: var(--shadow-sm);
+          transition: width 0.2s ease, transform 0.22s ease, background-color 0.2s ease;
+        }
+
+        .sidebar.collapsed {
+          width: 72px;
         }
 
         .brand {
-          height: 76px;
-          padding: 0 20px;
+          height: 66px;
+          padding: 0 14px 0 18px;
           display: flex;
           align-items: center;
-          border-bottom: 1px solid #e2e8f0;
+          justify-content: space-between;
+          gap: 8px;
+          border-bottom: 1px solid var(--border);
+          flex-shrink: 0;
+        }
+
+        .brand-left {
+          display: flex;
+          align-items: center;
+          min-width: 0;
         }
 
         .brand-mark {
-          width: 38px;
-          height: 38px;
+          width: 36px;
+          height: 36px;
           display: flex;
           align-items: center;
           justify-content: center;
-          margin-right: 11px;
-          filter: drop-shadow(0 2px 6px rgba(37, 99, 235, 0.35));
+          margin-right: 10px;
+          flex-shrink: 0;
+          filter: drop-shadow(0 2px 6px rgba(37, 99, 235, 0.32));
         }
 
         .brand-name {
           font-size: 15px;
           font-weight: 800;
-          color: #0f172a;
+          letter-spacing: 0.02em;
+          color: var(--text-primary);
+          line-height: 1.1;
         }
 
         .brand-subtitle {
-          font-size: 9px;
-          color: #64748b;
-          margin-top: 3px;
-          letter-spacing: 0.8px;
+          font-size: 10px;
+          color: var(--text-muted);
+          margin-top: 2px;
+          letter-spacing: 0.6px;
           text-transform: uppercase;
+          white-space: nowrap;
+        }
+
+        .sidebar-collapse-btn {
+          border: 1px solid var(--border);
+          background: var(--bg-subtle);
+          color: var(--text-muted);
+          width: 28px;
+          height: 28px;
+          border-radius: 7px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          flex-shrink: 0;
+        }
+
+        .sidebar-collapse-btn:hover {
+          background: var(--bg-hover);
+          color: var(--text-primary);
+          border-color: var(--border-strong);
+        }
+
+        .sidebar.collapsed .brand {
+          padding: 0 8px;
+          justify-content: center;
+          flex-direction: column;
+          height: 82px;
+          gap: 4px;
+        }
+
+        .sidebar.collapsed .brand-mark {
+          margin-right: 0;
+        }
+
+        .sidebar.collapsed .brand-text,
+        .sidebar.collapsed .nav-section-title,
+        .sidebar.collapsed .nav-label,
+        .sidebar.collapsed .nav-badge,
+        .sidebar.collapsed .sidebar-footer {
+          display: none;
         }
 
         .nav {
-          padding: 18px 12px;
+          padding: 14px 10px;
           flex: 1;
+          overflow-y: auto;
+          overflow-x: hidden;
         }
 
         .nav-section-title {
-          color: #64748b;
-          font-size: 9px;
+          color: var(--text-muted);
+          font-size: 10px;
           font-weight: 800;
-          letter-spacing: 1.2px;
-          padding: 0 10px 8px;
+          letter-spacing: 1px;
+          padding: 12px 10px 6px;
+        }
+
+        .nav-section-title:first-child {
+          padding-top: 2px;
         }
 
         .nav-item {
           width: 100%;
           border: 0;
           background: transparent;
-          color: #475569;
-          padding: 10px 11px;
+          color: var(--text-secondary);
+          padding: 9px 11px;
           margin-bottom: 3px;
-          border-radius: 6px;
+          border-radius: 8px;
           display: flex;
           align-items: center;
+          gap: 10px;
           text-align: left;
           cursor: pointer;
-          font-size: 12px;
+          font-size: 13px;
           font-weight: 600;
+          position: relative;
         }
 
         .nav-item:hover {
-          background: #f1f5f9;
-          color: #0f172a;
+          background: var(--bg-hover);
+          color: var(--text-primary);
         }
 
         .nav-item.active {
-          background: #dbeafe;
-          color: #1d4ed8;
+          background: var(--accent-soft);
+          color: var(--accent-text);
           font-weight: 700;
         }
 
+        .nav-item.active::before {
+          content: "";
+          position: absolute;
+          left: 0;
+          top: 6px;
+          bottom: 6px;
+          width: 3px;
+          border-radius: 0 3px 3px 0;
+          background: var(--accent);
+        }
+
+        .sidebar.collapsed .nav-item {
+          justify-content: center;
+          padding: 10px 0;
+        }
+
         .nav-icon {
-          width: 25px;
+          width: 20px;
+          height: 20px;
           color: inherit;
-          font-size: 11px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+        }
+
+        .nav-label {
+          flex: 1;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+
+        .nav-badge {
+          font-size: 10px;
           font-weight: 800;
+          padding: 2px 7px;
+          border-radius: 999px;
+          background: var(--bg-muted);
+          color: var(--text-secondary);
+          line-height: 1.2;
+        }
+
+        .nav-badge.warning {
+          background: #fef3c7;
+          color: #b45309;
+        }
+
+        [data-theme="dark"] .nav-badge.warning {
+          background: rgba(245, 158, 11, 0.22);
+          color: #fbbf24;
         }
 
         .sidebar-footer {
-          border-top: 1px solid #e2e8f0;
-          padding: 14px 18px;
+          border-top: 1px solid var(--border);
+          padding: 12px 16px;
+          flex-shrink: 0;
+          background: var(--bg-subtle);
+        }
+
+        .sidebar-footer-version {
+          margin-top: 5px;
+          font-size: 11px;
+          color: var(--text-muted);
+          font-weight: 600;
+        }
+
+        .sidebar-footer-support {
+          margin-top: 8px;
+          padding-top: 8px;
+          border-top: 1px solid var(--border);
+          font-size: 11px;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+
+        .sidebar-footer-support-title {
+          font-size: 10px;
+          color: var(--text-muted);
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.04em;
+        }
+
+        .sidebar-footer-link {
+          color: var(--accent-text);
+          text-decoration: none;
+          font-size: 11.5px;
+          font-weight: 600;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+        }
+
+        .sidebar-footer-link:hover {
+          text-decoration: underline;
         }
 
         .system-status {
           display: flex;
           align-items: center;
           gap: 8px;
-          color: #475569;
-          font-size: 10px;
+          color: var(--text-secondary);
+          font-size: 11.5px;
           font-weight: 600;
         }
 
         .status-dot {
-          width: 7px;
-          height: 7px;
+          width: 8px;
+          height: 8px;
           border-radius: 50%;
           display: inline-block;
         }
 
         .status-dot.online {
           background: #16a34a;
-          box-shadow: 0 0 7px rgba(22, 163, 74, 0.45);
+          box-shadow: 0 0 8px rgba(22, 163, 74, 0.5);
         }
 
         .status-dot.offline {
@@ -16716,11 +16932,17 @@ const EndpointUpdatesPage = () => {
         }
 
         .main {
-          margin-left: 230px;
-          width: calc(100% - 230px);
+          margin-left: 244px;
+          width: calc(100% - 244px);
           min-height: 100vh;
           display: flex;
           flex-direction: column;
+          transition: margin-left 0.2s ease, width 0.2s ease;
+        }
+
+        .main.sidebar-collapsed {
+          margin-left: 72px;
+          width: calc(100% - 72px);
         }
 
         .main-content-wrapper {
@@ -16729,13 +16951,13 @@ const EndpointUpdatesPage = () => {
 
         .netops-footer {
           margin-top: auto;
-          border-top: 1px solid #e2e8f0;
-          background: #ffffff;
+          border-top: 1px solid var(--border);
+          background: var(--bg-surface);
           padding: 14px 28px;
           display: flex;
           align-items: center;
           justify-content: space-between;
-          color: #64748b;
+          color: var(--text-muted);
           font-size: 12px;
           font-weight: 500;
           flex-wrap: wrap;
@@ -16751,68 +16973,261 @@ const EndpointUpdatesPage = () => {
 
         .netops-footer-brand {
           font-weight: 700;
-          color: #0f172a;
+          color: var(--text-primary);
         }
 
         .netops-footer-dot {
-          color: #cbd5e1;
+          color: var(--border-strong);
         }
 
         .netops-footer-copy {
-          color: #64748b;
+          color: var(--text-muted);
         }
 
         .netops-footer-contact-link {
-          color: #2563eb;
+          color: var(--accent-text);
           text-decoration: none;
           font-weight: 600;
+          display: inline-flex;
+          align-items: center;
           transition: color 0.15s ease;
         }
 
         .netops-footer-contact-link:hover {
-          color: #1d4ed8;
+          color: var(--accent-hover);
           text-decoration: underline;
         }
 
         .netops-footer-right {
           font-size: 11px;
-          color: #94a3b8;
+          color: var(--text-muted);
           font-weight: 500;
         }
 
         .topbar {
-          height: 76px;
-          border-bottom: 1px solid #cbd5e1;
-          background: #ffffff;
+          min-height: 66px;
+          border-bottom: 1px solid var(--border);
+          background: var(--bg-topbar);
+          backdrop-filter: blur(10px);
+          -webkit-backdrop-filter: blur(10px);
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: 0 28px;
+          gap: 14px;
+          padding: 10px 26px;
           position: sticky;
           top: 0;
-          z-index: 10;
-          box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+          z-index: 20;
+          box-shadow: var(--shadow-sm);
+          flex-wrap: wrap;
+        }
+
+        .topbar-left {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          min-width: 0;
+        }
+
+        .mobile-menu-btn {
+          display: none;
+          border: 1px solid var(--border-strong);
+          background: var(--bg-subtle);
+          color: var(--text-primary);
+          width: 36px;
+          height: 36px;
+          border-radius: 8px;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          flex-shrink: 0;
         }
 
         .topbar-title {
-          color: #0f172a;
-          font-size: 15px;
+          color: var(--text-primary);
+          font-size: 16px;
           font-weight: 800;
+          letter-spacing: -0.01em;
+          white-space: nowrap;
         }
 
         .topbar-right {
           display: flex;
           align-items: center;
-          gap: 16px;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+
+        .topbar-pill-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 6px 11px;
+          border-radius: 999px;
+          border: 1px solid var(--border-strong);
+          background: var(--bg-subtle);
+          color: var(--text-secondary);
+          font-size: 12px;
+          font-weight: 700;
+          cursor: pointer;
+          user-select: none;
+          white-space: nowrap;
+        }
+
+        .topbar-pill-btn:hover {
+          background: var(--bg-hover);
+          color: var(--text-primary);
+          border-color: var(--accent);
+        }
+
+        .topbar-pill-btn.active-green {
+          border-color: #10b981;
+          background: #ecfdf5;
+          color: #047857;
+        }
+
+        [data-theme="dark"] .topbar-pill-btn.active-green {
+          border-color: rgba(16, 185, 129, 0.5);
+          background: rgba(16, 185, 129, 0.14);
+          color: #34d399;
+        }
+
+        .topbar-pill-btn.ring-btn {
+          border-color: #7dd3fc;
+          background: #e0f2fe;
+          color: #0369a1;
+          padding: 5px 9px;
+          font-size: 11px;
+        }
+
+        [data-theme="dark"] .topbar-pill-btn.ring-btn {
+          border-color: rgba(56, 189, 248, 0.45);
+          background: rgba(56, 189, 248, 0.14);
+          color: #38bdf8;
+        }
+
+        .topbar-site-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-strong);
+          border-radius: 999px;
+          padding: 5px 11px;
+          box-shadow: var(--shadow-sm);
+        }
+
+        .topbar-site-pill.scope-current {
+          background: var(--accent-soft);
+          border-color: var(--accent-border);
+        }
+
+        .topbar-site-label {
+          font-size: 10.5px;
+          font-weight: 800;
+          color: var(--text-muted);
+          text-transform: uppercase;
+        }
+
+        .topbar-site-select {
+          background: transparent;
+          border: none;
+          font-size: 12px;
+          font-weight: 700;
+          color: var(--text-primary);
+          cursor: pointer;
+          outline: none;
+          max-width: 210px;
+        }
+
+        .topbar-site-select option {
+          background: var(--bg-surface);
+          color: var(--text-primary);
+        }
+
+        .topbar-user-chip {
+          display: flex;
+          align-items: center;
+          gap: 9px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-strong);
+          padding: 4px 10px 4px 6px;
+          border-radius: 999px;
+        }
+
+        .topbar-user-name {
+          font-size: 12px;
+          font-weight: 700;
+          color: var(--text-primary);
+          line-height: 1.2;
+        }
+
+        .topbar-user-role {
+          font-size: 10.5px;
+          font-weight: 700;
+          display: flex;
+          align-items: center;
+          gap: 3px;
+        }
+
+        .topbar-user-role.role-superadmin {
+          color: var(--role-superadmin);
+        }
+
+        .topbar-user-role.role-admin {
+          color: var(--role-admin);
+        }
+
+        .topbar-user-role.role-user {
+          color: var(--role-user);
+        }
+
+        .topbar-user-action {
+          background: transparent;
+          border: none;
+          color: var(--text-muted);
+          font-size: 11.5px;
+          font-weight: 600;
+          cursor: pointer;
+          padding: 4px 7px;
+          border-radius: 6px;
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+        }
+
+        .topbar-user-action:hover {
+          background: var(--bg-hover);
+          color: var(--accent-text);
+        }
+
+        .topbar-user-action.logout:hover {
+          color: #ef4444;
         }
 
         .live-indicator {
-          display: flex;
+          display: inline-flex;
           align-items: center;
           gap: 7px;
-          font-size: 10px;
-          color: #475569;
-          font-weight: 600;
+          font-size: 11.5px;
+          color: var(--text-secondary);
+          font-weight: 700;
+          cursor: pointer;
+          padding: 5px 11px;
+          border-radius: 999px;
+          border: 1px solid var(--border);
+          background: var(--bg-subtle);
+        }
+
+        .live-indicator:hover {
+          border-color: var(--accent);
+          color: var(--text-primary);
+        }
+
+        .live-indicator.refreshing {
+          background: var(--accent-soft);
+          border-color: var(--accent);
+          color: var(--accent-text);
         }
 
         .live-dot {
@@ -16820,10 +17235,11 @@ const EndpointUpdatesPage = () => {
           height: 7px;
           border-radius: 50%;
           background: #16a34a;
+          box-shadow: 0 0 6px rgba(22, 163, 74, 0.55);
         }
 
         .page {
-          padding: 28px;
+          padding: 26px 28px;
           max-width: 1700px;
           margin: 0 auto;
         }
@@ -16833,42 +17249,46 @@ const EndpointUpdatesPage = () => {
           justify-content: space-between;
           align-items: flex-start;
           gap: 20px;
-          margin-bottom: 24px;
+          margin-bottom: 22px;
         }
 
         .page-title {
-          color: #0f172a;
-          font-size: 23px;
+          color: var(--text-primary);
+          font-size: 24px;
           font-weight: 800;
+          letter-spacing: -0.02em;
         }
 
         .page-description {
-          margin-top: 5px;
-          color: #475569;
-          font-size: 11px;
+          margin-top: 4px;
+          color: var(--text-muted);
+          font-size: 13px;
+          line-height: 1.45;
         }
 
         .connection-indicator {
           display: flex;
           align-items: center;
           gap: 7px;
-          font-size: 10px;
-          color: #334155;
+          font-size: 11.5px;
+          color: var(--text-secondary);
           font-weight: 600;
-          padding: 7px 10px;
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 6px;
+          padding: 7px 12px;
+          background: var(--bg-surface);
+          border: 1px solid var(--border-strong);
+          border-radius: 999px;
+          box-shadow: var(--shadow-sm);
         }
 
         .connection-dot {
-          width: 7px;
-          height: 7px;
+          width: 8px;
+          height: 8px;
           border-radius: 50%;
         }
 
         .connection-dot.online {
           background: #16a34a;
+          box-shadow: 0 0 7px rgba(22, 163, 74, 0.5);
         }
 
         .connection-dot.offline {
@@ -16878,17 +17298,18 @@ const EndpointUpdatesPage = () => {
         .stats-grid {
           display: grid;
           grid-template-columns: repeat(5, 1fr);
-          gap: 12px;
-          margin-bottom: 18px;
+          gap: 14px;
+          margin-bottom: 20px;
         }
 
         .stat-card {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
-          padding: 17px;
-          min-height: 126px;
-          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+          background: var(--bg-surface);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+          padding: 18px 20px;
+          min-height: 128px;
+          box-shadow: var(--shadow-sm);
+          transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
         }
 
         .stat-card-clickable {
@@ -16896,37 +17317,37 @@ const EndpointUpdatesPage = () => {
         }
 
         .stat-card-clickable:hover {
-          border-color: #2563eb;
-          background: #f8fafc;
+          border-color: var(--accent);
           transform: translateY(-2px);
-          box-shadow: 0 6px 16px rgba(37, 99, 235, 0.08);
+          box-shadow: var(--shadow-md);
         }
 
         .stat-title {
-          color: #475569;
-          font-size: 9px;
+          color: var(--text-muted);
+          font-size: 11px;
           font-weight: 800;
-          letter-spacing: 0.8px;
+          letter-spacing: 0.7px;
         }
 
         .stat-value {
-          color: #0f172a;
-          font-size: 29px;
-          line-height: 1;
+          color: var(--text-primary);
+          font-size: 30px;
+          line-height: 1.05;
           font-weight: 800;
-          margin-top: 12px;
+          margin-top: 10px;
+          letter-spacing: -0.02em;
         }
 
         .stat-subtitle {
-          color: #64748b;
-          font-size: 10px;
-          margin-top: 8px;
+          color: var(--text-muted);
+          font-size: 12px;
+          margin-top: 7px;
         }
 
         .stat-card-action {
-          margin-top: 12px;
-          color: #2563eb;
-          font-size: 10px;
+          margin-top: 10px;
+          color: var(--accent-text);
+          font-size: 11.5px;
           font-weight: 700;
         }
 
@@ -16938,46 +17359,47 @@ const EndpointUpdatesPage = () => {
         }
 
         .panel {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
+          background: var(--bg-surface);
+          border: 1px solid var(--border);
+          border-radius: 12px;
           overflow: hidden;
-          margin-bottom: 18px;
-          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+          margin-bottom: 20px;
+          box-shadow: var(--shadow-sm);
         }
 
         .panel-header {
-          min-height: 65px;
-          padding: 15px 17px;
+          min-height: 62px;
+          padding: 16px 20px;
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 15px;
-          border-bottom: 1px solid #e2e8f0;
+          border-bottom: 1px solid var(--border);
         }
 
         .panel-title {
-          color: #0f172a;
-          font-size: 12px;
+          color: var(--text-primary);
+          font-size: 14.5px;
           font-weight: 800;
+          letter-spacing: -0.01em;
         }
 
         .panel-subtitle {
-          color: #475569;
-          font-size: 9px;
-          margin-top: 4px;
+          color: var(--text-muted);
+          font-size: 12px;
+          margin-top: 3px;
         }
 
         .classification-list {
-          padding: 4px 17px;
+          padding: 6px 20px;
         }
 
         .classification-row {
-          min-height: 53px;
+          min-height: 52px;
           display: flex;
           align-items: center;
           justify-content: space-between;
-          border-bottom: 1px solid #e2e8f0;
+          border-bottom: 1px solid var(--border);
         }
 
         .classification-row:last-child {
@@ -16987,26 +17409,26 @@ const EndpointUpdatesPage = () => {
         .classification-name {
           display: flex;
           align-items: center;
-          gap: 9px;
-          color: #334155;
-          font-size: 11px;
+          gap: 10px;
+          color: var(--text-secondary);
+          font-size: 13px;
           font-weight: 600;
         }
 
         .classification-value {
-          color: #0f172a;
+          color: var(--text-primary);
           font-weight: 800;
-          font-size: 14px;
+          font-size: 15px;
         }
 
         .device-icon {
-          width: 32px;
-          height: 25px;
-          border-radius: 5px;
+          width: 34px;
+          height: 26px;
+          border-radius: 6px;
           display: flex;
           align-items: center;
           justify-content: center;
-          font-size: 8px;
+          font-size: 10px;
           font-weight: 800;
         }
 
@@ -17031,17 +17453,17 @@ const EndpointUpdatesPage = () => {
         }
 
         .vlan-mini-grid {
-          padding: 15px;
+          padding: 16px 20px;
           display: grid;
           grid-template-columns: repeat(4, 1fr);
-          gap: 10px;
+          gap: 12px;
         }
 
         .vlan-mini {
-          background: #f8fafc;
-          border: 1px solid #cbd5e1;
-          border-radius: 6px;
-          padding: 13px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border);
+          border-radius: 10px;
+          padding: 14px;
         }
 
         .vlan-mini.quarantine {
@@ -17049,27 +17471,32 @@ const EndpointUpdatesPage = () => {
           background: #fffbeb;
         }
 
+        [data-theme="dark"] .vlan-mini.quarantine {
+          border-color: rgba(245, 158, 11, 0.55);
+          background: rgba(245, 158, 11, 0.12);
+        }
+
         .vlan-mini-id {
-          color: #2563eb;
-          font-size: 10px;
+          color: var(--accent-text);
+          font-size: 11px;
           font-weight: 800;
         }
 
         .vlan-mini-name {
-          color: #0f172a;
-          font-size: 11px;
+          color: var(--text-primary);
+          font-size: 13px;
           font-weight: 700;
-          margin-top: 7px;
+          margin-top: 6px;
         }
 
         .vlan-mini-count {
-          color: #475569;
-          font-size: 9px;
+          color: var(--text-muted);
+          font-size: 11.5px;
           margin-top: 4px;
         }
 
         .event-list {
-          padding: 0 17px;
+          padding: 0 20px;
         }
 
         .event-list.large {
@@ -17081,11 +17508,11 @@ const EndpointUpdatesPage = () => {
           align-items: flex-start;
           gap: 12px;
           padding: 14px 0;
-          border-bottom: 1px solid #e2e8f0;
+          border-bottom: 1px solid var(--border);
         }
 
         .event-list.large .event-row {
-          padding: 15px 18px;
+          padding: 15px 20px;
         }
 
         .event-row:last-child {
@@ -17096,8 +17523,8 @@ const EndpointUpdatesPage = () => {
           width: 8px;
           height: 8px;
           border-radius: 50%;
-          background: #2563eb;
-          margin-top: 4px;
+          background: var(--accent);
+          margin-top: 6px;
           flex-shrink: 0;
         }
 
@@ -17115,9 +17542,9 @@ const EndpointUpdatesPage = () => {
         }
 
         .event-message {
-          color: #1e293b;
-          font-size: 11px;
-          line-height: 1.45;
+          color: var(--text-primary);
+          font-size: 13px;
+          line-height: 1.5;
           font-weight: 500;
         }
 
@@ -17125,40 +17552,46 @@ const EndpointUpdatesPage = () => {
           display: flex;
           gap: 10px;
           margin-top: 4px;
-          color: #64748b;
-          font-size: 9px;
+          color: var(--text-muted);
+          font-size: 11px;
         }
 
         .primary-button,
         .secondary-button,
         .approve-button,
         .reject-button {
-          border-radius: 5px;
-          padding: 8px 11px;
-          font-size: 10px;
+          border-radius: 8px;
+          padding: 8px 13px;
+          font-size: 12px;
           font-weight: 700;
           cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 5px;
         }
 
         .primary-button {
-          border: 1px solid #2563eb;
-          background: #2563eb;
-          color: white;
+          border: 1px solid var(--accent);
+          background: var(--accent);
+          color: #ffffff;
+          box-shadow: 0 1px 2px rgba(37, 99, 235, 0.25);
         }
 
-        .primary-button:hover {
-          background: #1d4ed8;
+        .primary-button:hover:not(:disabled) {
+          background: var(--accent-hover);
+          border-color: var(--accent-hover);
         }
 
         .secondary-button {
-          border: 1px solid #cbd5e1;
-          background: #f8fafc;
-          color: #1e293b;
+          border: 1px solid var(--border-strong);
+          background: var(--bg-subtle);
+          color: var(--text-primary);
         }
 
-        .secondary-button:hover {
-          background: #e2e8f0;
-          border-color: #94a3b8;
+        .secondary-button:hover:not(:disabled) {
+          background: var(--bg-hover);
+          border-color: var(--accent);
         }
 
         .approve-button {
@@ -17167,10 +17600,30 @@ const EndpointUpdatesPage = () => {
           color: #15803d;
         }
 
+        .approve-button:hover:not(:disabled) {
+          background: #bbf7d0;
+        }
+
+        [data-theme="dark"] .approve-button {
+          border-color: rgba(34, 197, 94, 0.55);
+          background: rgba(22, 163, 74, 0.18);
+          color: #4ade80;
+        }
+
         .reject-button {
           border: 1px solid #ef4444;
           background: #fee2e2;
           color: #b91c1c;
+        }
+
+        .reject-button:hover:not(:disabled) {
+          background: #fecaca;
+        }
+
+        [data-theme="dark"] .reject-button {
+          border-color: rgba(239, 68, 68, 0.55);
+          background: rgba(239, 68, 68, 0.18);
+          color: #f87171;
         }
 
         button:disabled {
@@ -17179,8 +17632,8 @@ const EndpointUpdatesPage = () => {
         }
 
         .small {
-          padding: 6px 8px;
-          font-size: 9px;
+          padding: 5px 10px;
+          font-size: 11px;
         }
 
         .full {
@@ -17191,10 +17644,10 @@ const EndpointUpdatesPage = () => {
           width: 100%;
           overflow-x: auto;
           overflow-y: auto;
-          max-height: 520px;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
-          background: #ffffff;
+          max-height: 560px;
+          border: 1px solid var(--border);
+          border-radius: 10px;
+          background: var(--bg-surface);
           position: relative;
         }
 
@@ -17209,50 +17662,53 @@ const EndpointUpdatesPage = () => {
           position: sticky;
           top: 0;
           z-index: 10;
-          background: #0f172a;
-          color: #f8fafc;
+          background: var(--table-header-bg);
+          color: var(--table-header-text);
           text-align: left;
           padding: 12px 14px;
           font-size: 11px;
           font-weight: 800;
-          letter-spacing: 0.7px;
-          border-bottom: 2px solid #334155;
+          letter-spacing: 0.05em;
+          border-bottom: 2px solid var(--border-strong);
           white-space: nowrap;
-          box-shadow: 0 2px 4px rgba(0, 0, 0, 0.12);
         }
 
         .data-table td {
-          padding: 12px 13px;
-          border-bottom: 1px solid #e2e8f0;
-          color: #334155;
-          font-size: 10px;
+          padding: 12px 14px;
+          border-bottom: 1px solid var(--border);
+          color: var(--text-secondary);
+          font-size: 12.5px;
           vertical-align: middle;
         }
 
+        .data-table tbody tr {
+          transition: background-color 0.12s ease;
+        }
+
         .data-table tbody tr:hover {
-          background: #f8fafc;
+          background: var(--table-row-hover);
         }
 
         .data-table tbody tr.highlighted {
-          background: #eff6ff;
+          background: var(--table-row-highlight);
         }
 
         .device-primary {
-          color: #0f172a;
-          font-size: 11px;
+          color: var(--text-primary);
+          font-size: 13px;
           font-weight: 700;
         }
 
         .device-secondary {
-          color: #475569;
-          font-size: 9px;
-          margin-top: 3px;
+          color: var(--text-muted);
+          font-size: 11.5px;
+          margin-top: 2px;
         }
 
         .action-group {
           display: flex;
           flex-wrap: wrap;
-          gap: 5px;
+          gap: 6px;
         }
 
         .type-badge,
@@ -17261,10 +17717,11 @@ const EndpointUpdatesPage = () => {
         .enforcement-badge {
           display: inline-flex;
           align-items: center;
-          border-radius: 4px;
-          padding: 4px 6px;
-          font-size: 8px;
+          border-radius: 999px;
+          padding: 3px 9px;
+          font-size: 10px;
           font-weight: 800;
+          letter-spacing: 0.03em;
           text-transform: uppercase;
           white-space: nowrap;
         }
@@ -17361,75 +17818,115 @@ const EndpointUpdatesPage = () => {
           border: 1px solid #93c5fd;
         }
 
+        [data-theme="dark"] .status-badge.online,
+        [data-theme="dark"] .status-badge.allowed,
+        [data-theme="dark"] .status-badge.approved,
+        [data-theme="dark"] .enforcement-badge.allowed {
+          color: #4ade80;
+          background: rgba(22, 163, 74, 0.18);
+          border-color: rgba(34, 197, 94, 0.45);
+        }
+
+        [data-theme="dark"] .status-badge.offline,
+        [data-theme="dark"] .status-badge.rejected,
+        [data-theme="dark"] .status-badge.quarantine,
+        [data-theme="dark"] .enforcement-badge.quarantined {
+          color: #f87171;
+          background: rgba(239, 68, 68, 0.18);
+          border-color: rgba(248, 113, 113, 0.45);
+        }
+
+        [data-theme="dark"] .status-badge.pending,
+        [data-theme="dark"] .enforcement-badge.unknown,
+        [data-theme="dark"] .type-badge.unknown {
+          color: #fbbf24;
+          background: rgba(245, 158, 11, 0.18);
+          border-color: rgba(251, 191, 36, 0.45);
+        }
+
+        [data-theme="dark"] .vlan-badge,
+        [data-theme="dark"] .type-badge.computer {
+          color: #93c5fd;
+          background: rgba(59, 130, 246, 0.18);
+          border-color: rgba(96, 165, 250, 0.45);
+        }
+
         .device-filter-bar {
           margin-bottom: 14px;
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 12px;
-          padding: 10px 12px;
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 7px;
-          color: #475569;
-          font-size: 11px;
+          padding: 11px 14px;
+          background: var(--bg-surface);
+          border: 1px solid var(--border);
+          border-radius: 10px;
+          color: var(--text-secondary);
+          font-size: 12.5px;
         }
 
         .device-filter-bar strong {
-          color: #2563eb;
+          color: var(--accent-text);
         }
 
         .clear-filter-button {
-          border: 1px solid #cbd5e1;
-          background: #f8fafc;
-          color: #1e293b;
-          border-radius: 5px;
-          padding: 6px 9px;
-          font-size: 10px;
+          border: 1px solid var(--border-strong);
+          background: var(--bg-subtle);
+          color: var(--text-primary);
+          border-radius: 7px;
+          padding: 6px 11px;
+          font-size: 11.5px;
           cursor: pointer;
           font-weight: 600;
+        }
+
+        .clear-filter-button:hover {
+          border-color: var(--accent);
         }
 
         .access-summary {
           display: grid;
           grid-template-columns: repeat(3, 1fr);
-          gap: 12px;
-          margin-bottom: 18px;
+          gap: 14px;
+          margin-bottom: 20px;
         }
 
         .access-summary-card {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 7px;
-          padding: 16px;
+          background: var(--bg-surface);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+          padding: 18px 20px;
           cursor: pointer;
-          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+          box-shadow: var(--shadow-sm);
+          transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
         }
 
         .access-summary-card:hover {
-          border-color: #2563eb;
-          background: #f8fafc;
+          border-color: var(--accent);
+          transform: translateY(-2px);
+          box-shadow: var(--shadow-md);
         }
 
         .access-summary-card span {
           display: block;
-          color: #475569;
-          font-size: 9px;
+          color: var(--text-muted);
+          font-size: 11px;
           text-transform: uppercase;
           font-weight: 800;
+          letter-spacing: 0.04em;
         }
 
         .access-summary-card strong {
           display: block;
-          color: #0f172a;
-          font-size: 25px;
+          color: var(--text-primary);
+          font-size: 28px;
           margin-top: 8px;
         }
 
         .access-summary-card small {
           display: block;
-          color: #2563eb;
-          font-size: 9px;
+          color: var(--accent-text);
+          font-size: 11.5px;
           margin-top: 8px;
           font-weight: 600;
         }
@@ -17437,28 +17934,36 @@ const EndpointUpdatesPage = () => {
         .vlan-card-grid {
           display: grid;
           grid-template-columns: repeat(4, 1fr);
-          gap: 12px;
-          margin-bottom: 18px;
+          gap: 14px;
+          margin-bottom: 20px;
         }
 
         .vlan-card {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
-          padding: 17px;
+          background: var(--bg-surface);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+          padding: 18px;
           cursor: pointer;
-          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+          box-shadow: var(--shadow-sm);
+          transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
         }
 
         .vlan-card:hover,
         .vlan-card-selected {
-          border-color: #2563eb;
-          background: #eff6ff;
+          border-color: var(--accent);
+          background: var(--accent-soft);
+          transform: translateY(-2px);
+          box-shadow: var(--shadow-md);
         }
 
         .vlan-card.quarantine {
           border-color: #f59e0b;
           background: #fffbeb;
+        }
+
+        [data-theme="dark"] .vlan-card.quarantine {
+          border-color: rgba(245, 158, 11, 0.55);
+          background: rgba(245, 158, 11, 0.12);
         }
 
         .vlan-card-top {
@@ -17467,27 +17972,27 @@ const EndpointUpdatesPage = () => {
         }
 
         .vlan-number {
-          color: #2563eb;
-          font-size: 10px;
+          color: var(--accent-text);
+          font-size: 11.5px;
           font-weight: 800;
         }
 
         .vlan-name {
-          color: #0f172a;
-          font-size: 13px;
+          color: var(--text-primary);
+          font-size: 14px;
           font-weight: 800;
           margin-top: 10px;
         }
 
         .vlan-description {
-          color: #475569;
-          font-size: 9px;
+          color: var(--text-muted);
+          font-size: 12px;
           margin-top: 5px;
         }
 
         .vlan-count {
-          color: #0f172a;
-          font-size: 13px;
+          color: var(--text-primary);
+          font-size: 14px;
           font-weight: 800;
           margin-top: 12px;
         }
@@ -17500,28 +18005,28 @@ const EndpointUpdatesPage = () => {
           display: flex;
           justify-content: space-between;
           gap: 8px;
-          padding: 5px 0;
-          color: #475569;
-          font-size: 8px;
-          border-top: 1px solid #e2e8f0;
+          padding: 6px 0;
+          color: var(--text-secondary);
+          font-size: 11px;
+          border-top: 1px solid var(--border);
         }
 
         .vlan-card-action {
           margin-top: 14px;
           padding-top: 10px;
-          border-top: 1px solid #e2e8f0;
-          color: #2563eb;
-          font-size: 9px;
+          border-top: 1px solid var(--border);
+          color: var(--accent-text);
+          font-size: 11.5px;
           font-weight: 700;
         }
 
         .vlan-policy-row {
           min-height: 68px;
-          padding: 10px 17px;
+          padding: 12px 20px;
           display: flex;
           align-items: center;
           justify-content: space-between;
-          border-bottom: 1px solid #e2e8f0;
+          border-bottom: 1px solid var(--border);
         }
 
         .vlan-policy-row:last-child {
@@ -17535,66 +18040,66 @@ const EndpointUpdatesPage = () => {
         }
 
         .vlan-policy-number {
-          width: 38px;
-          height: 30px;
+          width: 42px;
+          height: 32px;
           display: flex;
           align-items: center;
           justify-content: center;
-          border-radius: 5px;
-          background: #dbeafe;
-          color: #1d4ed8;
-          font-size: 9px;
-          font-weight: 800;
-        }
-
-        .vlan-policy-name {
-          color: #0f172a;
+          border-radius: 7px;
+          background: var(--accent-soft);
+          color: var(--accent-text);
           font-size: 11px;
           font-weight: 800;
         }
 
+        .vlan-policy-name {
+          color: var(--text-primary);
+          font-size: 13px;
+          font-weight: 800;
+        }
+
         .vlan-policy-description {
-          color: #475569;
-          font-size: 9px;
-          margin-top: 4px;
+          color: var(--text-muted);
+          font-size: 11.5px;
+          margin-top: 3px;
         }
 
         .vlan-policy-count {
-          color: #0f172a;
-          font-size: 15px;
+          color: var(--text-primary);
+          font-size: 16px;
           font-weight: 800;
         }
 
         .report-grid {
           display: grid;
           grid-template-columns: repeat(4, 1fr);
-          gap: 12px;
+          gap: 14px;
         }
 
         .report-card {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
-          padding: 17px;
-          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+          background: var(--bg-surface);
+          border: 1px solid var(--border);
+          border-radius: 12px;
+          padding: 18px 20px;
+          box-shadow: var(--shadow-sm);
         }
 
         .report-card-title {
-          color: #334155;
-          font-size: 11px;
+          color: var(--text-secondary);
+          font-size: 12.5px;
           font-weight: 800;
         }
 
         .report-card-value {
-          color: #0f172a;
-          font-size: 25px;
+          color: var(--text-primary);
+          font-size: 28px;
           font-weight: 800;
-          margin-top: 12px;
+          margin-top: 10px;
         }
 
         .report-card-description {
-          color: #475569;
-          font-size: 9px;
+          color: var(--text-muted);
+          font-size: 12px;
           line-height: 1.5;
           margin-top: 6px;
         }
@@ -17607,45 +18112,47 @@ const EndpointUpdatesPage = () => {
 
         .settings-row {
           min-height: 52px;
-          padding: 12px 17px;
-          border-bottom: 1px solid #e2e8f0;
+          padding: 12px 20px;
+          border-bottom: 1px solid var(--border);
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 15px;
-          color: #334155;
-          font-size: 10px;
+          color: var(--text-secondary);
+          font-size: 12.5px;
         }
+
         .report-date-row {
-        min-height: 52px;
-        padding: 12px 17px;
-        border-bottom: 1px solid #e2e8f0;
-        display: flex;
-        align-items: center;
-        gap: 15px;
-        color: #334155;
-        font-size: 10px;
+          min-height: 52px;
+          padding: 12px 20px;
+          border-bottom: 1px solid var(--border);
+          display: flex;
+          align-items: center;
+          gap: 15px;
+          color: var(--text-secondary);
+          font-size: 12.5px;
         }
 
         .report-date-row > label {
-        min-width: 70px;
+          min-width: 70px;
+          font-weight: 600;
         }
 
         .report-date-fields {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        flex: 1;
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          flex: 1;
         }
 
         .report-date-fields input {
-        flex: 1;
-        min-width: 0;
+          flex: 1;
+          min-width: 0;
         }
 
         .settings-row code {
-          color: #2563eb;
-          font-size: 9px;
+          color: var(--accent-text);
+          font-size: 11.5px;
           word-break: break-all;
           text-align: right;
         }
@@ -17654,47 +18161,50 @@ const EndpointUpdatesPage = () => {
           display: flex;
           align-items: center;
           gap: 7px;
-          color: #334155;
+          color: var(--text-primary);
           font-weight: 600;
         }
 
         .new-device-alert {
           position: fixed;
-          top: 90px;
-          right: 25px;
-          width: 340px;
-          background: #ffffff;
-          border: 1px solid #2563eb;
-          border-radius: 8px;
-          box-shadow: 0 15px 45px rgba(15, 23, 42, 0.18);
+          top: 82px;
+          right: 24px;
+          width: 360px;
+          background: var(--bg-surface);
+          border: 1px solid var(--accent);
+          border-radius: 12px;
+          box-shadow: var(--shadow-lg);
           z-index: 100;
+          overflow: hidden;
+          animation: modalFadeIn 0.2s ease-out;
         }
 
         .alert-top {
           height: 3px;
-          background: #2563eb;
+          background: var(--accent);
         }
 
         .alert-body {
-          padding: 15px;
+          padding: 16px;
         }
 
         .alert-label {
-          color: #2563eb;
-          font-size: 9px;
+          color: var(--accent-text);
+          font-size: 10.5px;
           font-weight: 800;
+          letter-spacing: 0.04em;
         }
 
         .alert-title {
-          color: #0f172a;
-          font-size: 13px;
+          color: var(--text-primary);
+          font-size: 14px;
           font-weight: 800;
           margin-top: 5px;
         }
 
         .alert-message {
-          color: #475569;
-          font-size: 10px;
+          color: var(--text-secondary);
+          font-size: 12px;
           line-height: 1.5;
           margin-top: 7px;
         }
@@ -17702,8 +18212,8 @@ const EndpointUpdatesPage = () => {
         .modal-overlay {
           position: fixed;
           inset: 0;
-          background: rgba(15, 23, 42, 0.45);
-          backdrop-filter: blur(4px);
+          background: rgba(15, 23, 42, 0.52);
+          backdrop-filter: blur(5px);
           display: flex;
           align-items: center;
           justify-content: center;
@@ -17712,14 +18222,15 @@ const EndpointUpdatesPage = () => {
         }
 
         .automation-modal {
-          width: min(700px,100%);
+          width: min(720px, 100%);
           max-height: 90vh;
           overflow-y: auto;
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 10px;
-          padding: 22px;
-          box-shadow: 0 20px 50px rgba(15, 23, 42, 0.2);
+          background: var(--bg-surface);
+          border: 1px solid var(--border-strong);
+          border-radius: 14px;
+          padding: 24px;
+          box-shadow: var(--shadow-lg);
+          animation: modalFadeIn 0.18s ease-out;
         }
 
         .automation-modal-header {
@@ -17727,27 +18238,28 @@ const EndpointUpdatesPage = () => {
           justify-content: space-between;
           gap: 20px;
           align-items: flex-start;
-          padding-bottom: 18px;
-          border-bottom: 1px solid #e2e8f0;
+          padding-bottom: 16px;
+          border-bottom: 1px solid var(--border);
         }
 
         .automation-label {
-          color: #2563eb;
-          font-size: 9px;
+          color: var(--accent-text);
+          font-size: 10.5px;
           font-weight: 800;
+          letter-spacing: 0.04em;
         }
 
         .automation-title {
-          color: #0f172a;
+          color: var(--text-primary);
           font-size: 20px;
           font-weight: 800;
           margin-top: 4px;
         }
 
         .automation-result {
-          padding: 6px 9px;
-          border-radius: 4px;
-          font-size: 8px;
+          padding: 5px 10px;
+          border-radius: 999px;
+          font-size: 10px;
           font-weight: 800;
         }
 
@@ -17767,59 +18279,60 @@ const EndpointUpdatesPage = () => {
           display: grid;
           grid-template-columns: 1fr 1fr;
           gap: 12px;
-          padding: 17px 0;
-          border-bottom: 1px solid #e2e8f0;
+          padding: 16px 0;
+          border-bottom: 1px solid var(--border);
         }
 
         .automation-device span,
         .automation-grid span {
           display: block;
-          color: #475569;
-          font-size: 8px;
+          color: var(--text-muted);
+          font-size: 10px;
           font-weight: 800;
+          letter-spacing: 0.04em;
         }
 
         .automation-device strong {
           display: block;
-          color: #0f172a;
-          font-size: 11px;
-          margin-top: 5px;
+          color: var(--text-primary);
+          font-size: 13px;
+          margin-top: 4px;
         }
 
         .automation-grid {
           display: grid;
-          grid-template-columns: repeat(3,1fr);
+          grid-template-columns: repeat(3, 1fr);
           gap: 10px;
-          padding: 17px 0;
+          padding: 16px 0;
         }
 
         .automation-field {
-          background: #f8fafc;
-          border: 1px solid #cbd5e1;
-          border-radius: 5px;
-          padding: 10px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border);
+          border-radius: 8px;
+          padding: 11px;
         }
 
         .automation-field strong {
           display: block;
-          color: #0f172a;
-          font-size: 10px;
+          color: var(--text-primary);
+          font-size: 12px;
           margin-top: 5px;
         }
 
         .automation-pipeline {
-          border: 1px solid #cbd5e1;
-          border-radius: 6px;
-          background: #f8fafc;
-          padding: 13px;
+          border: 1px solid var(--border);
+          border-radius: 10px;
+          background: var(--bg-subtle);
+          padding: 14px;
           margin-bottom: 14px;
         }
 
         .pipeline-title {
-          color: #475569;
-          font-size: 8px;
+          color: var(--text-muted);
+          font-size: 10.5px;
           font-weight: 800;
-          margin-bottom: 5px;
+          margin-bottom: 6px;
         }
 
         .pipeline-step {
@@ -17827,25 +18340,25 @@ const EndpointUpdatesPage = () => {
           align-items: center;
           gap: 10px;
           min-height: 38px;
-          border-bottom: 1px solid #e2e8f0;
+          border-bottom: 1px solid var(--border);
         }
 
         .pipeline-number {
-          color: #2563eb;
-          font-size: 8px;
+          color: var(--accent-text);
+          font-size: 10.5px;
           font-weight: 800;
-          width: 22px;
+          width: 24px;
         }
 
         .pipeline-title-text {
           flex: 1;
-          color: #334155;
-          font-size: 9px;
+          color: var(--text-secondary);
+          font-size: 12px;
         }
 
         .pipeline-status {
           color: #15803d;
-          font-size: 8px;
+          font-size: 10px;
           font-weight: 800;
           text-transform: uppercase;
         }
@@ -17853,66 +18366,99 @@ const EndpointUpdatesPage = () => {
         .automation-mode {
           display: flex;
           justify-content: space-between;
-          padding: 11px 12px;
-          background: #f1f5f9;
-          border: 1px solid #cbd5e1;
-          border-radius: 5px;
+          padding: 11px 14px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border);
+          border-radius: 8px;
           margin-bottom: 14px;
+          font-size: 12px;
         }
 
         .automation-mode strong {
           color: #b45309;
-          font-size: 9px;
+          font-size: 11px;
           text-transform: uppercase;
         }
 
         .loading-state,
         .empty-state {
-          padding: 35px 20px;
+          padding: 36px 20px;
           text-align: center;
-          color: #475569;
-          font-size: 11px;
+          color: var(--text-muted);
+          font-size: 13px;
         }
 
         @media (max-width: 1200px) {
           .stats-grid {
-            grid-template-columns: repeat(3,1fr);
+            grid-template-columns: repeat(3, 1fr);
           }
 
           .vlan-card-grid,
           .report-grid {
-            grid-template-columns: repeat(2,1fr);
+            grid-template-columns: repeat(2, 1fr);
           }
         }
 
         @media (max-width: 850px) {
-          .sidebar {
-            width: 68px;
+          .mobile-menu-btn {
+            display: inline-flex;
           }
 
-          .brand {
-            justify-content: center;
-            padding: 0;
-          }
-
-          .brand-mark {
-            margin: 0;
-          }
-
-          .brand-text,
-          .nav-section-title,
-          .nav-label,
-          .sidebar-footer {
+          .sidebar-collapse-btn {
             display: none;
           }
 
-          .nav-item {
-            justify-content: center;
+          .mobile-nav-backdrop {
+            display: block;
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.5);
+            backdrop-filter: blur(2px);
+            z-index: 35;
           }
 
-          .main {
-            margin-left: 68px;
-            width: calc(100% - 68px);
+          .sidebar {
+            width: 264px;
+            transform: translateX(-100%);
+            box-shadow: var(--shadow-lg);
+          }
+
+          .sidebar.collapsed {
+            width: 264px;
+          }
+
+          .sidebar.collapsed .brand {
+            flex-direction: row;
+            justify-content: space-between;
+            height: 66px;
+            padding: 0 16px;
+          }
+
+          .sidebar.collapsed .brand-mark {
+            margin-right: 10px;
+          }
+
+          .sidebar.collapsed .brand-text,
+          .sidebar.collapsed .nav-section-title,
+          .sidebar.collapsed .nav-label,
+          .sidebar.collapsed .nav-badge,
+          .sidebar.collapsed .sidebar-footer {
+            display: block;
+          }
+
+          .sidebar.collapsed .nav-item {
+            justify-content: flex-start;
+            padding: 9px 11px;
+          }
+
+          .sidebar.mobile-open {
+            transform: translateX(0);
+          }
+
+          .main,
+          .main.sidebar-collapsed {
+            margin-left: 0;
+            width: 100%;
           }
 
           .dashboard-grid,
@@ -17921,7 +18467,7 @@ const EndpointUpdatesPage = () => {
           }
 
           .stats-grid {
-            grid-template-columns: repeat(2,1fr);
+            grid-template-columns: repeat(2, 1fr);
           }
         }
 
@@ -17931,7 +18477,7 @@ const EndpointUpdatesPage = () => {
           }
 
           .topbar {
-            padding: 0 16px;
+            padding: 10px 14px;
           }
 
           .stats-grid,
@@ -17954,8 +18500,8 @@ const EndpointUpdatesPage = () => {
           }
 
           .new-device-alert {
-            left: 15px;
-            right: 15px;
+            left: 14px;
+            right: 14px;
             width: auto;
           }
         }
@@ -18101,21 +18647,39 @@ const EndpointUpdatesPage = () => {
             </div>
           </div>
         )}
-        <aside className="sidebar">
+        {mobileNavOpen && (
+          <div
+            className="mobile-nav-backdrop"
+            onClick={() => setMobileNavOpen(false)}
+          />
+        )}
+        <aside className={`sidebar${sidebarCollapsed ? " collapsed" : ""}${mobileNavOpen ? " mobile-open" : ""}`}>
           <div className="brand">
-            <div className="brand-mark">
-              <NetOpsLogo size={36} />
-            </div>
-
-            <div className="brand-text">
-              <div className="brand-name">
-                NETOPS
+            <div className="brand-left">
+              <div className="brand-mark">
+                <NetOpsLogo size={34} />
               </div>
 
-              <div className="brand-subtitle">
-                Network Operations
+              <div className="brand-text">
+                <div className="brand-name">
+                  NETOPS
+                </div>
+
+                <div className="brand-subtitle">
+                  Network Operations
+                </div>
               </div>
             </div>
+
+            <button
+              type="button"
+              className="sidebar-collapse-btn"
+              onClick={toggleSidebar}
+              title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+            </button>
           </div>
 
           <nav className="nav">
@@ -18130,7 +18694,7 @@ const EndpointUpdatesPage = () => {
                 activePage === "dashboard"
               }
               onClick={() =>
-                setActivePage("dashboard")
+                navigateToPage("dashboard")
               }
             />
 
@@ -18138,13 +18702,13 @@ const EndpointUpdatesPage = () => {
               <NavItem
                 icon={<Laptop size={18} />}
                 label="Devices (Read-Only)"
+                badge={onlineDevices > 0 ? onlineDevices : null}
                 active={
                   activePage === "devices"
                 }
-                onClick={() => {
-                  setDeviceFilter("all");
-                  setActivePage("devices");
-                }}
+                onClick={() =>
+                  navigateToPage("devices", () => setDeviceFilter("all"))
+                }
               />
             )}
 
@@ -18157,20 +18721,20 @@ const EndpointUpdatesPage = () => {
                     activePage === "lan-scanner"
                   }
                   onClick={() =>
-                    setActivePage("lan-scanner")
+                    navigateToPage("lan-scanner")
                   }
                 />
 
                 <NavItem
                   icon={<Laptop size={18} />}
                   label="Devices"
+                  badge={onlineDevices > 0 ? onlineDevices : null}
                   active={
                     activePage === "devices"
                   }
-                  onClick={() => {
-                    setDeviceFilter("all");
-                    setActivePage("devices");
-                  }}
+                  onClick={() =>
+                    navigateToPage("devices", () => setDeviceFilter("all"))
+                  }
                 />
 
                 <NavItem
@@ -18180,20 +18744,21 @@ const EndpointUpdatesPage = () => {
                     activePage === "events"
                   }
                   onClick={() =>
-                    setActivePage("events")
+                    navigateToPage("events")
                   }
                 />
 
                 <NavItem
                   icon={<ShieldCheck size={18} />}
                   label="Access Control"
+                  badge={pendingDevices > 0 ? pendingDevices : null}
+                  badgeVariant={pendingDevices > 0 ? "warning" : undefined}
                   active={
                     activePage === "access"
                   }
-                  onClick={() => {
-                    setDeviceFilter("all");
-                    setActivePage("access");
-                  }}
+                  onClick={() =>
+                    navigateToPage("access", () => setDeviceFilter("all"))
+                  }
                 />
 
                 <NavItem
@@ -18203,7 +18768,7 @@ const EndpointUpdatesPage = () => {
                     activePage === "endpoint-updates"
                   }
                   onClick={() =>
-                    setActivePage("endpoint-updates")
+                    navigateToPage("endpoint-updates")
                   }
                 />
 
@@ -18217,10 +18782,9 @@ const EndpointUpdatesPage = () => {
                   active={
                     activePage === "vlans"
                   }
-                  onClick={() => {
-                    setVlanFilter("all");
-                    setActivePage("vlans");
-                  }}
+                  onClick={() =>
+                    navigateToPage("vlans", () => setVlanFilter("all"))
+                  }
                 />
 
                 <NavItem
@@ -18230,7 +18794,7 @@ const EndpointUpdatesPage = () => {
                     activePage === "topology"
                   }
                   onClick={() =>
-                    setActivePage("topology")
+                    navigateToPage("topology")
                   }
                 />
 
@@ -18241,7 +18805,7 @@ const EndpointUpdatesPage = () => {
                     activePage === "reports"
                   }
                   onClick={() =>
-                    setActivePage("reports")
+                    navigateToPage("reports")
                   }
                 />
 
@@ -18256,7 +18820,7 @@ const EndpointUpdatesPage = () => {
                     activePage === "users"
                   }
                   onClick={() =>
-                    setActivePage("users")
+                    navigateToPage("users")
                   }
                 />
 
@@ -18268,7 +18832,7 @@ const EndpointUpdatesPage = () => {
                       activePage === "monitoring"
                     }
                     onClick={() =>
-                      setActivePage("monitoring")
+                      navigateToPage("monitoring")
                     }
                   />
                 )}
@@ -18280,7 +18844,7 @@ const EndpointUpdatesPage = () => {
                     activePage === "web_activity"
                   }
                   onClick={() =>
-                    setActivePage("web_activity")
+                    navigateToPage("web_activity")
                   }
                 />
 
@@ -18295,7 +18859,7 @@ const EndpointUpdatesPage = () => {
                     activePage === "settings"
                   }
                   onClick={() =>
-                    setActivePage("settings")
+                    navigateToPage("settings")
                   }
                 />
               </>
@@ -18307,79 +18871,62 @@ const EndpointUpdatesPage = () => {
               <span className="status-dot online" />
               NETOPS online
             </div>
-            <div style={{ marginTop: "6px", fontSize: "10px", color: "#64748b", fontWeight: 600 }}>
+            <div className="sidebar-footer-version">
               NETOPS Version 2 © 2026
             </div>
-            <div style={{ marginTop: "8px", paddingTop: "8px", borderTop: "1px solid #334155", fontSize: "11px", display: "flex", flexDirection: "column", gap: "3px" }}>
-              <div style={{ fontSize: "10px", color: "#94a3b8", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em" }}>Support &amp; Inquiries</div>
-              <a href="tel:+254704393504" style={{ color: "#60a5fa", textDecoration: "none", fontSize: "11px", display: "inline-flex", alignItems: "center", gap: "6px" }}>
+            <div className="sidebar-footer-support">
+              <div className="sidebar-footer-support-title">Support &amp; Inquiries</div>
+              <a href="tel:+254704393504" className="sidebar-footer-link">
                 <Phone size={12} /> +254704393504
               </a>
-              <a href="mailto:rogersiru@gmail.com" style={{ color: "#60a5fa", textDecoration: "none", fontSize: "11px", display: "inline-flex", alignItems: "center", gap: "6px" }}>
+              <a href="mailto:rogersiru@gmail.com" className="sidebar-footer-link">
                 <Mail size={12} /> rogersiru@gmail.com
               </a>
             </div>
           </div>
         </aside>
 
-        <main className="main">
+        <main className={`main${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
           <header className="topbar">
-            <div className="topbar-title">
-              {getPageTitle(activePage)}
+            <div className="topbar-left">
+              <button
+                type="button"
+                className="mobile-menu-btn"
+                onClick={() => setMobileNavOpen((prev) => !prev)}
+                aria-label="Toggle navigation menu"
+                title="Open navigation menu"
+              >
+                <Menu size={18} />
+              </button>
+              <div className="topbar-title">
+                {getPageTitle(activePage)}
+              </div>
             </div>
 
-            <div className="topbar-right" style={{ display: "flex", alignItems: "center", gap: "16px" }}>
+            <div className="topbar-right">
               <div
-                className="live-indicator"
-                style={{
-                  cursor: "pointer",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  padding: "4px 12px",
-                  borderRadius: "16px",
-                  background: refreshingAll ? "rgba(56, 189, 248, 0.12)" : "transparent",
-                  border: refreshingAll ? "1px solid #38bdf8" : "1px solid transparent",
-                  transition: "all 0.2s ease",
-                }}
+                className={`live-indicator${refreshingAll ? " refreshing" : ""}`}
                 onClick={refreshAll}
-                title="System automatically synchronizes in the background every 3 seconds. Click to trigger instant refresh."
+                title="System synchronizes live via WebSocket & background refresh. Click to trigger instant refresh."
               >
-                <NetOpsLogo size={18} style={{ animation: refreshingAll ? "spin 1s linear infinite" : "none" }} />
+                <NetOpsLogo size={16} style={{ animation: refreshingAll ? "spin 1s linear infinite" : "none" }} />
                 <span className="live-dot" />
-                <span style={{ fontWeight: "700" }}>{refreshingAll ? "Refreshing..." : "Auto-Refresh Active"}</span>
+                <span>{refreshingAll ? "Refreshing..." : "Live Sync"}</span>
               </div>
 
               {/* Site Scope Selector Pill */}
               <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  background: selectedNetwork === "current" ? "#f0f9ff" : selectedNetwork === "Remote Network" ? "#eff6ff" : selectedNetwork === "Home Network" ? "#f0fdf4" : "#f8fafc",
-                  border: `1.5px solid ${selectedNetwork === "current" ? "#7dd3fc" : selectedNetwork === "Remote Network" ? "#93c5fd" : selectedNetwork === "Home Network" ? "#86efac" : "#cbd5e1"}`,
-                  borderRadius: "20px",
-                  padding: "4px 10px",
-                  boxShadow: "0 1px 3px rgba(0,0,0,0.06)",
-                }}
+                className={`topbar-site-pill${selectedNetwork === "current" ? " scope-current" : ""}`}
                 title="Active Site / Network Scope: Filter devices to the current connected network or switch between sites"
               >
                 <span style={{ display: "inline-flex", alignItems: "center" }}>
-                  {selectedNetwork === "current" ? <Radar size={14} color="#0284c7" /> : selectedNetwork === "Remote Network" ? <Globe size={14} color="#1d4ed8" /> : selectedNetwork === "Home Network" ? <Network size={14} color="#15803d" /> : <Globe size={14} />}
+                  {selectedNetwork === "current" ? <Radar size={14} color="#0284c7" /> : selectedNetwork === "Remote Network" ? <Globe size={14} color="#2563eb" /> : selectedNetwork === "Home Network" ? <Network size={14} color="#16a34a" /> : <Globe size={14} />}
                 </span>
-                <span style={{ fontSize: "11px", fontWeight: "800", color: "#64748b", textTransform: "uppercase" }}>Site:</span>
+                <span className="topbar-site-label">Site:</span>
                 <select
                   value={selectedNetwork}
                   onChange={(e) => handleSelectNetwork(e.target.value)}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    fontSize: "12px",
-                    fontWeight: "800",
-                    color: selectedNetwork === "current" ? "#0284c7" : selectedNetwork === "Remote Network" ? "#1d4ed8" : selectedNetwork === "Home Network" ? "#15803d" : "#0f172a",
-                    cursor: "pointer",
-                    outline: "none",
-                  }}
+                  className="topbar-site-select"
                 >
                   <option value="current">Current Connected ({detectedSubnet || "Local Subnet"})</option>
                   <option value="Home Network">Home Network (192.168.0.0/24)</option>
@@ -18390,47 +18937,28 @@ const EndpointUpdatesPage = () => {
 
               <button
                 type="button"
+                onClick={toggleTheme}
+                className="topbar-pill-btn"
+                title={theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+                aria-label={theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+              >
+                {theme === "dark" ? <Sun size={13} color="#fbbf24" /> : <Moon size={13} />}
+                {theme === "dark" ? "Light" : "Dark"}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowContactModal(true)}
-                className="sound-toggle-btn"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  padding: "5px 12px",
-                  borderRadius: "20px",
-                  border: "1px solid #cbd5e1",
-                  background: "#f8fafc",
-                  color: "#1e293b",
-                  fontSize: "12px",
-                  fontWeight: "700",
-                  cursor: "pointer",
-                  transition: "all 0.15s ease",
-                  userSelect: "none",
-                }}
+                className="topbar-pill-btn"
                 title="View Support & Developer Contact Information (+254704393504 • rogersiru@gmail.com)"
               >
-                <Phone size={13} /> Contact Us
+                <Phone size={13} /> Contact
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowFaqModal(true)}
-                className="sound-toggle-btn"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  padding: "5px 12px",
-                  borderRadius: "20px",
-                  border: "1px solid #cbd5e1",
-                  background: "#f8fafc",
-                  color: "#1e293b",
-                  fontSize: "12px",
-                  fontWeight: "700",
-                  cursor: "pointer",
-                  transition: "all 0.15s ease",
-                  userSelect: "none",
-                }}
+                className="topbar-pill-btn"
                 title="View Frequently Asked Questions & Operational Knowledge Base"
               >
                 <HelpCircle size={13} /> FAQs
@@ -18440,22 +18968,7 @@ const EndpointUpdatesPage = () => {
                 <button
                   type="button"
                   onClick={toggleAlertSound}
-                  className="sound-toggle-btn"
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "6px",
-                    padding: "5px 12px",
-                    borderRadius: "20px",
-                    border: alertSoundEnabled ? "1px solid #10b981" : "1px solid #cbd5e1",
-                    background: alertSoundEnabled ? "#ecfdf5" : "#f1f5f9",
-                    color: alertSoundEnabled ? "#047857" : "#64748b",
-                    fontSize: "12px",
-                    fontWeight: "700",
-                    cursor: "pointer",
-                    transition: "all 0.15s ease",
-                    userSelect: "none",
-                  }}
+                  className={`topbar-pill-btn${alertSoundEnabled ? " active-green" : ""}`}
                   title={
                     alertSoundEnabled
                       ? "Alert bell is ON. Click to mute bell sound (visual popups still appear normally)."
@@ -18463,25 +18976,13 @@ const EndpointUpdatesPage = () => {
                   }
                 >
                   {alertSoundEnabled ? <Bell size={13} /> : <BellOff size={13} />}
-                  {alertSoundEnabled ? "Bell Sound ON" : "Bell Muted"}
+                  {alertSoundEnabled ? "Bell ON" : "Muted"}
                 </button>
                 {alertSoundEnabled && (
                   <button
                     type="button"
                     onClick={() => playLanNotificationChime(true)}
-                    style={{
-                      background: "#e0f2fe",
-                      border: "1px solid #7dd3fc",
-                      color: "#0369a1",
-                      borderRadius: "16px",
-                      padding: "4px 9px",
-                      fontSize: "11px",
-                      fontWeight: "700",
-                      cursor: "pointer",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "3px",
-                    }}
+                    className="topbar-pill-btn ring-btn"
                     title="Test bell ring sound"
                   >
                     <Play size={10} /> Ring
@@ -18490,15 +18991,15 @@ const EndpointUpdatesPage = () => {
               </div>
 
               {currentUser && (
-                <div style={{ display: "flex", alignItems: "center", gap: "10px", background: "#f8fafc", border: "1px solid #cbd5e1", padding: "4px 12px 4px 6px", borderRadius: "24px" }}>
-                  <div style={{ width: "26px", height: "26px", borderRadius: "50%", background: isSuperAdmin ? "linear-gradient(135deg, #d97706, #b45309)" : isAdmin ? "linear-gradient(135deg, #2563eb, #1d4ed8)" : "linear-gradient(135deg, #475569, #334155)", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "11px", fontWeight: "800", textTransform: "uppercase" }}>
+                <div className="topbar-user-chip">
+                  <div style={{ width: "26px", height: "26px", borderRadius: "50%", background: isSuperAdmin ? "linear-gradient(135deg, #d97706, #b45309)" : isAdmin ? "linear-gradient(135deg, #2563eb, #1d4ed8)" : "linear-gradient(135deg, #475569, #334155)", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontSize: "11px", fontWeight: "800", textTransform: "uppercase", flexShrink: 0 }}>
                     {(currentUser.username || "U").slice(0, 2).toUpperCase()}
                   </div>
                   <div style={{ display: "flex", flexDirection: "column" }}>
-                    <div style={{ fontSize: "12px", fontWeight: "700", color: "#0f172a", lineHeight: 1.2 }}>
+                    <div className="topbar-user-name">
                       {currentUser.username}
                     </div>
-                    <div style={{ fontSize: "10px", fontWeight: "600", color: isSuperAdmin ? "#fbbf24" : isAdmin ? "#60a5fa" : "#475569", display: "flex", alignItems: "center", gap: "3px" }}>
+                    <div className={`topbar-user-role ${isSuperAdmin ? "role-superadmin" : isAdmin ? "role-admin" : "role-user"}`}>
                       {isSuperAdmin ? <CrownIcon size={10} /> : isAdmin ? <Shield size={10} /> : <User size={10} />}
                       {isSuperAdmin ? "Developer (Super Admin)" : isAdmin ? "Administrator" : "Standard User"}
                     </div>
@@ -18511,9 +19012,9 @@ const EndpointUpdatesPage = () => {
                         color: "#b45309",
                         border: "1px solid #fde68a",
                         padding: "2px 6px",
-                        borderRadius: "4px",
+                        borderRadius: "999px",
                         fontWeight: "700",
-                        marginLeft: "6px",
+                        marginLeft: "4px",
                         display: "inline-flex",
                         alignItems: "center",
                         gap: "3px",
@@ -18533,9 +19034,7 @@ const EndpointUpdatesPage = () => {
                       setNewPw("");
                       setConfirmPw("");
                     }}
-                    style={{ background: "transparent", border: "none", color: "#475569", fontSize: "12px", cursor: "pointer", padding: "4px 6px", borderRadius: "4px", marginLeft: "6px", display: "inline-flex", alignItems: "center", gap: "4px" }}
-                    onMouseEnter={(e) => { e.currentTarget.style.color = "#2563eb"; }}
-                    onMouseLeave={(e) => { e.currentTarget.style.color = "#475569"; }}
+                    className="topbar-user-action"
                     title="Change Account Password"
                   >
                     <KeyRound size={12} /> Password
@@ -18543,9 +19042,7 @@ const EndpointUpdatesPage = () => {
                   <button
                     type="button"
                     onClick={() => handleLogout()}
-                    style={{ background: "transparent", border: "none", color: "#475569", fontSize: "12px", cursor: "pointer", padding: "4px 6px", borderRadius: "4px", marginLeft: "6px", display: "inline-flex", alignItems: "center", gap: "4px" }}
-                    onMouseEnter={(e) => { e.currentTarget.style.color = "#f87171"; }}
-                    onMouseLeave={(e) => { e.currentTarget.style.color = "#94a3b8"; }}
+                    className="topbar-user-action logout"
                     title="Sign Out of NETOPS"
                   >
                     <LogOut size={12} /> Sign Out
@@ -18565,9 +19062,9 @@ const EndpointUpdatesPage = () => {
             <div className="netops-footer-left">
               <span className="netops-footer-brand">NETOPS Version 2</span>
               <span className="netops-footer-dot">•</span>
-              <span className="netops-footer-copy">copyright 2026</span>
+              <span className="netops-footer-copy">© 2026</span>
               <span className="netops-footer-dot">•</span>
-              <span style={{ color: "#334155", fontWeight: 600 }}>Support &amp; Inquiries:</span>
+              <span style={{ color: "var(--text-secondary)", fontWeight: 600 }}>Support &amp; Inquiries:</span>
               <a href="tel:+254704393504" className="netops-footer-contact-link" title="Call or WhatsApp Developer">
                 <Phone size={13} style={{ marginRight: "4px" }} /> +254704393504
               </a>
@@ -18578,34 +19075,17 @@ const EndpointUpdatesPage = () => {
               <span className="netops-footer-dot">•</span>
               {/* Site Scope Selector Pill */}
               <div
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  background: selectedNetwork === "current" ? "#f0f9ff" : selectedNetwork === "Remote Network" ? "#eff6ff" : selectedNetwork === "Home Network" ? "#f0fdf4" : "#f8fafc",
-                  border: `1.5px solid ${selectedNetwork === "current" ? "#7dd3fc" : selectedNetwork === "Remote Network" ? "#93c5fd" : selectedNetwork === "Home Network" ? "#86efac" : "#cbd5e1"}`,
-                  borderRadius: "20px",
-                  padding: "4px 10px",
-                  boxShadow: "0 1px 3px rgba(0,0,0,0.06)",
-                }}
+                className={`topbar-site-pill${selectedNetwork === "current" ? " scope-current" : ""}`}
                 title="Active Site / Network Scope: Filter devices to the current connected network or switch between sites"
               >
                 <span style={{ display: "inline-flex", alignItems: "center" }}>
-                  {selectedNetwork === "current" ? <Radar size={14} color="#0284c7" /> : selectedNetwork === "Remote Network" ? <Globe size={14} color="#1d4ed8" /> : selectedNetwork === "Home Network" ? <Network size={14} color="#15803d" /> : <Globe size={14} />}
+                  {selectedNetwork === "current" ? <Radar size={14} color="#0284c7" /> : selectedNetwork === "Remote Network" ? <Globe size={14} color="#2563eb" /> : selectedNetwork === "Home Network" ? <Network size={14} color="#16a34a" /> : <Globe size={14} />}
                 </span>
-                <span style={{ fontSize: "11px", fontWeight: "800", color: "#64748b", textTransform: "uppercase" }}>Site:</span>
+                <span className="topbar-site-label">Site:</span>
                 <select
                   value={selectedNetwork}
                   onChange={(e) => handleSelectNetwork(e.target.value)}
-                  style={{
-                    background: "transparent",
-                    border: "none",
-                    fontSize: "12px",
-                    fontWeight: "800",
-                    color: selectedNetwork === "current" ? "#0284c7" : selectedNetwork === "Remote Network" ? "#1d4ed8" : selectedNetwork === "Home Network" ? "#15803d" : "#0f172a",
-                    cursor: "pointer",
-                    outline: "none",
-                  }}
+                  className="topbar-site-select"
                 >
                   <option value="current">Current Connected ({detectedSubnet || "Local Subnet"})</option>
                   <option value="Home Network">Home Network (192.168.0.0/24)</option>
@@ -18617,17 +19097,14 @@ const EndpointUpdatesPage = () => {
               <button
                 type="button"
                 onClick={() => setShowContactModal(true)}
+                className="netops-footer-contact-link"
                 style={{
                   background: "transparent",
                   border: "none",
                   padding: 0,
                   cursor: "pointer",
-                  color: "#2563eb",
-                  fontWeight: 600,
-                  fontSize: "11px",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px"
+                  fontSize: "12px",
+                  gap: "4px",
                 }}
                 title="View Services We Offer & Contact Information"
               >
@@ -19362,23 +19839,33 @@ function NavItem({
   label,
   active,
   onClick,
+  badge = null,
+  badgeVariant = "",
 }) {
   return (
     <button
+      type="button"
       className={
         active
           ? "nav-item active"
           : "nav-item"
       }
       onClick={onClick}
+      title={label}
     >
-      <span className="nav-icon" style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: "20px", height: "20px" }}>
+      <span className="nav-icon">
         {icon}
       </span>
 
       <span className="nav-label">
         {label}
       </span>
+
+      {badge !== null && badge !== undefined && (
+        <span className={`nav-badge${badgeVariant ? ` ${badgeVariant}` : ""}`}>
+          {badge}
+        </span>
+      )}
     </button>
   );
 }
