@@ -43,6 +43,40 @@ const parseDomainList = (raw) => {
     .filter((d) => d && d.includes("."));
 };
 
+const MULTI_PART_TLDS = new Set([
+  "co.ke", "ac.ke", "or.ke", "go.ke", "ne.ke", "me.ke", "sc.ke", "info.ke",
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+  "com.au", "net.au", "org.au", "edu.au", "gov.au",
+  "co.za", "org.za", "ac.za", "gov.za", "net.za",
+  "com.ng", "org.ng", "gov.ng", "edu.ng",
+  "co.tz", "or.tz", "ac.tz", "go.tz",
+  "co.ug", "or.ug", "ac.ug", "go.ug",
+  "com.br", "net.br", "org.br",
+  "co.jp", "ne.jp", "or.jp",
+  "co.in", "net.in", "org.in",
+  "com.cn", "com.hk", "com.sg", "com.my", "com.mx", "com.tr", "com.gh",
+]);
+
+const getRootDomain = (raw) => {
+  if (!raw) return "";
+  const d = String(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .split("/")[0]
+    .split(":")[0]
+    .replace(/^\.+|\.+$/g, "");
+  if (!d || !d.includes(".")) return d;
+  const parts = d.split(".").filter(Boolean);
+  if (parts.length <= 2) return d;
+  if (parts.every((p) => /^\d+$/.test(p))) return d;
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+};
+
 const domainMatchesList = (domain, list) => {
   if (!domain || !list.length) return false;
   const d = domain.toLowerCase();
@@ -1033,16 +1067,32 @@ export default function WebActivityPage({
             acc[key].hasViolation = true;
           }
           if (s.domain && s.domain !== "__idle__" && (!hideNoise || !isSystemNoise(s.domain))) {
-            if (!acc[key].sitesMap[s.domain]) {
-              acc[key].sitesMap[s.domain] = { ...s, count: s.hit_count || 1 };
+            const rootDomain = getRootDomain(s.domain) || s.domain;
+            const hits = s.hit_count || 1;
+            if (!acc[key].sitesMap[rootDomain]) {
+              acc[key].sitesMap[rootDomain] = {
+                ...s,
+                domain: rootDomain,
+                count: hits,
+              };
             } else {
-              acc[key].sitesMap[s.domain].count += s.hit_count || 1;
-              if (s.action === "blocked") {
-                acc[key].sitesMap[s.domain].action = "blocked";
+              acc[key].sitesMap[rootDomain].count += hits;
+              if (
+                acc[key].sitesMap[rootDomain].category === "general" &&
+                s.category &&
+                s.category !== "general"
+              ) {
+                acc[key].sitesMap[rootDomain].category = s.category;
               }
-              if (s.seconds_ago < acc[key].sitesMap[s.domain].seconds_ago) {
-                acc[key].sitesMap[s.domain].seconds_ago = s.seconds_ago;
-                acc[key].sitesMap[s.domain].status = s.status;
+              if (s.is_violation) {
+                acc[key].sitesMap[rootDomain].is_violation = true;
+              }
+              if (s.action === "blocked") {
+                acc[key].sitesMap[rootDomain].action = "blocked";
+              }
+              if (s.seconds_ago < acc[key].sitesMap[rootDomain].seconds_ago) {
+                acc[key].sitesMap[rootDomain].seconds_ago = s.seconds_ago;
+                acc[key].sitesMap[rootDomain].status = s.status;
               }
             }
           }
@@ -1090,9 +1140,30 @@ export default function WebActivityPage({
           (sum, d) => sum + d.sites.length,
           0
         );
-        const visibleSessions = activeSessions.filter((s) => {
-          if (!s.domain || s.domain === "__idle__") return false;
-          if (hideNoise && isSystemNoise(s.domain)) return false;
+        const visibleSessions = Object.values(
+          activeSessions.reduce((map, s) => {
+            if (!s.domain || s.domain === "__idle__") return map;
+            if (hideNoise && isSystemNoise(s.domain)) return map;
+            const rootDomain = getRootDomain(s.domain) || s.domain;
+            const sessKey = `${s.ip_address || s.hostname || "unknown"}__${rootDomain}`;
+            const hits = s.hit_count || 1;
+            if (!map[sessKey]) {
+              map[sessKey] = { ...s, domain: rootDomain, hit_count: hits };
+            } else {
+              map[sessKey].hit_count += hits;
+              if (map[sessKey].category === "general" && s.category && s.category !== "general") {
+                map[sessKey].category = s.category;
+              }
+              if (s.is_violation) map[sessKey].is_violation = true;
+              if (s.action === "blocked") map[sessKey].action = "blocked";
+              if (s.seconds_ago < map[sessKey].seconds_ago) {
+                map[sessKey].seconds_ago = s.seconds_ago;
+                map[sessKey].status = s.status;
+              }
+            }
+            return map;
+          }, {})
+        ).filter((s) => {
           if (categoryFilter !== "all" && s.category !== categoryFilter) return false;
           if (violationsOnly && !s.is_violation) return false;
           if (searchQuery) {
@@ -1857,14 +1928,38 @@ export default function WebActivityPage({
                       >
                         <div
                           style={{
-                            fontSize: "13px",
-                            fontWeight: "700",
-                            color: isBlocked ? "#dc2626" : "var(--accent-text)",
-                            fontFamily: "monospace",
-                            wordBreak: "break-all",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "6px",
+                            minWidth: 0,
                           }}
                         >
-                          {s.domain}
+                          <div
+                            style={{
+                              fontSize: "13px",
+                              fontWeight: "700",
+                              color: isBlocked ? "#dc2626" : "var(--accent-text)",
+                              fontFamily: "monospace",
+                              wordBreak: "break-all",
+                            }}
+                          >
+                            {s.domain}
+                          </div>
+                          {(s.hit_count || 1) > 1 && (
+                            <span
+                              style={{
+                                fontSize: "10px",
+                                background: "var(--bg-muted)",
+                                borderRadius: "10px",
+                                padding: "1px 6px",
+                                color: "var(--text-secondary)",
+                                fontWeight: "700",
+                                flexShrink: 0,
+                              }}
+                            >
+                              ×{s.hit_count}
+                            </span>
+                          )}
                         </div>
                         {isAdmin && (
                           <button

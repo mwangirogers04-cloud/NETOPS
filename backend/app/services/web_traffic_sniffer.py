@@ -22,6 +22,7 @@ from .web_categorizer import (
     categorize_domain,
     clean_domain,
     evaluate_domain_policy,
+    extract_root_domain,
     is_noise_domain,
 )
 from .websocket_manager import manager
@@ -637,9 +638,10 @@ def get_web_activity_analytics(db: Session, hours: int = 24) -> dict:
 
     for log in all_logs:
         hits = max(1, log.hit_count or 1)
+        root_dom = extract_root_domain(log.domain) or log.domain
         total_queries += hits
         category_counts[log.category] += hits
-        domain_counts[log.domain] += hits
+        domain_counts[root_dom] += hits
         if log.ip_address:
             unique_devices.add(log.ip_address)
         if log.is_violation:
@@ -711,7 +713,9 @@ def get_active_web_sessions(db: Session, minutes: int = 5, include_idle_devices:
         if log_time.tzinfo is not None:
             log_time = log_time.replace(tzinfo=None)
 
-        key = (log.ip_address, log.domain)
+        root_dom = extract_root_domain(log.domain) or log.domain
+        hits = max(1, log.hit_count or 1)
+        key = (log.ip_address, root_dom)
         if key not in sessions:
             seconds_ago = max(0, int((now - log_time).total_seconds()))
             status = "active" if seconds_ago < 120 else "idle"
@@ -721,18 +725,22 @@ def get_active_web_sessions(db: Session, minutes: int = 5, include_idle_devices:
                 "ip_address": log.ip_address,
                 "mac_address": log.mac_address,
                 "hostname": log.hostname or log.ip_address,
-                "domain": log.domain,
+                "domain": root_dom,
                 "category": log.category,
                 "protocol": log.protocol,
                 "is_violation": log.is_violation,
                 "action": log.action,
-                "hit_count": log.hit_count,
+                "hit_count": hits,
                 "last_seen": log.timestamp.isoformat(),
                 "seconds_ago": seconds_ago,
                 "status": status,
             }
         else:
-            sessions[key]["hit_count"] += log.hit_count
+            sessions[key]["hit_count"] += hits
+            if sessions[key]["category"] == "general" and log.category and log.category != "general":
+                sessions[key]["category"] = log.category
+            if log.is_violation:
+                sessions[key]["is_violation"] = True
             if log.action == "blocked":
                 sessions[key]["action"] = "blocked"
                 sessions[key]["is_violation"] = True

@@ -146,3 +146,60 @@ def test_block_unblock_and_blocked_domains_endpoint():
     r4 = client.get("/web-activity/blocked-domains")
     assert r4.status_code == 200
     assert r4.json()["blocked_domains"] == []
+
+
+def test_root_domain_collapsing_in_sessions_and_analytics():
+    from backend.app.models.web_activity import WebActivityLog
+    from backend.app.services.web_categorizer import extract_root_domain
+    from backend.app.services.web_traffic_sniffer import (
+        get_active_web_sessions,
+        get_web_activity_analytics,
+    )
+
+    assert extract_root_domain("www.betika.com") == "betika.com"
+    assert extract_root_domain("api.live.betika.com") == "betika.com"
+    assert extract_root_domain("www.safaricom.co.ke") == "safaricom.co.ke"
+
+    db = TestingSessionLocal()
+    db.add_all([
+        WebActivityLog(
+            ip_address="192.168.8.47",
+            hostname="kali",
+            domain="www.betika.com",
+            category="adult_gambling",
+            protocol="DNS",
+            action="monitored",
+            hit_count=3,
+        ),
+        WebActivityLog(
+            ip_address="192.168.8.47",
+            hostname="kali",
+            domain="api.betika.com",
+            category="general",
+            protocol="DNS",
+            action="monitored",
+            hit_count=4,
+        ),
+        WebActivityLog(
+            ip_address="192.168.8.47",
+            hostname="kali",
+            domain="static.betika.com",
+            category="general",
+            protocol="TLS_SNI",
+            action="monitored",
+            hit_count=2,
+        ),
+    ])
+    db.commit()
+
+    sessions = get_active_web_sessions(db, minutes=15, include_idle_devices=False)
+    assert len(sessions) == 1
+    assert sessions[0]["domain"] == "betika.com"
+    assert sessions[0]["hit_count"] == 9
+    assert sessions[0]["category"] == "adult_gambling"
+
+    analytics = get_web_activity_analytics(db, hours=24)
+    assert len(analytics["top_domains"]) == 1
+    assert analytics["top_domains"][0]["domain"] == "betika.com"
+    assert analytics["top_domains"][0]["hits"] == 9
+    db.close()

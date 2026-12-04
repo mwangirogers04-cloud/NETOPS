@@ -111,6 +111,41 @@ def clean_domain(raw_domain: str) -> str:
     return d
 
 
+_MULTI_PART_TLDS = {
+    "co.ke", "ac.ke", "or.ke", "go.ke", "ne.ke", "me.ke", "sc.ke", "info.ke",
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.za", "org.za", "ac.za", "gov.za", "net.za",
+    "com.ng", "org.ng", "gov.ng", "edu.ng",
+    "co.tz", "or.tz", "ac.tz", "go.tz",
+    "co.ug", "or.ug", "ac.ug", "go.ug",
+    "com.br", "net.br", "org.br",
+    "co.jp", "ne.jp", "or.jp",
+    "co.in", "net.in", "org.in",
+    "com.cn", "com.hk", "com.sg", "com.my", "com.mx", "com.tr", "com.gh",
+}
+
+
+def extract_root_domain(raw_domain: str) -> str:
+    """
+    Collapse subdomains into their registrable root site so multiple hits across
+    www.betika.com, api.betika.com, static.betika.com appear once as 'betika.com'.
+    """
+    d = clean_domain(raw_domain)
+    if not d or "." not in d:
+        return d
+    parts = [p for p in d.split(".") if p]
+    if len(parts) <= 2:
+        return d
+    # Preserve raw IPv4 addresses unchanged
+    if all(p.isdigit() for p in parts):
+        return d
+    last_two = ".".join(parts[-2:])
+    if last_two in _MULTI_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last_two
+
+
 def is_noise_domain(domain: str) -> bool:
     """Return True for non-browsing OS connectivity probes and local mDNS/reverse zones."""
     d = clean_domain(domain)
