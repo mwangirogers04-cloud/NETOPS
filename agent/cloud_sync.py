@@ -740,7 +740,7 @@ def sync_to_cloud(
                 _enforcement_initialized = True
 
             # 2b. Real-time Site Blocking Enforcement (/etc/hosts + iptables/ip6tables)
-            blocked_domains_payload = data.get("blocked_domains")
+            blocked_domains_payload = body.get("blocked_domains")
             if isinstance(blocked_domains_payload, list):
                 def _apply_site_blocks_async(dom_list):
                     try:
