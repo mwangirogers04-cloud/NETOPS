@@ -74,7 +74,16 @@ def test_normalize_and_expand_domains_protects_netops_and_localhost():
     assert normalize_block_domain("localhost") == ""
 
     expanded = expand_blocked_domains(["betika.com", "www.tiktok.com"])
-    assert expanded == ["betika.com", "tiktok.com", "www.betika.com", "www.tiktok.com"]
+    for expected in (
+        "betika.com",
+        "www.betika.com",
+        "ke.betika.com",
+        "www.ke.betika.com",
+        "m.betika.com",
+        "tiktok.com",
+        "www.tiktok.com",
+    ):
+        assert expected in expanded
 
 
 def test_hosts_file_sync_adds_updates_and_removes_cleanly(tmp_path: Path):

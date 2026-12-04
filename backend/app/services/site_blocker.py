@@ -75,10 +75,26 @@ def normalize_block_domain(raw: str) -> str:
     return d
 
 
-def expand_blocked_domains(domains: Iterable[str]) -> list[str]:
+_COMMON_SUBDOMAIN_PREFIXES = (
+    "www",
+    "m",
+    "mobile",
+    "ke",
+    "www.ke",
+    "app",
+    "api",
+    "live",
+    "web",
+    "play",
+)
+
+
+def expand_blocked_domains(domains: Iterable[str], include_common_subdomains: bool = True) -> list[str]:
     """
-    Expand a list of domains to include both apex and www. variants
-    (e.g. 'betika.com' -> ['betika.com', 'www.betika.com']).
+    Expand a list of domains to include apex, www., and common regional/web subdomains
+    (e.g. 'sportpesa.com' -> 'sportpesa.com', 'www.sportpesa.com', 'ke.sportpesa.com',
+    'www.ke.sportpesa.com', 'm.sportpesa.com', etc.) because OS hosts files do not
+    support wildcard entries.
     """
     expanded: set[str] = set()
     for raw in domains or []:
@@ -86,12 +102,16 @@ def expand_blocked_domains(domains: Iterable[str]) -> list[str]:
         if not d:
             continue
         expanded.add(d)
-        if d.startswith("www.") and len(d) > 4:
-            apex = d[4:]
-            if normalize_block_domain(apex):
-                expanded.add(apex)
+        apex = d[4:] if (d.startswith("www.") and len(d) > 4 and normalize_block_domain(d[4:])) else d
+        expanded.add(apex)
+
+        if include_common_subdomains and apex.count(".") <= 2:
+            for prefix in _COMMON_SUBDOMAIN_PREFIXES:
+                variant = f"{prefix}.{apex}"
+                if len(variant) <= 253:
+                    expanded.add(variant)
         else:
-            www_variant = f"www.{d}"
+            www_variant = f"www.{apex}"
             if len(www_variant) <= 253:
                 expanded.add(www_variant)
     return sorted(expanded)
@@ -212,12 +232,18 @@ def _dns_query_upstream(domain: str, qtype: int = 1, dns_server: str = "1.1.1.1"
         return []
 
 
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+
+
 def _is_safe_public_block_ip(ip_str: str) -> bool:
     """Ensure we NEVER block loopback, private LAN, link-local, or public DNS resolvers."""
     if not ip_str or ip_str in _PROTECTED_IPS:
         return False
     try:
         ip_obj = ipaddress.ip_address(ip_str)
+        # Allow RFC 6052 NAT64 synthesized IPv6 addresses (used by mobile ISPs like Safaricom)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _NAT64_WELL_KNOWN_NET:
+            return True
         if (
             ip_obj.is_private
             or ip_obj.is_loopback
@@ -233,7 +259,7 @@ def _is_safe_public_block_ip(ip_str: str) -> bool:
 
 
 def resolve_public_ips_for_domains(domains: Iterable[str]) -> tuple[list[str], list[str]]:
-    """Resolve public IPv4 and IPv6 addresses for blocked domains via upstream DNS."""
+    """Resolve public IPv4 and IPv6 addresses for blocked domains via upstream DNS (and NAT64 synthesis)."""
     v4_set: set[str] = set()
     v6_set: set[str] = set()
     expanded = expand_blocked_domains(domains)
@@ -245,6 +271,13 @@ def resolve_public_ips_for_domains(domains: Iterable[str]) -> tuple[list[str], l
         for ip in v4:
             if _is_safe_public_block_ip(ip):
                 v4_set.add(ip)
+                # Also block its RFC 6052 NAT64 synthesized IPv6 equivalent (64:ff9b::<ipv4>)
+                try:
+                    packed = socket.inet_aton(ip)
+                    nat64_ip = str(ipaddress.IPv6Address(int.from_bytes(b"\x00\x64\xff\x9b" + b"\x00" * 8 + packed, "big")))
+                    v6_set.add(nat64_ip)
+                except Exception:
+                    pass
 
         v6 = _dns_query_upstream(dom, qtype=28, dns_server="1.1.1.1")
         for ip in v6:
