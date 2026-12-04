@@ -913,7 +913,11 @@ function App() {
               try { localStorage.removeItem("netops_custom_subnet"); } catch (_) {}
             }
             // When a live local agent connects for this site, prioritize its real private LAN subnet
+            // and purge any stale cached subnet from a previous Wi-Fi/LAN network.
             if (data.agent_connected) {
+              if (custom && custom.trim() !== autoNet) {
+                try { localStorage.removeItem("netops_custom_subnet"); } catch (_) {}
+              }
               return autoNet;
             }
             if (custom && custom.trim() && isPrivateLanCidr(custom.trim())) {
@@ -1989,6 +1993,7 @@ const loadEvents = async () => {
     }, 10000);
 
     const onWindowActive = () => {
+      loadDetectedSubnets();
       loadDevices();
       loadPatchJobs();
       loadAccessSchedules();
@@ -7405,18 +7410,19 @@ const LanScannerPage = () => {
 // ------------------------------------------------------------
 
 const AccessPage = () => {
-  const totalDevices = devices.length;
+  const accessDevices = siteScopedDevices;
+  const totalDevices = accessDevices.length;
 
-  const pendingDevices = devices.filter(
+  const pendingDevices = accessDevices.filter(
     (device) => device.approval_status === "pending"
   ).length;
-  const allowed = devices.filter(
+  const allowed = accessDevices.filter(
     (device) =>
       device.enforcement_status ===
       "allowed"
   );
 
-  const quarantined = devices.filter(
+  const quarantined = accessDevices.filter(
     (device) =>
       device.enforcement_status !==
       "allowed"
@@ -7535,7 +7541,7 @@ const AccessPage = () => {
             </div>
 
             <div className="panel-subtitle">
-              Approval and Internet enforcement are controlled separately. Auto VLAN detects vendor &amp; MAC to assign optimal network segments.
+              Approval and Internet enforcement are controlled separately ({selectedNetwork === "current" ? (detectedSubnet || activeNetworkDetails?.default_network || "Current Network") : selectedNetwork}). Auto VLAN detects vendor &amp; MAC to assign optimal network segments.
             </div>
 
           </div>
@@ -7564,6 +7570,7 @@ const AccessPage = () => {
 
         </div>
 
+        {renderBulkActionBar({ margin: "12px 16px" })}
 
         <div className="table-container">
 
@@ -7572,6 +7579,31 @@ const AccessPage = () => {
             <thead>
 
               <tr>
+                {isAdmin && (
+                  <th style={{ width: "36px", textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      checked={
+                        accessDevices.length > 0 &&
+                        accessDevices.every((d) => selectedDeviceIds.has(d.id))
+                      }
+                      onChange={() => {
+                        const allSelected =
+                          accessDevices.length > 0 &&
+                          accessDevices.every((d) => selectedDeviceIds.has(d.id));
+                        const next = new Set(selectedDeviceIds);
+                        if (allSelected) {
+                          accessDevices.forEach((d) => next.delete(d.id));
+                        } else {
+                          accessDevices.forEach((d) => next.add(d.id));
+                        }
+                        setSelectedDeviceIds(next);
+                      }}
+                      title="Select / Deselect all devices in this network"
+                      style={{ cursor: "pointer", width: "15px", height: "15px", accentColor: "#2563eb" }}
+                    />
+                  </th>
+                )}
                 <th>DEVICE</th>
                 <th>TYPE</th>
                 <th>VLAN</th>
@@ -7586,14 +7618,14 @@ const AccessPage = () => {
 
             <tbody>
 
-              {devices.length === 0 ? (
+              {accessDevices.length === 0 ? (
 
                 <tr>
 
-                  <td colSpan="8">
+                  <td colSpan={isAdmin ? "9" : "8"}>
 
                     <div className="empty-state">
-                      No devices found.
+                      No devices found on {selectedNetwork === "current" ? (detectedSubnet || activeNetworkDetails?.default_network || "the current network") : selectedNetwork}.
                     </div>
 
                   </td>
@@ -7602,9 +7634,29 @@ const AccessPage = () => {
 
               ) : (
 
-                devices.map((device) => (
+                accessDevices.map((device) => (
 
-                  <tr key={device.id}>
+                  <tr
+                    key={device.id}
+                    style={selectedDeviceIds.has(device.id) ? { background: "rgba(37, 99, 235, 0.06)" } : {}}
+                  >
+
+                    {isAdmin && (
+                      <td style={{ textAlign: "center", width: "36px" }}>
+                        <input
+                          type="checkbox"
+                          checked={selectedDeviceIds.has(device.id)}
+                          onChange={() => {
+                            const next = new Set(selectedDeviceIds);
+                            if (next.has(device.id)) next.delete(device.id);
+                            else next.add(device.id);
+                            setSelectedDeviceIds(next);
+                          }}
+                          title={`Select ${device.hostname || device.ip_address || device.mac_address}`}
+                          style={{ cursor: "pointer", width: "15px", height: "15px", accentColor: "#2563eb" }}
+                        />
+                      </td>
+                    )}
 
                     <td>
 

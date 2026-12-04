@@ -246,3 +246,55 @@ def test_bulk_actions_require_admin_role_and_non_empty_ids():
         headers=get_auth_headers("admin"),
     )
     assert resp4.status_code == 400
+
+
+def test_current_network_prioritizes_live_agent_subnet_over_stale_query_subnet(monkeypatch):
+    db = TestingSessionLocal()
+    old_dev = Device(
+        hostname="OLD-SUBNET-PC",
+        ip_address="192.168.0.55",
+        mac_address="AA:BB:CC:11:00:01",
+        device_type="computer",
+        vlan_id=20,
+        approval_status="approved",
+        internet_access_authorized=True,
+        enforcement_status="allowed",
+        status="online",
+    )
+    new_dev = Device(
+        hostname="NEW-SUBNET-PC",
+        ip_address="192.168.8.47",
+        mac_address="AA:BB:CC:11:00:02",
+        device_type="computer",
+        vlan_id=20,
+        approval_status="approved",
+        internet_access_authorized=True,
+        enforcement_status="allowed",
+        status="online",
+    )
+    db.add_all([old_dev, new_dev])
+    db.commit()
+    db.close()
+
+    from backend.app.api import devices as devices_api
+
+    monkeypatch.setattr(
+        devices_api,
+        "get_online_agents",
+        lambda **kwargs: [
+            {
+                "agent_id": "sync-kali",
+                "default_network": "192.168.8.0/24",
+                "interfaces": [{"interface": "wlan0", "network": "192.168.8.0/24"}],
+            }
+        ],
+    )
+
+    resp = client.get(
+        "/devices/?scope=all&network_name=current&subnet=192.168.0.0/24",
+        headers=get_auth_headers("admin"),
+    )
+    assert resp.status_code == 200, resp.text
+    ips = [d["ip_address"] for d in resp.json()]
+    assert "192.168.8.47" in ips
+    assert "192.168.0.55" not in ips

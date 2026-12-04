@@ -380,13 +380,10 @@ def get_devices(
     # Never let a public ISP CIDR (e.g. 102.0.19.0/24) filter out legitimate private LAN devices.
     if clean_net == "current" or subnet:
         subnets_to_match = []
-        if subnet and "/" in subnet and is_private_lan_network(subnet.strip()):
-            try:
-                subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
-            except Exception:
-                pass
         if clean_net == "current":
-            # Include any live connected agent's private LAN/WLAN subnets for this user/site
+            # Prioritize live connected agent's private LAN/WLAN subnets for this user/site
+            # so a stale browser-cached subnet (e.g. 192.168.0.0/24 after moving to 192.168.8.0/24)
+            # never leaks old network devices into the Current Network view.
             try:
                 req_pub_ip = None
                 if http_request is not None:
@@ -417,6 +414,18 @@ def get_devices(
                             subnets_to_match.append(ipaddress.ip_network(if_info["network"], strict=False))
                 except Exception:
                     pass
+            # Only fall back to the client-supplied subnet query param when no live
+            # agent or local host interface subnet could be detected.
+            if not subnets_to_match and subnet and "/" in subnet and is_private_lan_network(subnet.strip()):
+                try:
+                    subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
+                except Exception:
+                    pass
+        elif subnet and "/" in subnet and is_private_lan_network(subnet.strip()):
+            try:
+                subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
+            except Exception:
+                pass
 
         if subnets_to_match:
             def _in_any_subnet(ip_str: str | None) -> bool:
