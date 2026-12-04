@@ -1300,9 +1300,22 @@ def run_watch_loop(server_url, token, network_override=None, network_name_arg=No
         print("\n[*] Disconnecting NETOPS Connector. Goodbye!")
 
 
+def _default_probe_server_url() -> str:
+    env_url = (os.environ.get("NETOPS_SERVER_URL") or "").strip()
+    if env_url:
+        return env_url
+    if (os.environ.get("NETOPS_ENV") or "").strip().lower() in ("development", "dev"):
+        return "http://localhost:8000"
+    return "https://api.netops.co.ke"
+
+
 def main():
     parser = argparse.ArgumentParser(description="NETOPS Remote Physical LAN/WLAN Connector & Scanner")
-    parser.add_argument("--server", default="https://api.netops.co.ke", help="NETOPS backend URL (defaults to https://api.netops.co.ke)")
+    parser.add_argument(
+        "--server",
+        default=_default_probe_server_url(),
+        help="NETOPS backend URL (defaults to NETOPS_SERVER_URL, http://localhost:8000 in dev, or https://api.netops.co.ke in prod)",
+    )
     parser.add_argument("--token", help="Your NETOPS user authentication JWT token")
     parser.add_argument("--username", help="Your NETOPS account username")
     parser.add_argument("--password", help="Your NETOPS account password")
@@ -1316,7 +1329,12 @@ def main():
 
     args = parser.parse_args()
 
-    server_url = (args.server or "https://api.netops.co.ke").strip().rstrip("/")
+    server_url = (args.server or _default_probe_server_url()).strip().rstrip("/")
+    netops_env = (os.environ.get("NETOPS_ENV") or "").strip().lower()
+    allow_prod = os.environ.get("NETOPS_ALLOW_PROD_UPLOAD", "").strip().lower() in ("1", "true", "yes")
+    if netops_env in ("development", "dev") and not allow_prod and "netops.co.ke" in server_url.lower():
+        print(f"[!] Refusing to connect development probe to production server ({server_url}) while NETOPS_ENV=development.")
+        sys.exit(1)
     token = args.token
 
     if not token and (args.username and args.password):

@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, text
 
 from .config import settings
-from .database import Base, engine, SessionLocal
+from .database import Base, DATABASE_TARGET, engine, SessionLocal, validate_database_connection
 from .models.device import Device
 from .models.event import Event
 from .models.access_schedule import AccessSchedule
@@ -333,6 +333,8 @@ async def scheduled_switch_backup_loop():
 async def lifespan(app: FastAPI):
     # Startup tasks
     def _init_db():
+        target = validate_database_connection()
+        print(f"[DB] Environment='{settings.app_env}' | Connected to {target}")
         try:
             Base.metadata.create_all(bind=engine)
         except Exception as exc:

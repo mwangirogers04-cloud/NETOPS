@@ -37,7 +37,6 @@ if os.path.exists(env_file):
         load_dotenv(env_file)
     except Exception:
         pass
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 from backend.app.services.discovery import (
     classify_device,
@@ -323,7 +322,9 @@ _handled_reboot_job_ids: set[int] = set()
 
 
 def _get_local_db_devices() -> dict[str, dict]:
-    """Retrieve device approval and authorization status from local database."""
+    """Retrieve device approval and authorization status from local database only when explicitly enabled."""
+    if not _LOCAL_DB_OVERRIDE:
+        return {}
     local_devs = {}
     try:
         from backend.app.database import SessionLocal
@@ -858,7 +859,7 @@ _web_sync_lock = threading.Lock()
 
 
 def _get_local_postgres_dsn() -> str:
-    """Resolve the local PostgreSQL connection string for syncing passive DNS logs."""
+    """Resolve the local PostgreSQL connection string for syncing passive DNS logs (no hardcoded credentials)."""
     raw = (os.environ.get("LOCAL_DATABASE_URL") or os.environ.get("DATABASE_URL") or "").strip()
     if raw.startswith("postgresql+psycopg://"):
         return "postgresql://" + raw[len("postgresql+psycopg://"):]
@@ -866,7 +867,7 @@ def _get_local_postgres_dsn() -> str:
         return "postgresql://" + raw[len("postgresql+psycopg2://"):]
     if raw.startswith("postgresql://") or raw.startswith("postgres://"):
         return raw
-    return "postgresql://netops_db_user:1234567890@localhost:5432/netops"
+    return ""
 
 
 def _connect_local_pg(dsn: str):
@@ -889,6 +890,9 @@ def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
         from backend.app.services.web_categorizer import is_noise_domain
 
         dsn = _get_local_postgres_dsn()
+        if not dsn:
+            logger.debug("[WebSync] Skipping local Postgres web-log sync: LOCAL_DATABASE_URL / DATABASE_URL not configured.")
+            return
         conn = _connect_local_pg(dsn)
         try:
             with conn.cursor() as cur:
@@ -1093,12 +1097,35 @@ def run_sync_loop(server_url: str, interval: float = 2.0, token: str | None = No
             time.sleep(backoff)
 
 
+def _default_server_url() -> str:
+    env_url = (os.environ.get("NETOPS_SERVER_URL") or "").strip()
+    if env_url:
+        return env_url
+    netops_env = (os.environ.get("NETOPS_ENV") or "").strip().lower()
+    if netops_env in ("development", "dev"):
+        return "http://localhost:8000"
+    return "https://api.netops.co.ke"
+
+
+def _validate_agent_target(server_url: str) -> None:
+    """Prevent development agents from accidentally uploading test data to production."""
+    netops_env = (os.environ.get("NETOPS_ENV") or "").strip().lower()
+    allow_prod = os.environ.get("NETOPS_ALLOW_PROD_UPLOAD", "").strip().lower() in ("1", "true", "yes")
+    if netops_env in ("development", "dev") and not allow_prod:
+        lower_url = (server_url or "").lower()
+        if "api.netops.co.ke" in lower_url or "netops.co.ke" in lower_url:
+            raise RuntimeError(
+                f"[NETOPS-AGENT] Refusing to send development telemetry to production API ({server_url}) "
+                "while NETOPS_ENV=development. Target http://localhost:8000 or unset NETOPS_ENV for production."
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description="NETOPS Cloud Network Sync Daemon")
     parser.add_argument(
         "--server",
-        default=os.environ.get("NETOPS_SERVER_URL", "https://api.netops.co.ke"),
-        help="Target NETOPS API URL (defaults to https://api.netops.co.ke)",
+        default=_default_server_url(),
+        help="Target NETOPS API URL (defaults to NETOPS_SERVER_URL, http://localhost:8000 in dev, or https://api.netops.co.ke in prod)",
     )
     parser.add_argument(
         "--interval",
@@ -1122,6 +1149,7 @@ def main():
         help="Run once and exit immediately",
     )
     args = parser.parse_args()
+    _validate_agent_target(args.server)
 
     if args.once:
         devs = sweep_local_interfaces()

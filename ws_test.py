@@ -1,13 +1,14 @@
 import asyncio
+import os
 import websockets
+
+WS_URL = os.environ.get("NETOPS_WS_URL", "ws://localhost:8000/ws/events")
 
 
 async def listen_for_events():
-    async with websockets.connect(
-        "ws://192.168.0.101:8000/ws/events"
-    ) as websocket:
+    async with websockets.connect(WS_URL) as websocket:
 
-        print("Connected to NETOPS WebSocket")
+        print(f"Connected to NETOPS WebSocket ({WS_URL})")
         print("Waiting for events...")
 
         while True:

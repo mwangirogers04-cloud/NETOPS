@@ -5,8 +5,12 @@
 backend/.env
 backend/.env.*
 !backend/.env.example
-frontend/.env*
+frontend/.env
+frontend/.env.local
+frontend/.env.*.local
 !frontend/.env.example
+!frontend/.env.development
+!frontend/.env.production
 
 # Python
 .venv/

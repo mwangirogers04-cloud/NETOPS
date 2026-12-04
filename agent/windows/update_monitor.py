@@ -197,21 +197,35 @@ import sys
 
 def get_server_url():
     """Determine the NETOPS server URL from CLI arg, ENV, or default."""
+    resolved = None
     for arg in sys.argv[1:]:
         if arg.startswith("http://") or arg.startswith("https://"):
-            url = arg.rstrip("/")
-            if not url.endswith("/endpoint-updates"):
-                url += "/endpoint-updates/"
-            return url
+            resolved = arg.rstrip("/")
+            break
 
-    env_url = os.environ.get("NETOPS_SERVER_URL")
-    if env_url:
-        url = env_url.rstrip("/")
-        if not url.endswith("/endpoint-updates"):
-            url += "/endpoint-updates/"
-        return url
+    if not resolved:
+        env_url = (os.environ.get("NETOPS_SERVER_URL") or "").strip()
+        if env_url:
+            resolved = env_url.rstrip("/")
 
-    return "https://api.netops.co.ke/endpoint-updates/"
+    netops_env = (os.environ.get("NETOPS_ENV") or "").strip().lower()
+    if not resolved:
+        if netops_env in ("development", "dev"):
+            resolved = "http://localhost:8000"
+        else:
+            resolved = "https://api.netops.co.ke"
+
+    allow_prod = os.environ.get("NETOPS_ALLOW_PROD_UPLOAD", "").strip().lower() in ("1", "true", "yes")
+    if netops_env in ("development", "dev") and not allow_prod and "netops.co.ke" in resolved.lower():
+        raise RuntimeError(
+            f"[NETOPS-AGENT] Refusing to send development update telemetry to production ({resolved}) while NETOPS_ENV=development."
+        )
+
+    if not resolved.endswith("/endpoint-updates"):
+        resolved += "/endpoint-updates/"
+    else:
+        resolved += "/"
+    return resolved
 
 
 def send_update_status(data, server_url=None):
