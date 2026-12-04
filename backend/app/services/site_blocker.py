@@ -25,6 +25,7 @@ import socket
 import struct
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable
 
@@ -259,30 +260,47 @@ def _is_safe_public_block_ip(ip_str: str) -> bool:
 
 
 def resolve_public_ips_for_domains(domains: Iterable[str]) -> tuple[list[str], list[str]]:
-    """Resolve public IPv4 and IPv6 addresses for blocked domains via upstream DNS (and NAT64 synthesis)."""
+    """Resolve public IPv4 and IPv6 addresses for blocked domains in parallel via upstream DNS (and NAT64 synthesis)."""
     v4_set: set[str] = set()
     v6_set: set[str] = set()
-    expanded = expand_blocked_domains(domains)
 
-    for dom in expanded:
-        v4 = _dns_query_upstream(dom, qtype=1, dns_server="1.1.1.1")
+    # Keep DNS lookups fast: query apex + high-value web prefixes in parallel
+    targets: set[str] = set()
+    for raw in domains or []:
+        d = normalize_block_domain(raw)
+        if not d:
+            continue
+        targets.add(d)
+        apex = d[4:] if (d.startswith("www.") and len(d) > 4 and normalize_block_domain(d[4:])) else d
+        targets.add(apex)
+        if apex.count(".") <= 2:
+            for pfx in ("www", "ke", "www.ke", "m"):
+                targets.add(f"{pfx}.{apex}")
+
+    if not targets:
+        return [], []
+
+    def _lookup(dom: str) -> tuple[list[str], list[str]]:
+        v4 = _dns_query_upstream(dom, qtype=1, dns_server="1.1.1.1", timeout=0.8)
         if not v4:
-            v4 = _dns_query_upstream(dom, qtype=1, dns_server="8.8.8.8")
-        for ip in v4:
-            if _is_safe_public_block_ip(ip):
-                v4_set.add(ip)
-                # Also block its RFC 6052 NAT64 synthesized IPv6 equivalent (64:ff9b::<ipv4>)
-                try:
-                    packed = socket.inet_aton(ip)
-                    nat64_ip = str(ipaddress.IPv6Address(int.from_bytes(b"\x00\x64\xff\x9b" + b"\x00" * 8 + packed, "big")))
-                    v6_set.add(nat64_ip)
-                except Exception:
-                    pass
+            v4 = _dns_query_upstream(dom, qtype=1, dns_server="8.8.8.8", timeout=0.8)
+        v6 = _dns_query_upstream(dom, qtype=28, dns_server="1.1.1.1", timeout=0.8)
+        return v4, v6
 
-        v6 = _dns_query_upstream(dom, qtype=28, dns_server="1.1.1.1")
-        for ip in v6:
-            if _is_safe_public_block_ip(ip):
-                v6_set.add(ip)
+    with ThreadPoolExecutor(max_workers=min(16, len(targets))) as pool:
+        for v4_list, v6_list in pool.map(_lookup, sorted(targets)):
+            for ip in v4_list:
+                if _is_safe_public_block_ip(ip):
+                    v4_set.add(ip)
+                    try:
+                        packed = socket.inet_aton(ip)
+                        nat64_ip = str(ipaddress.IPv6Address(int.from_bytes(b"\x00\x64\xff\x9b" + b"\x00" * 8 + packed, "big")))
+                        v6_set.add(nat64_ip)
+                    except Exception:
+                        pass
+            for ip in v6_list:
+                if _is_safe_public_block_ip(ip):
+                    v6_set.add(ip)
 
     return sorted(v4_set), sorted(v6_set)
 
@@ -393,24 +411,26 @@ def apply_blocked_domains(
                 "blocked_ips_count": 0,
             }
 
-        # Resolve public IPs BEFORE updating /etc/hosts (also uses direct upstream DNS)
+        # 1. Immediately update /etc/hosts + flush OS DNS cache (< 5ms)
+        hosts_ok, hosts_msg = sync_hosts_file(cleaned, hosts_path=hosts_path)
+        if hosts_ok:
+            flush_os_dns_cache()
+
+        # 2. Resolve public IPs in parallel via direct upstream DNS (bypasses /etc/hosts)
+        #    and enforce iptables / ip6tables NETOPS_SITE_BLOCK chain
         v4_ips: list[str] = []
         v6_ips: list[str] = []
-        if enable_firewall and cleaned and platform.system().lower() == "linux" and os.geteuid() == 0:
-            v4_ips, v6_ips = resolve_public_ips_for_domains(cleaned)
-
-        hosts_ok, hosts_msg = sync_hosts_file(cleaned, hosts_path=hosts_path)
-
         fw_ok = False
         fw_count = 0
         if enable_firewall and platform.system().lower() == "linux" and os.geteuid() == 0:
+            if cleaned:
+                v4_ips, v6_ips = resolve_public_ips_for_domains(cleaned)
             v4_ok, v4_added = _sync_iptables_chain("iptables", v4_ips)
             v6_ok, v6_added = _sync_iptables_chain("ip6tables", v6_ips)
             fw_ok = v4_ok or v6_ok
             fw_count = v4_added + v6_added
 
         if hosts_ok or fw_ok:
-            flush_os_dns_cache()
             _LAST_APPLIED_DOMAINS = cleaned_set
             logger.info(
                 f"[SiteBlocker] Enforced {len(cleaned)} blocked domain(s) "
