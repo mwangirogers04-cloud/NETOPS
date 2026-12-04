@@ -616,6 +616,7 @@ function App() {
   const [dashboardDeviceFilter, setDashboardDeviceFilter] = useState("all");
   const [selectedDeviceIds, setSelectedDeviceIds] = useState(new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkActionLoading, setBulkActionLoading] = useState(null);
   const [vlanFilter, setVlanFilter] = useState("all");
   const [eventTypeFilter, setEventTypeFilter] = useState("all");
   const [eventLimit, setEventLimit] = useState(50);
@@ -2704,6 +2705,235 @@ const loadEvents = async () => {
     }
   };
 
+  const approveBulkDevices = async (idsToApprove = null) => {
+    if (!isAdmin) {
+      alert("Permission Denied: Standard users have read-only access. Only Administrators and Super Administrators can approve devices.");
+      return;
+    }
+    const ids = idsToApprove || Array.from(selectedDeviceIds);
+    if (!ids || ids.length === 0) {
+      alert("No devices selected for approval.");
+      return;
+    }
+
+    const pendingCount = devices.filter(
+      (d) => ids.includes(d.id) && d.approval_status !== "approved"
+    ).length;
+
+    if (pendingCount === 0) {
+      alert("All selected devices are already approved.");
+      return;
+    }
+
+    try {
+      setBulkActionLoading("approve");
+      const res = await fetchWithRetry(
+        `${API_URL}/devices/bulk-approve`,
+        {
+          method: "POST",
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ device_ids: ids }),
+        },
+        2,
+        800,
+        20000
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+
+      const approvedSet = new Set(data.approved_ids || []);
+      if (approvedSet.size > 0) {
+        setNewDeviceAlert((cur) => (cur && approvedSet.has(cur.device_id) ? null : cur));
+      }
+
+      await Promise.allSettled([loadDevices(), loadEvents()]);
+      alert(
+        `${data.message || `Approved ${data.approved_count || pendingCount} device(s).`}\n\nNext step: Click "Allow Internet" while these devices are still selected to authorize internet access.`
+      );
+    } catch (err) {
+      console.error("Bulk approval failed:", err);
+      alert("Failed to approve selected devices: " + err.message);
+    } finally {
+      setBulkActionLoading(null);
+    }
+  };
+
+  const allowBulkDevices = async (idsToAllow = null) => {
+    if (!isAdmin) {
+      alert("Permission Denied: Standard users have read-only access. Only Administrators and Super Administrators can authorize Internet access.");
+      return;
+    }
+    const ids = idsToAllow || Array.from(selectedDeviceIds);
+    if (!ids || ids.length === 0) {
+      alert("No devices selected for Internet access.");
+      return;
+    }
+
+    try {
+      setBulkActionLoading("allow");
+      const res = await fetchWithRetry(
+        `${API_URL}/devices/bulk-allow`,
+        {
+          method: "POST",
+          headers: getAuthHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ device_ids: ids }),
+        },
+        2,
+        800,
+        20000
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || `HTTP ${res.status}`);
+      }
+
+      const allowedSet = new Set(data.allowed_ids || []);
+      if (allowedSet.size > 0) {
+        setSelectedDeviceIds((prev) => {
+          const next = new Set(prev);
+          allowedSet.forEach((id) => next.delete(id));
+          return next;
+        });
+      }
+
+      await Promise.allSettled([loadDevices(), loadEvents()]);
+      alert(data.message || `Allowed internet access for ${data.allowed_count || 0} device(s).`);
+    } catch (err) {
+      console.error("Bulk allow internet failed:", err);
+      alert("Failed to allow internet access for selected devices: " + err.message);
+    } finally {
+      setBulkActionLoading(null);
+    }
+  };
+
+  const renderBulkActionBar = (extraStyle = {}) => {
+    if (!isAdmin || selectedDeviceIds.size === 0) return null;
+
+    const selectedList = devices.filter((d) => selectedDeviceIds.has(d.id));
+    const unapprovedCount = selectedList.filter((d) => d.approval_status !== "approved").length;
+    const allowableCount = selectedList.filter(
+      (d) =>
+        d.approval_status === "approved" &&
+        (!d.internet_access_authorized || d.enforcement_status !== "allowed")
+    ).length;
+    const isBusy = bulkDeleting || bulkActionLoading !== null;
+
+    return (
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: "10px",
+          padding: "10px 16px",
+          background: "#eff6ff",
+          border: "1px solid #bfdbfe",
+          borderRadius: "8px",
+          boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
+          ...extraStyle,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <span style={{ fontWeight: "700", color: "#1e3a8a", fontSize: "13px" }}>
+            Selected: {selectedDeviceIds.size} device(s)
+          </span>
+          <button
+            type="button"
+            className="secondary-button small"
+            style={{ fontSize: "11px", padding: "2px 8px" }}
+            disabled={isBusy}
+            onClick={() => setSelectedDeviceIds(new Set())}
+          >
+            Clear Selection
+          </button>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+          {unapprovedCount > 0 && (
+            <button
+              type="button"
+              className="secondary-button small"
+              style={{
+                background: "#16a34a",
+                color: "#ffffff",
+                borderColor: "#15803d",
+                fontWeight: "700",
+                padding: "6px 14px",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "5px",
+              }}
+              disabled={isBusy}
+              onClick={() => approveBulkDevices()}
+              title="Approve all selected unapproved devices and assign operational VLANs"
+            >
+              <CheckCheck size={13} />
+              {bulkActionLoading === "approve"
+                ? "Approving..."
+                : `Approve Selected (${unapprovedCount})`}
+            </button>
+          )}
+
+          {allowableCount > 0 && (
+            <button
+              type="button"
+              className="secondary-button small"
+              style={{
+                background: "#2563eb",
+                color: "#ffffff",
+                borderColor: "#1d4ed8",
+                fontWeight: "700",
+                padding: "6px 14px",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "5px",
+              }}
+              disabled={isBusy}
+              onClick={() => allowBulkDevices()}
+              title="Authorize internet access for all selected approved devices"
+            >
+              <Globe size={13} />
+              {bulkActionLoading === "allow"
+                ? "Allowing Internet..."
+                : `Allow Internet (${allowableCount})`}
+            </button>
+          )}
+
+          {isSuperAdmin && (
+            <button
+              type="button"
+              className="secondary-button small"
+              style={{
+                background: "#dc2626",
+                color: "#ffffff",
+                borderColor: "#b91c1c",
+                fontWeight: "700",
+                padding: "6px 14px",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "5px",
+              }}
+              disabled={isBusy}
+              onClick={() => deleteBulkDevices()}
+              title="Permanently delete all selected devices and their associated records"
+            >
+              {bulkDeleting ? (
+                "Deleting..."
+              ) : (
+                <>
+                  <Trash2 size={12} style={{ marginRight: "4px" }} /> Delete Selected ({selectedDeviceIds.size}) Permanently
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   // ------------------------------------------------------------
   // DEVICE TROUBLESHOOTING & DIAGNOSTICS
   // ------------------------------------------------------------
@@ -4209,60 +4439,7 @@ const DevicesPage = () => {
 
           return (
             <>
-              {isAdmin && selectedDeviceIds.size > 0 && (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    padding: "10px 16px",
-                    background: "#fef2f2",
-                    border: "1px solid #fecaca",
-                    borderRadius: "8px",
-                    marginBottom: "14px",
-                    boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-                    <span style={{ fontWeight: "700", color: "#991b1b", fontSize: "13px" }}>
-                      Selected: {selectedDeviceIds.size} device(s)
-                    </span>
-                    <button
-                      type="button"
-                      className="secondary-button small"
-                      style={{ fontSize: "11px", padding: "2px 8px" }}
-                      onClick={() => setSelectedDeviceIds(new Set())}
-                    >
-                      Clear Selection
-                    </button>
-                  </div>
-                  {isSuperAdmin ? (
-                    <button
-                      type="button"
-                      className="secondary-button small"
-                      style={{
-                        background: "#dc2626",
-                        color: "#ffffff",
-                        borderColor: "#b91c1c",
-                        fontWeight: "700",
-                        padding: "6px 14px",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "5px",
-                      }}
-                      disabled={bulkDeleting}
-                      onClick={() => deleteBulkDevices()}
-                      title="Permanently delete all selected devices and their associated records"
-                    >
-                      {bulkDeleting ? "Deleting..." : <><Trash2 size={12} style={{ marginRight: "4px" }} /> Delete Selected ({selectedDeviceIds.size}) Permanently</>}
-                    </button>
-                  ) : (
-                    <span style={{ fontSize: "12px", color: "#64748b", fontWeight: "600", display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                      <Lock size={12} style={{ marginRight: "4px" }} /> Permanent deletion restricted to Super Admin
-                    </span>
-                  )}
-                </div>
-              )}
+              {renderBulkActionBar({ marginBottom: "14px" })}
 
               <div className="table-container">
                 <table className="data-table">
@@ -6402,10 +6579,37 @@ const LanScannerPage = () => {
           </div>
         )}
 
+        {renderBulkActionBar({ margin: "12px 16px" })}
+
         <div className="table-container">
           <table className="data-table">
             <thead>
               <tr>
+                {isAdmin && (
+                  <th style={{ width: "36px", textAlign: "center" }}>
+                    <input
+                      type="checkbox"
+                      checked={
+                        filteredDevices.length > 0 &&
+                        filteredDevices.every((d) => selectedDeviceIds.has(d.id))
+                      }
+                      onChange={() => {
+                        const allSelected =
+                          filteredDevices.length > 0 &&
+                          filteredDevices.every((d) => selectedDeviceIds.has(d.id));
+                        const next = new Set(selectedDeviceIds);
+                        if (allSelected) {
+                          filteredDevices.forEach((d) => next.delete(d.id));
+                        } else {
+                          filteredDevices.forEach((d) => next.add(d.id));
+                        }
+                        setSelectedDeviceIds(next);
+                      }}
+                      title="Select / Deselect all visible devices"
+                      style={{ cursor: "pointer", width: "15px", height: "15px", accentColor: "#2563eb" }}
+                    />
+                  </th>
+                )}
                 <th>DEVICE / HOSTNAME</th>
                 <th>CONNECTION</th>
                 <th>CURRENT IP ADDRESS</th>
@@ -6418,7 +6622,7 @@ const LanScannerPage = () => {
             <tbody>
               {filteredDevices.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ textAlign: "center", padding: "40px 20px", color: "#475569" }}>
+                  <td colSpan={isAdmin ? 8 : 7} style={{ textAlign: "center", padding: "40px 20px", color: "#475569" }}>
                     <div style={{ fontSize: "28px", marginBottom: "8px" }}>
                       {selectedInterface === "wlan0" ? <Wifi size={14} /> : selectedInterface === "eth0" ? <Cable size={14} /> : <Globe size={14} />}
                     </div>
@@ -6475,9 +6679,27 @@ const LanScannerPage = () => {
                           ? { background: "rgba(239, 68, 68, 0.08)", borderLeft: "4px solid #ef4444" }
                           : highlightedDeviceId === device.id || hasIpChange
                           ? { background: "rgba(59, 130, 246, 0.08)" }
+                          : selectedDeviceIds.has(device.id)
+                          ? { background: "rgba(37, 99, 235, 0.06)" }
                           : {}
                       }
                     >
+                      {isAdmin && (
+                        <td style={{ textAlign: "center", width: "36px" }}>
+                          <input
+                            type="checkbox"
+                            checked={selectedDeviceIds.has(device.id)}
+                            onChange={() => {
+                              const next = new Set(selectedDeviceIds);
+                              if (next.has(device.id)) next.delete(device.id);
+                              else next.add(device.id);
+                              setSelectedDeviceIds(next);
+                            }}
+                            title={`Select ${device.hostname || device.ip_address || device.mac_address}`}
+                            style={{ cursor: "pointer", width: "15px", height: "15px", accentColor: "#2563eb" }}
+                          />
+                        </td>
+                      )}
                       {/* DEVICE / HOSTNAME */}
                       <td>
                         <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
@@ -12398,56 +12620,7 @@ const Dashboard = () => {
           </div>
         </div>
 
-        {isAdmin && selectedDeviceIds.size > 0 && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              padding: "10px 16px",
-              background: "#fef2f2",
-              border: "1px solid #fecaca",
-              borderRadius: "8px",
-              margin: "12px 16px",
-              boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-              <span style={{ fontWeight: "700", color: "#991b1b", fontSize: "13px" }}>
-                Selected: {selectedDeviceIds.size} device(s)
-              </span>
-              <button
-                type="button"
-                className="secondary-button small"
-                style={{ fontSize: "11px", padding: "2px 8px" }}
-                onClick={() => setSelectedDeviceIds(new Set())}
-              >
-                Clear Selection
-              </button>
-            </div>
-            {isSuperAdmin && (
-              <button
-                type="button"
-                className="secondary-button small"
-                style={{
-                  background: "#dc2626",
-                  color: "#ffffff",
-                  borderColor: "#b91c1c",
-                  fontWeight: "700",
-                  padding: "6px 14px",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "5px",
-                }}
-                disabled={bulkDeleting}
-                onClick={() => deleteBulkDevices()}
-                title="Permanently delete all selected devices and their associated records (Developer only)"
-              >
-                {bulkDeleting ? "Deleting..." : <><Trash2 size={12} style={{ marginRight: "4px" }} /> Delete Selected ({selectedDeviceIds.size}) Permanently</>}
-              </button>
-            )}
-          </div>
-        )}
+        {renderBulkActionBar({ margin: "12px 16px" })}
 
         <div className="table-container">
           <table className="data-table">

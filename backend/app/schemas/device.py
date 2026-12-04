@@ -115,6 +115,10 @@ class BulkDeleteRequest(BaseModel):
     device_ids: list[int]
 
 
+class BulkDeviceActionRequest(BaseModel):
+    device_ids: list[int]
+
+
 class DeviceDiagnosticCheck(BaseModel):
     name: str
     status: str

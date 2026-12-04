@@ -24,6 +24,7 @@ from ..schemas.device import (
     DeviceVlanUpdate,
     DeviceIpAssignmentUpdate,
     BulkDeleteRequest,
+    BulkDeviceActionRequest,
     DeviceTroubleshootResponse,
     DiagnosticFixRequest,
 )
@@ -1771,6 +1772,244 @@ def bulk_delete_devices_permanently(
         "status": "bulk_deleted",
         "deleted_count": deleted_count,
         "message": f"Successfully deleted {deleted_count} machine(s). Any reconnecting machine will be treated as a new device.",
+    }
+
+
+@router.post("/bulk-approve", status_code=200)
+def bulk_approve_devices(
+    req: BulkDeviceActionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """
+    Bulk approve multiple devices by their IDs.
+    Assigns operational VLANs via automate_vlan_assignment() while keeping
+    internet access blocked pending explicit "Allow Internet" authorization.
+    Already-approved devices are preserved without altering their internet state.
+    """
+    unique_ids = list(dict.fromkeys(req.device_ids))
+    if not unique_ids:
+        raise HTTPException(status_code=400, detail="No device IDs provided for approval.")
+
+    devices = db.scalars(select(Device).where(Device.id.in_(unique_ids))).all()
+    found_map = {d.id: d for d in devices}
+    not_found_ids = [did for did in unique_ids if did not in found_map]
+
+    approved_ids: list[int] = []
+    already_approved_ids: list[int] = []
+    approved_names: list[str] = []
+
+    actor_username = current_user.username
+    actor_label = f"{current_user.role} '{current_user.username}'"
+
+    try:
+        for did in unique_ids:
+            device = found_map.get(did)
+            if device is None:
+                continue
+
+            if device.approval_status == "approved":
+                already_approved_ids.append(device.id)
+                continue
+
+            device.approval_status = "approved"
+            device.internet_access_authorized = False
+            device.enforcement_status = "quarantined"
+            if not device.status:
+                device.status = "online"
+
+            create_event(
+                db,
+                "device_approved",
+                (
+                    f"Device approved by {actor_label}: "
+                    f"{device.hostname or 'Unknown Device'} "
+                    f"({device.ip_address or 'No IP'}) "
+                    f"MAC {device.mac_address}. "
+                    f"Internet access remains blocked pending "
+                    f"explicit authorization."
+                ),
+                device.id,
+                actor=actor_username,
+            )
+
+            automate_vlan_assignment(device, db)
+            # Ensure approval does NOT prematurely grant internet access
+            device.internet_access_authorized = False
+            device.enforcement_status = "quarantined"
+            if not device.status:
+                device.status = "online"
+
+            approved_ids.append(device.id)
+            approved_names.append(device.hostname or device.ip_address or device.mac_address)
+
+        if approved_ids:
+            create_event(
+                db,
+                "devices_bulk_approved",
+                (
+                    f"Bulk approved {len(approved_ids)} device(s) by {actor_label}: "
+                    f"{', '.join(approved_names[:8])}{'...' if len(approved_names) > 8 else ''}. "
+                    f"Internet access remains blocked pending explicit authorization."
+                ),
+                None,
+                actor=actor_username,
+            )
+
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to bulk approve devices: {str(exc)}",
+        )
+
+    parts = []
+    if approved_ids:
+        parts.append(f"Approved {len(approved_ids)} device(s)")
+    if already_approved_ids:
+        parts.append(f"{len(already_approved_ids)} already approved")
+    if not_found_ids:
+        parts.append(f"{len(not_found_ids)} not found")
+
+    return {
+        "status": "bulk_approved",
+        "approved_count": len(approved_ids),
+        "already_approved_count": len(already_approved_ids),
+        "approved_ids": approved_ids,
+        "already_approved_ids": already_approved_ids,
+        "not_found_ids": not_found_ids,
+        "message": ". ".join(parts) + "." if parts else "No devices updated.",
+    }
+
+
+@router.post("/bulk-allow", status_code=200)
+def bulk_allow_devices(
+    req: BulkDeviceActionRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """
+    Bulk authorize internet access for multiple approved devices by their IDs.
+    Unapproved devices are skipped and reported so the two-step security
+    workflow (Approve -> Allow Internet) is preserved.
+    """
+    unique_ids = list(dict.fromkeys(req.device_ids))
+    if not unique_ids:
+        raise HTTPException(status_code=400, detail="No device IDs provided for internet access authorization.")
+
+    devices = db.scalars(select(Device).where(Device.id.in_(unique_ids))).all()
+    found_map = {d.id: d for d in devices}
+    not_found_ids = [did for did in unique_ids if did not in found_map]
+
+    allowed_ids: list[int] = []
+    skipped_unapproved_ids: list[int] = []
+    allowed_names: list[str] = []
+
+    actor_username = current_user.username
+    actor_label = f"{current_user.role} '{current_user.username}'"
+
+    try:
+        for did in unique_ids:
+            device = found_map.get(did)
+            if device is None:
+                continue
+
+            if device.approval_status != "approved":
+                skipped_unapproved_ids.append(device.id)
+                continue
+
+            target_vlan = get_vlan_for_device_type(device.device_type)
+            if not target_vlan or target_vlan == 90:
+                detected = classify_device(
+                    hostname=device.hostname,
+                    vendor=device.vendor,
+                    mac_address=device.mac_address,
+                    network_interface=getattr(device, "network_interface", None),
+                    current_type=device.device_type,
+                )
+                if detected != "unknown":
+                    device.device_type = detected
+                    target_vlan = get_vlan_for_device_type(detected)
+                else:
+                    target_vlan = 20
+                    if not device.device_type or device.device_type == "unknown":
+                        device.device_type = "computer"
+            device.vlan_id = target_vlan
+
+            if device.enforcement_status == "isolated":
+                device.enforcement_status = "quarantined"
+
+            device.internet_access_authorized = True
+            device.status = "online"
+            enforce_device_access(
+                device,
+                db,
+                force=True,
+            )
+
+            create_event(
+                db,
+                "internet_access_allowed",
+                (
+                    f"Internet access allowed for approved device by {actor_label}: "
+                    f"{device.hostname or 'Unknown Device'} "
+                    f"({device.ip_address or 'No IP'}) "
+                    f"MAC {device.mac_address}. "
+                    f"VLAN {device.vlan_id or 90}."
+                ),
+                device.id,
+                actor=actor_username,
+            )
+
+            allowed_ids.append(device.id)
+            allowed_names.append(device.hostname or device.ip_address or device.mac_address)
+
+        if not allowed_ids and skipped_unapproved_ids:
+            db.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Selected device(s) must be approved before Internet access can be allowed.",
+            )
+
+        if allowed_ids:
+            create_event(
+                db,
+                "devices_bulk_internet_allowed",
+                (
+                    f"Bulk allowed internet access for {len(allowed_ids)} approved device(s) by {actor_label}: "
+                    f"{', '.join(allowed_names[:8])}{'...' if len(allowed_names) > 8 else ''}."
+                ),
+                None,
+                actor=actor_username,
+            )
+
+        db.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to bulk allow internet access: {str(exc)}",
+        )
+
+    parts = []
+    if allowed_ids:
+        parts.append(f"Allowed internet access for {len(allowed_ids)} device(s)")
+    if skipped_unapproved_ids:
+        parts.append(f"skipped {len(skipped_unapproved_ids)} unapproved device(s)")
+    if not_found_ids:
+        parts.append(f"{len(not_found_ids)} not found")
+
+    return {
+        "status": "bulk_allowed",
+        "allowed_count": len(allowed_ids),
+        "skipped_unapproved_count": len(skipped_unapproved_ids),
+        "allowed_ids": allowed_ids,
+        "skipped_unapproved_ids": skipped_unapproved_ids,
+        "not_found_ids": not_found_ids,
+        "message": ". ".join(parts) + "." if parts else "No devices updated.",
     }
 
 
