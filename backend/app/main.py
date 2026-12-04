@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -127,7 +128,7 @@ app.include_router(web_activity_router)
 # ---------------------------------------------------------
 
 @app.get("/health")
-def health_check():
+async def health_check():
     return {
         "status": "online",
         "application": settings.app_name,
@@ -140,7 +141,7 @@ def health_check():
 # ---------------------------------------------------------
 
 @app.get("/")
-def root():
+async def root():
     return {
         "message": "NETOPS Network & Endpoint Operations Platform",
         "version": "0.1.0",
@@ -241,7 +242,7 @@ async def event_broadcaster():
         except Exception as error:
             print(f"[WEBSOCKET] Event broadcaster note: {error}")
 
-        await asyncio.sleep(2)
+        await asyncio.sleep(3)
 
 
 # ---------------------------------------------------------
@@ -268,12 +269,13 @@ def _run_patch_cycle_sync():
 
 async def scheduled_patch_loop():
     """Evaluate scheduled patch remediation jobs and auto off-hours policy in a worker thread."""
+    interval = 60 if _is_cloud_host() else 30
     while True:
         try:
             await asyncio.to_thread(_run_patch_cycle_sync)
         except Exception:
             pass
-        await asyncio.sleep(15)
+        await asyncio.sleep(interval)
 
 
 def _run_switch_backup_sync(triggered_by: str = "auto_loop"):
@@ -352,20 +354,21 @@ async def lifespan(app: FastAPI):
     task_patch_loop = asyncio.create_task(scheduled_patch_loop())
     task_switch_backup = asyncio.create_task(scheduled_switch_backup_loop())
 
-    try:
-        start_passive_sniffer()
-    except Exception as exc:
-        print(f"[PASSIVE-SNIFFER] Startup note: {exc}")
+    if not _is_cloud_host():
+        try:
+            start_passive_sniffer()
+        except Exception as exc:
+            print(f"[PASSIVE-SNIFFER] Startup note: {exc}")
 
-    try:
-        start_web_traffic_sniffer()
-    except Exception as exc:
-        print(f"[WEB-SNIFFER] Startup note: {exc}")
+        try:
+            start_web_traffic_sniffer()
+        except Exception as exc:
+            print(f"[WEB-SNIFFER] Startup note: {exc}")
 
-    try:
-        start_dns_server()
-    except Exception as exc:
-        print(f"[DNS-SERVER] Startup note: {exc}")
+        try:
+            start_dns_server()
+        except Exception as exc:
+            print(f"[DNS-SERVER] Startup note: {exc}")
 
     yield
 

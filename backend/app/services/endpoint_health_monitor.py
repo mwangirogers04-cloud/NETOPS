@@ -189,10 +189,12 @@ def _run_endpoint_health_cycle_sync():
             cutoff = now - timedelta(minutes=STALE_AFTER_MINUTES)
 
             reports = db.scalars(
-                select(EndpointUpdate).order_by(
+                select(EndpointUpdate)
+                .order_by(
                     EndpointUpdate.last_checked.desc(),
                     EndpointUpdate.id.desc(),
                 )
+                .limit(500)
             ).all()
 
 
@@ -706,7 +708,7 @@ async def endpoint_health_monitor_loop():
     """Record endpoint stale and recovery transitions without blocking event loop."""
     print("NETOPS endpoint health monitor started")
     is_cloud = _is_cloud_host()
-    interval = 15 if is_cloud else CHECK_INTERVAL_SECONDS
+    interval = 60 if is_cloud else CHECK_INTERVAL_SECONDS
     while True:
         try:
             await asyncio.to_thread(_run_endpoint_health_cycle_sync)

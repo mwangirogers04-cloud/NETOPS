@@ -156,6 +156,7 @@ def attach_update_information(devices: list[Device], db: Session):
     endpoint_updates = (
         db.query(EndpointUpdate)
         .order_by(EndpointUpdate.last_checked.desc())
+        .limit(500)
         .all()
     )
 
@@ -179,7 +180,10 @@ def attach_update_information(devices: list[Device], db: Session):
 
     try:
         completed_jobs = db.scalars(
-            select(PatchJob).where(PatchJob.status == "COMPLETED").order_by(PatchJob.completed_at.desc())
+            select(PatchJob)
+            .where(PatchJob.status == "COMPLETED")
+            .order_by(PatchJob.completed_at.desc())
+            .limit(500)
         ).all()
         comp_job_device_ids = {j.device_id for j in completed_jobs if isinstance(j, PatchJob) and j.device_id}
         comp_job_macs = {j.mac_address.replace(":", "").replace("-", "").upper() for j in completed_jobs if isinstance(j, PatchJob) and j.mac_address}

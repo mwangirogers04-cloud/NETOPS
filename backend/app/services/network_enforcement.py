@@ -26,6 +26,8 @@ def enforce_device_access(
     db: Session,
     current_datetime: datetime | None = None,
     force: bool = False,
+    active_driver=None,
+    router_driver=None,
 ) -> dict:
     """
     Calculate and record the current network enforcement state.
@@ -147,8 +149,11 @@ def enforce_device_access(
     # Determine enforcement action and apply live firewall rules.
     # ---------------------------------------------------------
 
-    active_driver = get_active_firewall_driver(db)
-    router_driver = get_active_router_driver(db)
+    is_cloud = _is_cloud_host()
+    if active_driver is None:
+        active_driver = get_active_firewall_driver(db)
+    if router_driver is None and not is_cloud:
+        router_driver = get_active_router_driver(db)
     firewall_result = None
     switch_result = None
     router_result = None
@@ -200,7 +205,7 @@ def enforce_device_access(
             pass
 
         # Router-level enforcement (Tenda, TP-Link, MikroTik, Universal Router Engine)
-        if not _is_cloud_host() and (force or status_changed) and device.ip_address and device.mac_address:
+        if not is_cloud and router_driver is not None and (force or status_changed) and device.ip_address and device.mac_address:
             try:
                 router_result = router_driver.allow_device(device.ip_address, device.mac_address)
                 if router_result.get("status") == "allowed":
@@ -267,7 +272,7 @@ def enforce_device_access(
             pass
 
         # Router-level enforcement (Tenda, TP-Link, MikroTik, Universal Router Engine)
-        if not _is_cloud_host() and (force or status_changed) and device.ip_address and device.mac_address:
+        if not is_cloud and router_driver is not None and (force or status_changed) and device.ip_address and device.mac_address:
             try:
                 router_result = router_driver.block_device(device.ip_address, device.mac_address, device.hostname or "")
                 if router_result.get("status") == "blocked":

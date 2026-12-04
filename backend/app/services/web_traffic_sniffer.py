@@ -16,6 +16,7 @@ from ..models.event import Event
 from ..models.web_activity import WebActivityLog, WebFilterPolicy
 from .web_categorizer import categorize_domain, clean_domain, is_prohibited_during_work
 from .websocket_manager import manager
+from .l2_quarantine import _is_cloud_host
 
 logger = logging.getLogger(__name__)
 _recent_dns_dedup: dict[tuple[str, str], float] = {}
@@ -174,7 +175,7 @@ def record_web_activity(
 
 def _sniffer_loop():
     """Background loop reading live DNS packets via tcpdump."""
-    global _sniffer_process, _sniffer_running
+    global _sniffer_process, _sniffer_running, _recent_dns_dedup
     logger.info("[WEB_SNIFFER] Starting live passive DNS capture...")
 
     # Pattern matches standard tcpdump DNS A/AAAA/HTTPS queries with or without EDNS flags:
@@ -184,18 +185,22 @@ def _sniffer_loop():
     )
 
     cmd = ["sudo", "-n", "tcpdump", "-l", "-n", "-i", "any", "udp dst port 53"]
+    backoff_seconds = 5
 
     while _sniffer_running:
+        proc = None
+        started_at = time.time()
         try:
-            _sniffer_process = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
                 bufsize=1,
             )
+            _sniffer_process = proc
 
-            for line in iter(_sniffer_process.stdout.readline, ""):
+            for line in iter(proc.stdout.readline, ""):
                 if not _sniffer_running:
                     break
                 if not line:
@@ -217,9 +222,10 @@ def _sniffer_loop():
                             continue
                         _recent_dns_dedup[query_key] = now_ts
                         if len(_recent_dns_dedup) > 1000:
-                            # Prune old cache entries
                             cutoff = now_ts - 30.0
-                            _recent_dns_dedup = {k: v for k, v in _recent_dns_dedup.items() if v > cutoff}
+                            stale_keys = [k for k, v in _recent_dns_dedup.items() if v <= cutoff]
+                            for k in stale_keys:
+                                _recent_dns_dedup.pop(k, None)
 
                         try:
                             with SessionLocal() as db:
@@ -227,17 +233,48 @@ def _sniffer_loop():
                         except Exception as exc:
                             logger.error(f"[WEB_SNIFFER] Error recording web activity: {exc}")
 
-            if _sniffer_process:
-                _sniffer_process.poll()
-
         except Exception as exc:
             logger.error(f"[WEB_SNIFFER] Sniffer error: {exc}")
+        finally:
+            if proc is not None:
+                try:
+                    if proc.stdout:
+                        proc.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    else:
+                        proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
+                if _sniffer_process is proc:
+                    _sniffer_process = None
+
+        if not _sniffer_running:
+            break
+
+        runtime = time.time() - started_at
+        if runtime < 3.0:
+            time.sleep(backoff_seconds)
+            backoff_seconds = min(backoff_seconds * 2, 60)
+        else:
+            backoff_seconds = 5
             time.sleep(3)
 
 
 def start_web_traffic_sniffer():
     """Start passive DNS traffic sniffer thread if enabled."""
     global _sniffer_thread, _sniffer_running
+    if os.environ.get("PYTEST_CURRENT_TEST") or _is_cloud_host():
+        logger.info("[WEB_SNIFFER] Disabled in cloud/test environment.")
+        return
     with _sniffer_lock:
         if _sniffer_running:
             return

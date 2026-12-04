@@ -532,6 +532,22 @@ function App() {
     useState(null);
   const highlightTimeoutRef = useRef(null);
   const loadingDevicesRef = useRef(false);
+  const loadingPatchJobsRef = useRef(false);
+  const loadingEventsRef = useRef(false);
+  const loadingSchedulesRef = useRef(false);
+  const loadingSubnetsRef = useRef(false);
+  const loadingEndpointUpdatesRef = useRef(false);
+  const pollingLatestEventsRef = useRef(false);
+  const wsConnectedRef = useRef(false);
+  const actionLoadingRef = useRef(null);
+
+  useEffect(() => {
+    wsConnectedRef.current = wsConnected;
+  }, [wsConnected]);
+
+  useEffect(() => {
+    actionLoadingRef.current = actionLoading;
+  }, [actionLoading]);
   const [automationResult, setAutomationResult] = useState(null);
   const [accessSchedules, setAccessSchedules] = useState({});
   const [scheduleLoading, setScheduleLoading] = useState(null);
@@ -571,18 +587,62 @@ function App() {
   });
   const [showCustomSubnetOverride, setShowCustomSubnetOverride] = useState(false);
   const [activeNetworkDetails, setActiveNetworkDetails] = useState(null);
+  const customSubnetInputRef = useRef(null);
+  const subnetManuallyClearedRef = useRef(false);
 
   const updateCustomSubnet = (newSubnet) => {
     if (newSubnet !== undefined) {
       setDetectedSubnet(newSubnet);
       if (newSubnet && newSubnet.trim()) {
+        subnetManuallyClearedRef.current = false;
         try {
           localStorage.setItem("netops_custom_subnet", newSubnet.trim());
         } catch {
           // ignore
         }
+      } else {
+        subnetManuallyClearedRef.current = true;
+        try {
+          localStorage.removeItem("netops_custom_subnet");
+        } catch {
+          // ignore
+        }
       }
     }
+  };
+
+  const clearCustomSubnet = () => {
+    subnetManuallyClearedRef.current = true;
+    setDetectedSubnet("");
+    try {
+      localStorage.removeItem("netops_custom_subnet");
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      customSubnetInputRef.current?.focus();
+    }, 0);
+  };
+
+  const resetSubnetToAuto = () => {
+    subnetManuallyClearedRef.current = false;
+    try {
+      localStorage.removeItem("netops_custom_subnet");
+    } catch {
+      // ignore
+    }
+    const ifaceSubnet =
+      selectedInterface !== "all" && Array.isArray(detectedInterfaces)
+        ? detectedInterfaces.find((i) => i.interface === selectedInterface)?.network
+        : null;
+    const autoNet =
+      ifaceSubnet ||
+      activeNetworkDetails?.client_network ||
+      activeNetworkDetails?.default_network;
+    if (autoNet) {
+      setDetectedSubnet(autoNet);
+    }
+    loadDetectedSubnets();
   };
 
   const getConnectedNetworkLabel = () => {
@@ -726,21 +786,30 @@ function App() {
   };
 
   const loadDetectedSubnets = async () => {
+    if (loadingSubnetsRef.current) return;
+    loadingSubnetsRef.current = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
     try {
       const host = window.location.hostname;
       const clientParam = (host && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/.test(host) && !host.startsWith("127."))
         ? `?client_ip=${encodeURIComponent(host)}`
         : "";
-      const response = await fetch(`${API_URL}/discovery/local-subnets${clientParam}`);
+      const response = await fetch(`${API_URL}/discovery/local-subnets${clientParam}`, {
+        signal: controller.signal,
+      });
       if (response.ok) {
         const data = await response.json();
         setActiveNetworkDetails(data);
         const autoNet = data.client_network || data.default_network;
         if (autoNet) {
           setDetectedSubnet((prev) => {
+            if (subnetManuallyClearedRef.current) {
+              return prev;
+            }
             const custom = localStorage.getItem("netops_custom_subnet");
-            if (custom && custom !== "192.168.0.0/24" && custom !== prev) {
-              return custom;
+            if (custom && custom.trim()) {
+              return custom.trim();
             }
             return autoNet;
           });
@@ -751,6 +820,9 @@ function App() {
       }
     } catch (err) {
       console.warn("Could not fetch detected subnets:", err);
+    } finally {
+      clearTimeout(timeoutId);
+      loadingSubnetsRef.current = false;
     }
   };
 
@@ -758,9 +830,11 @@ function App() {
     setShowProbeModal(false);
     const targetInterface = overrideInterface !== null ? overrideInterface : (selectedInterface || "all");
     let targetNetwork = (overrideNetwork || detectedSubnet || "auto").trim();
+    let wasAutoResolved = false;
 
     // Dynamically auto-resolve connected network if none or "auto"
     if (!targetNetwork || targetNetwork === "auto" || targetNetwork === "current") {
+      wasAutoResolved = true;
       try {
         const host = window.location.hostname;
         const clientParam = (host && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/.test(host) && !host.startsWith("127."))
@@ -772,6 +846,7 @@ function App() {
           const autoNet = netData.client_network || netData.default_network;
           if (autoNet) {
             targetNetwork = autoNet;
+            subnetManuallyClearedRef.current = false;
             setDetectedSubnet(autoNet);
           }
           if (Array.isArray(netData.interfaces)) {
@@ -798,7 +873,12 @@ function App() {
     }
 
     handleSelectInterface(targetInterface);
-    updateCustomSubnet(targetNetwork);
+    if (wasAutoResolved) {
+      subnetManuallyClearedRef.current = false;
+      setDetectedSubnet(targetNetwork);
+    } else {
+      updateCustomSubnet(targetNetwork);
+    }
     setLanDevicesScanning(true);
 
     // Live continuous polling so devices start appearing immediately as the scan progresses!
@@ -1024,9 +1104,14 @@ function App() {
   };
 
   const loadPatchJobs = async () => {
+    if (loadingPatchJobsRef.current) return;
+    loadingPatchJobsRef.current = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch(`${API_URL}/endpoint-updates/jobs?limit=100`, {
         headers: { ...getAuthHeaders() },
+        signal: controller.signal,
       });
       if (response.ok) {
         const data = await response.json();
@@ -1040,6 +1125,9 @@ function App() {
       }
     } catch (err) {
       console.error("Failed to load patch jobs:", err);
+    } finally {
+      clearTimeout(timeoutId);
+      loadingPatchJobsRef.current = false;
     }
   };
 
@@ -1459,6 +1547,8 @@ function App() {
   const loadDevices = async (networkOverride) => {
     if (loadingDevicesRef.current) return;
     loadingDevicesRef.current = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const net = networkOverride !== undefined ? networkOverride : selectedNetwork;
       const params = new URLSearchParams();
@@ -1473,6 +1563,7 @@ function App() {
       }
       const response = await fetch(`${API_URL}/devices/?${params.toString()}`, {
         headers: getAuthHeaders(),
+        signal: controller.signal,
       });
 
       if (!response.ok) {
@@ -1487,6 +1578,7 @@ function App() {
     } catch (error) {
       console.error("Device loading error:", error);
     } finally {
+      clearTimeout(timeoutId);
       loadingDevicesRef.current = false;
       setLoading(false);
     }
@@ -1497,6 +1589,10 @@ function App() {
   // ------------------------------------------------------------
 
 const loadEvents = async () => {
+  if (loadingEventsRef.current) return;
+  loadingEventsRef.current = true;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
   try {
     const params = new URLSearchParams();
 
@@ -1508,7 +1604,8 @@ const loadEvents = async () => {
     }
 
     const response = await fetch(
-      `${API_URL}/events/?${params.toString()}`
+      `${API_URL}/events/?${params.toString()}`,
+      { signal: controller.signal }
     );
 
     if (!response.ok) {
@@ -1520,6 +1617,9 @@ const loadEvents = async () => {
     setEvents(Array.isArray(data) ? data : []);
   } catch (error) {
     console.error("Event loading error:", error);
+  } finally {
+    clearTimeout(timeoutId);
+    loadingEventsRef.current = false;
   }
 };
 
@@ -1658,9 +1758,14 @@ const loadEvents = async () => {
   // ------------------------------------------------------------
 
   const loadAccessSchedules = async () => {
+    if (loadingSchedulesRef.current) return;
+    loadingSchedulesRef.current = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch(
-        `${API_URL}/access-schedules/`
+        `${API_URL}/access-schedules/`,
+        { signal: controller.signal }
       );
 
       if (!response.ok) {
@@ -1691,6 +1796,9 @@ const loadEvents = async () => {
         "Access schedule loading error:",
         error
       );
+    } finally {
+      clearTimeout(timeoutId);
+      loadingSchedulesRef.current = false;
     }
   };
   // ------------------------------------------------------------
@@ -1723,23 +1831,23 @@ const loadEvents = async () => {
 
     let cycle = 0;
     const timer = setInterval(() => {
-      if (document.hidden || actionLoading) return;
+      if (document.hidden || actionLoadingRef.current) return;
       cycle += 1;
-      // Core devices & patch jobs refresh every 3 seconds
+      // Core devices & patch jobs refresh every 10 seconds
       loadDevices();
       loadPatchJobs();
 
-      // Schedules & events refresh every 6 seconds
+      // Schedules & events refresh every 20 seconds
       if (cycle % 2 === 0) {
         loadAccessSchedules();
         loadEvents();
       }
 
-      // Subnets refresh every 15 seconds
-      if (cycle % 5 === 0) {
+      // Subnets refresh every 60 seconds
+      if (cycle % 6 === 0) {
         loadDetectedSubnets();
       }
-    }, 3000);
+    }, 10000);
 
     const onWindowActive = () => {
       loadDevices();
@@ -1961,9 +2069,15 @@ const loadEvents = async () => {
     let highestSeenId = null;
 
     const pollLatestEvents = async () => {
-      if (document.hidden) return;
+      // Only poll as a fallback when WebSocket is disconnected and tab is visible
+      if (document.hidden || wsConnectedRef.current || pollingLatestEventsRef.current) return;
+      pollingLatestEventsRef.current = true;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 12000);
       try {
-        const res = await fetch(`${API_URL}/events/?limit=10&offset=0`);
+        const res = await fetch(`${API_URL}/events/?limit=10&offset=0`, {
+          signal: controller.signal,
+        });
         if (!res.ok) return;
         const data = await res.json();
         if (!Array.isArray(data) || data.length === 0) return;
@@ -1981,11 +2095,14 @@ const loadEvents = async () => {
           highestSeenId = Math.max(...freshEvents.map((e) => e.id));
           freshEvents.forEach((ev) => handleIncomingLanEvent(ev));
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        clearTimeout(timeoutId);
+        pollingLatestEventsRef.current = false;
+      }
     };
 
-    pollLatestEvents();
-    const interval = setInterval(pollLatestEvents, 4000);
+    const interval = setInterval(pollLatestEvents, 12000);
     return () => clearInterval(interval);
   }, [currentUser]);
 
@@ -5471,24 +5588,93 @@ const LanScannerPage = () => {
                 {showCustomSubnetOverride && (
                   <div style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap", background: "#f8fafc", padding: "4px 8px", borderRadius: "6px", border: "1px dashed #94a3b8" }}>
                     <span style={{ fontSize: "11px", color: "#334155", fontWeight: "700" }}>Custom:</span>
-                    <input
-                      type="text"
-                      value={detectedSubnet}
-                      onChange={(e) => updateCustomSubnet(e.target.value)}
-                      placeholder="e.g. 192.168.0.0/24"
+                    <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
+                      <input
+                        ref={customSubnetInputRef}
+                        type="text"
+                        value={detectedSubnet}
+                        onChange={(e) => updateCustomSubnet(e.target.value)}
+                        placeholder="e.g. 192.168.0.0/24"
+                        style={{
+                          background: "#eff6ff",
+                          border: "1.5px solid #2563eb",
+                          color: "#1e3a8a",
+                          fontWeight: "700",
+                          padding: detectedSubnet ? "4px 26px 4px 8px" : "4px 8px",
+                          borderRadius: "6px",
+                          fontSize: "12px",
+                          fontFamily: "monospace",
+                          width: "156px",
+                        }}
+                        title="Enter any custom IPv4 CIDR subnet (e.g. 192.168.0.0/24, 192.168.1.0/24, 10.0.0.0/24)"
+                      />
+                      {detectedSubnet && (
+                        <button
+                          type="button"
+                          onClick={clearCustomSubnet}
+                          aria-label="Clear subnet"
+                          title="Clear typed subnet"
+                          style={{
+                            position: "absolute",
+                            right: "5px",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            width: "18px",
+                            height: "18px",
+                            padding: 0,
+                            border: "none",
+                            borderRadius: "50%",
+                            background: "#dbeafe",
+                            color: "#1e40af",
+                            cursor: "pointer",
+                          }}
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={clearCustomSubnet}
+                      disabled={!detectedSubnet}
+                      title="Clear typed subnet"
                       style={{
-                        background: "#eff6ff",
-                        border: "1.5px solid #2563eb",
-                        color: "#1e3a8a",
-                        fontWeight: "700",
-                        padding: "4px 8px",
-                        borderRadius: "6px",
-                        fontSize: "12px",
-                        fontFamily: "monospace",
-                        width: "140px",
+                        padding: "3px 7px",
+                        fontSize: "10.5px",
+                        borderRadius: "4px",
+                        border: detectedSubnet ? "1px solid #fecaca" : "1px solid #e2e8f0",
+                        background: detectedSubnet ? "#fef2f2" : "#f8fafc",
+                        color: detectedSubnet ? "#dc2626" : "#94a3b8",
+                        fontWeight: "600",
+                        cursor: detectedSubnet ? "pointer" : "not-allowed",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "3px",
                       }}
-                      title="Enter any custom IPv4 CIDR subnet (e.g. 192.168.0.0/24, 192.168.1.0/24, 10.0.0.0/24)"
-                    />
+                    >
+                      <X size={11} /> Clear
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetSubnetToAuto}
+                      title="Reset to auto-detected subnet"
+                      style={{
+                        padding: "3px 7px",
+                        fontSize: "10.5px",
+                        borderRadius: "4px",
+                        border: "1px solid #bbf7d0",
+                        background: "#f0fdf4",
+                        color: "#15803d",
+                        fontWeight: "600",
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "3px",
+                      }}
+                    >
+                      <RotateCcw size={11} /> Auto
+                    </button>
                     <div style={{ display: "inline-flex", gap: "4px", flexWrap: "wrap", alignItems: "center" }}>
                       {["192.168.88.0/24", "192.168.0.0/24", "192.168.1.0/24", "10.0.0.0/24", "172.16.0.0/24"].map((preset) => (
                         <button
@@ -5979,7 +6165,7 @@ const LanScannerPage = () => {
               Connected {filterTableByInterface && !isAllInterfaces ? (selectedInterface === "wlan0" ? "WLAN0 (Wi-Fi)" : `LAN (${selectedInterface})`) : "Network"} Devices ({filteredDevices.length})
             </div>
             <div className="panel-subtitle">
-              Live machines discovered across network ({detectedSubnet}) sorted in IP order. Click any action button to disconnect, allow, or isolate devices.
+              Live machines discovered across network ({detectedSubnet || activeNetworkDetails?.client_network || activeNetworkDetails?.default_network || "Auto"}) sorted in IP order. Click any action button to disconnect, allow, or isolate devices.
             </div>
           </div>
           {!isAllInterfaces && (
@@ -6020,7 +6206,7 @@ const LanScannerPage = () => {
           >
             <RefreshCw size={15} className="spin" />
             <span>
-              Network discovery sweep in progress on <strong>{selectedInterface === "all" ? "All Physical Interfaces" : selectedInterface.toUpperCase()}</strong> ({detectedSubnet}). Discovered machines will refresh automatically when scan finishes...
+              Network discovery sweep in progress on <strong>{selectedInterface === "all" ? "All Physical Interfaces" : selectedInterface.toUpperCase()}</strong> ({detectedSubnet || "Auto"}). Discovered machines will refresh automatically when scan finishes...
             </span>
           </div>
         )}
@@ -10313,7 +10499,7 @@ return (
               </div>
               <div className="settings-row">
                 <span>Scan Subnet</span>
-                <code>{detectedSubnet}</code>
+                <code>{detectedSubnet || "Auto"}</code>
               </div>
             </div>
 
@@ -11626,61 +11812,7 @@ return (
     useState(true);
   const [dashboardUpdatesError, setDashboardUpdatesError] =
     useState("");
-
-  useEffect(() => {
-    if (!currentUser) return;
-    const loadDashboardEndpointUpdates = async () => {
-      try {
-        const net = selectedNetwork;
-        const params = new URLSearchParams();
-        if (net && net !== "all") {
-          params.set("network_name", net);
-        }
-        if (net === "current" && detectedSubnet) {
-          params.set("subnet", detectedSubnet);
-        }
-        params.set("online_only", "true");
-
-        const response = await fetch(
-          `${API_URL}/endpoint-updates/?${params.toString()}`,
-          { headers: { ...getAuthHeaders() } }
-        );
-
-        if (!response.ok) {
-          throw new Error("Failed to load endpoint updates");
-        }
-
-        const data = await response.json();
-
-        setDashboardEndpointUpdates(
-          Array.isArray(data) ? data : []
-        );
-      } catch (error) {
-        setDashboardUpdatesError(error.message);
-      } finally {
-        setDashboardUpdatesLoading(false);
-      }
-    };
-
-    loadDashboardEndpointUpdates();
-
-    const refreshInterval = setInterval(() => {
-      loadDashboardEndpointUpdates();
-    }, 3500);
-
-    const onSyncTrigger = () => {
-      loadDashboardEndpointUpdates();
-    };
-
-    window.addEventListener("netops:refresh", onSyncTrigger);
-    window.addEventListener("focus", onSyncTrigger);
-
-    return () => {
-      clearInterval(refreshInterval);
-      window.removeEventListener("netops:refresh", onSyncTrigger);
-      window.removeEventListener("focus", onSyncTrigger);
-    };
-  }, [currentUser, selectedNetwork, detectedSubnet]);
+  // Shared with loadEndpointUpdates below to eliminate duplicate /endpoint-updates/ polling.
 
 const Dashboard = () => {
 
@@ -13066,11 +13198,16 @@ const Dashboard = () => {
   }, [updatePolicy]);
 
   const loadEndpointUpdates = async (silent = false, netOverride = undefined) => {
+    if (loadingEndpointUpdatesRef.current) return;
+    loadingEndpointUpdatesRef.current = true;
     if (!silent) {
       setEndpointUpdatesLoading(true);
     }
     setEndpointUpdatesError("");
+    setDashboardUpdatesError("");
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const net = netOverride !== undefined ? netOverride : selectedNetwork;
       const params = new URLSearchParams();
@@ -13084,7 +13221,10 @@ const Dashboard = () => {
 
       const response = await fetch(
         `${API_URL}/endpoint-updates/?${params.toString()}`,
-        { headers: { ...getAuthHeaders() } }
+        {
+          headers: { ...getAuthHeaders() },
+          signal: controller.signal,
+        }
       );
 
       if (!response.ok) {
@@ -13094,10 +13234,16 @@ const Dashboard = () => {
       }
 
       const data = await response.json();
-      setEndpointUpdates(Array.isArray(data) ? data : []);
+      const list = Array.isArray(data) ? data : [];
+      setEndpointUpdates(list);
+      setDashboardEndpointUpdates(list);
     } catch (error) {
       setEndpointUpdatesError(error.message);
+      setDashboardUpdatesError(error.message);
     } finally {
+      clearTimeout(timeoutId);
+      loadingEndpointUpdatesRef.current = false;
+      setDashboardUpdatesLoading(false);
       if (!silent) {
         setEndpointUpdatesLoading(false);
       }
@@ -13109,9 +13255,9 @@ const Dashboard = () => {
     loadEndpointUpdates(false);
 
     const refreshInterval = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || actionLoadingRef.current) return;
       loadEndpointUpdates(true);
-    }, 3500);
+    }, 15000);
 
     const onSyncTrigger = () => {
       loadEndpointUpdates(true);

@@ -19,7 +19,7 @@ from .sophos_enforcement import (
     sophos_allow_device,
     sophos_block_device,
 )
-from .l2_quarantine import restore_device_l2, quarantine_device_l2, is_protected, get_all_protected_macs
+from .l2_quarantine import restore_device_l2, quarantine_device_l2, is_protected, get_all_protected_macs, _is_cloud_host
 from .network_enforcement import enforce_device_access
 
 from .device_classifier import classify_device
@@ -683,74 +683,77 @@ def detect_local_subnets(client_ip: str | None = None) -> dict:
             client_net_str = None
 
     # 1. Determine active default gateway interface and default source IP from system routing table
-    try:
-        route_res = subprocess.run(
-            ["ip", "-4", "route", "show"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=2,
-        )
-        for line in route_res.stdout.splitlines():
-            parts = line.split()
-            if "default" in parts and "via" in parts and "dev" in parts:
-                gw = parts[parts.index("via") + 1]
-                dev = parts[parts.index("dev") + 1]
-                src = parts[parts.index("src") + 1] if "src" in parts else None
-                if not default_iface:
-                    default_iface = dev
-                    default_gw = gw
-                    default_src = src
-                break
-    except Exception:
-        pass
+    # Skip local OS interface subprocesses in cloud containers where no physical LAN exists
+    skip_local_net_probes = _is_cloud_host() and not _is_test_env()
+    if not skip_local_net_probes:
+        try:
+            route_res = subprocess.run(
+                ["ip", "-4", "route", "show"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=2,
+            )
+            for line in route_res.stdout.splitlines():
+                parts = line.split()
+                if "default" in parts and "via" in parts and "dev" in parts:
+                    gw = parts[parts.index("via") + 1]
+                    dev = parts[parts.index("dev") + 1]
+                    src = parts[parts.index("src") + 1] if "src" in parts else None
+                    if not default_iface:
+                        default_iface = dev
+                        default_gw = gw
+                        default_src = src
+                    break
+        except Exception:
+            pass
 
-    # 2. Enumerate all global IPv4 addresses
-    try:
-        cmd = ["ip", "-4", "-o", "addr", "show", "scope", "global"]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        for line in res.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 4:
-                iface = parts[1]
-                cidr = parts[3]
-                is_virtual = iface.startswith(("docker", "br-", "veth", "virbr"))
-                wireless = is_wireless_interface(iface)
-                medium = "virtual" if is_virtual else ("wireless" if wireless else "wired")
-                ssid = get_wireless_ssid(iface) if wireless else None
-                if wireless:
-                    label = f"Wi-Fi WLAN ({iface}{f' • {ssid}' if ssid else ''})"
-                elif is_virtual:
-                    label = f"Virtual ({iface})"
-                else:
-                    label = f"Wired LAN ({iface})"
-                try:
-                    net = ipaddress.ip_interface(cidr).network
-                    ip_only = cidr.split("/")[0]
+        # 2. Enumerate all global IPv4 addresses
+        try:
+            cmd = ["ip", "-4", "-o", "addr", "show", "scope", "global"]
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=2)
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    iface = parts[1]
+                    cidr = parts[3]
+                    is_virtual = iface.startswith(("docker", "br-", "veth", "virbr"))
+                    wireless = is_wireless_interface(iface)
+                    medium = "virtual" if is_virtual else ("wireless" if wireless else "wired")
+                    ssid = get_wireless_ssid(iface) if wireless else None
+                    if wireless:
+                        label = f"Wi-Fi WLAN ({iface}{f' • {ssid}' if ssid else ''})"
+                    elif is_virtual:
+                        label = f"Virtual ({iface})"
+                    else:
+                        label = f"Wired LAN ({iface})"
+                    try:
+                        net = ipaddress.ip_interface(cidr).network
+                        ip_only = cidr.split("/")[0]
 
-                    is_primary = False
-                    if default_src and ip_only == default_src:
-                        is_primary = True
-                    elif default_iface and iface == default_iface and not default_src:
-                        is_primary = True
+                        is_primary = False
+                        if default_src and ip_only == default_src:
+                            is_primary = True
+                        elif default_iface and iface == default_iface and not default_src:
+                            is_primary = True
 
-                    detected.append({
-                        "interface": iface,
-                        "ip": ip_only,
-                        "cidr": cidr,
-                        "network": str(net),
-                        "is_virtual": is_virtual,
-                        "is_wireless": wireless,
-                        "medium": medium,
-                        "ssid": ssid,
-                        "label": label,
-                        "gateway": default_gw if (iface == default_iface) else None,
-                        "is_default": is_primary,
-                    })
-                except Exception:
-                    continue
-    except Exception as exc:
-        print(f"[DISCOVERY] Error detecting local subnets: {exc}")
+                        detected.append({
+                            "interface": iface,
+                            "ip": ip_only,
+                            "cidr": cidr,
+                            "network": str(net),
+                            "is_virtual": is_virtual,
+                            "is_wireless": wireless,
+                            "medium": medium,
+                            "ssid": ssid,
+                            "label": label,
+                            "gateway": default_gw if (iface == default_iface) else None,
+                            "is_default": is_primary,
+                        })
+                    except Exception:
+                        continue
+        except Exception as exc:
+            print(f"[DISCOVERY] Error detecting local subnets: {exc}")
 
     # If client network was detected from client_ip, check if it matches an existing interface
     client_matched = False

@@ -1,10 +1,12 @@
 import logging
 import subprocess
+import time
 from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...models.router_config import RouterConfig
+from ..l2_quarantine import _is_cloud_host
 from .base import BaseRouterDriver
 from .tenda_driver import TendaRouterDriver
 from .universal_arp_driver import UniversalArpRouterDriver
@@ -82,13 +84,31 @@ SUPPORTED_ROUTER_VENDORS = [
 ]
 
 
+_cached_gateway_ip: str | None = None
+_cached_gateway_at: float = 0.0
+
+
 def detect_default_gateway_ip() -> str:
     """Determine the local default gateway IP (e.g. 192.168.0.1)."""
+    global _cached_gateway_ip, _cached_gateway_at
+    if _is_cloud_host():
+        return "192.168.0.1"
+    now = time.time()
+    if _cached_gateway_ip and (now - _cached_gateway_at) < 60.0:
+        return _cached_gateway_ip
     try:
-        res = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            ["ip", "route", "show", "default"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
         for line in res.stdout.splitlines():
             parts = line.split()
             if len(parts) >= 3 and parts[0] == "default" and parts[1] == "via":
+                _cached_gateway_ip = parts[2]
+                _cached_gateway_at = now
                 return parts[2]
     except Exception:
         pass

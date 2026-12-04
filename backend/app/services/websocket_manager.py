@@ -1,3 +1,4 @@
+import asyncio
 from fastapi import WebSocket
 
 
@@ -16,9 +17,9 @@ class ConnectionManager:
     async def broadcast(self, message: dict):
         disconnected = []
 
-        for connection in self.active_connections:
+        for connection in list(self.active_connections):
             try:
-                await connection.send_json(message)
+                await asyncio.wait_for(connection.send_json(message), timeout=3.0)
             except Exception:
                 disconnected.append(connection)
 

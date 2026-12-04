@@ -1,4 +1,5 @@
 import logging
+import os
 import socket
 import select
 import threading
@@ -11,6 +12,7 @@ import dns.rdatatype
 import dns.rcode
 
 from ..database import SessionLocal
+from .l2_quarantine import _is_cloud_host
 from .web_traffic_sniffer import record_web_activity, get_or_create_web_policy
 from .web_categorizer import categorize_domain, is_prohibited_during_work
 
@@ -114,6 +116,7 @@ def _dns_server_worker():
 
     _dns_sockets = []
     for ip in listen_ips:
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -121,10 +124,16 @@ def _dns_server_worker():
             _dns_sockets.append(s)
             logger.info(f"[DNS_SERVER] Bound successfully to {ip}:{LISTEN_PORT}")
         except Exception as exc:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
             logger.warning(f"[DNS_SERVER] Could not bind to {ip}:{LISTEN_PORT}: {exc}")
 
     if not _dns_sockets:
         # Fallback to 0.0.0.0
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -132,6 +141,11 @@ def _dns_server_worker():
             _dns_sockets.append(s)
             logger.info(f"[DNS_SERVER] Fallback bound to 0.0.0.0:{LISTEN_PORT}")
         except Exception as exc:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
             logger.error(f"[DNS_SERVER] Total bind failure: {exc}")
             _dns_server_running = False
             return
@@ -170,6 +184,9 @@ def _dns_server_worker():
 def start_dns_server():
     """Start the built-in NetOps DNS forwarder service in a background thread."""
     global _dns_server_running, _dns_thread
+    if os.environ.get("PYTEST_CURRENT_TEST") or _is_cloud_host():
+        logger.info("[DNS_SERVER] Disabled in cloud/test environment.")
+        return
     if _dns_server_running:
         return
     _dns_server_running = True

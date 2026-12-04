@@ -337,13 +337,15 @@ def get_endpoint_updates(
             subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
         except Exception:
             pass
-    if clean_net == "current":
+    if clean_net == "current" and not subnets_to_match:
         try:
             from ..services.discovery import detect_local_subnets
-            subnets_info = detect_local_subnets()
-            for if_info in subnets_info.get("interfaces", []):
-                if not if_info.get("is_virtual") and if_info.get("network"):
-                    subnets_to_match.append(ipaddress.ip_network(if_info["network"], strict=False))
+            from ..services.l2_quarantine import _is_cloud_host
+            if not _is_cloud_host():
+                subnets_info = detect_local_subnets()
+                for if_info in subnets_info.get("interfaces", []):
+                    if not if_info.get("is_virtual") and if_info.get("network"):
+                        subnets_to_match.append(ipaddress.ip_network(if_info["network"], strict=False))
         except Exception:
             pass
 
@@ -363,6 +365,7 @@ def get_endpoint_updates(
         .order_by(
             EndpointUpdate.last_checked.desc(),
         )
+        .limit(500)
         .all()
     )
 

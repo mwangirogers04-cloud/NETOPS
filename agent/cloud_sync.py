@@ -407,7 +407,7 @@ def sync_to_cloud(server_url: str, devices: list, token: str | None = None, netw
 
     req = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:
             body = json.loads(resp.read().decode())
             quarantined = body.get("quarantined_devices", [])
             allowed = body.get("allowed_devices", [])
@@ -660,14 +660,14 @@ def run_sync_loop(server_url: str, interval: float = 2.0, token: str | None = No
     )
     sweeper_thread.start()
 
-    # 3. Start background web activity cloud sync worker (every 5s)
+    # 3. Start background web activity cloud sync worker (every 15s)
     def _web_activity_worker():
         while True:
             try:
                 _sync_web_activity_to_cloud(server_url, token)
             except Exception:
                 pass
-            time.sleep(5)
+            time.sleep(15)
 
     threading.Thread(
         target=_web_activity_worker,
@@ -675,8 +675,10 @@ def run_sync_loop(server_url: str, interval: float = 2.0, token: str | None = No
         name="WebActivitySyncWorker",
     ).start()
 
-    # 4. Fast high-frequency enforcement sync loop
+    # 4. Fast high-frequency enforcement sync loop (with exponential backoff on cloud errors)
+    consecutive_failures = 0
     while True:
+        sync_ok = False
         try:
             # Rapid neighbor table check (< 5ms)
             quick_devs = _get_quick_kernel_devices()
@@ -728,11 +730,18 @@ def run_sync_loop(server_url: str, interval: float = 2.0, token: str | None = No
                         if ld.get("vlan_id") is not None:
                             dev["vlan_id"] = ld["vlan_id"]
 
-            sync_to_cloud(server_url, devs_to_send, token, network_name=network_name)
+            sync_ok = bool(sync_to_cloud(server_url, devs_to_send, token, network_name=network_name))
         except Exception as exc:
             logger.error(f"Unexpected error in sync loop: {exc}")
 
-        time.sleep(interval)
+        if sync_ok:
+            consecutive_failures = 0
+            time.sleep(interval)
+        else:
+            consecutive_failures += 1
+            backoff = min(60.0, max(interval, 5.0) * (2 ** min(consecutive_failures - 1, 4)))
+            logger.warning(f"[!] Cloud unreachable ({consecutive_failures}x); backing off for {backoff:.0f}s")
+            time.sleep(backoff)
 
 
 def main():

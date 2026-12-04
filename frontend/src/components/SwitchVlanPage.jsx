@@ -2833,14 +2833,41 @@ export default function SwitchVlanPage({ API_URL, currentUser, getAuthHeaders, d
                 <label style={{ display: "block", fontSize: "12px", fontWeight: "600", color: "#334155", marginBottom: "4px" }}>
                   Subnet (Optional)
                 </label>
-                <input
-                  type="text"
-                  style={{ width: "100%", padding: "8px 12px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }}
-                  placeholder="e.g. 192.168.25.0/24"
-                  value={newVlanSubnet}
-                  onChange={(e) => setNewVlanSubnet(e.target.value)}
-                  disabled={creatingVlan}
-                />
+                <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                  <input
+                    type="text"
+                    style={{ width: "100%", padding: newVlanSubnet ? "8px 34px 8px 12px" : "8px 12px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }}
+                    placeholder="e.g. 192.168.25.0/24"
+                    value={newVlanSubnet}
+                    onChange={(e) => setNewVlanSubnet(e.target.value)}
+                    disabled={creatingVlan}
+                  />
+                  {newVlanSubnet && !creatingVlan && (
+                    <button
+                      type="button"
+                      onClick={() => setNewVlanSubnet("")}
+                      aria-label="Clear subnet"
+                      title="Clear typed subnet"
+                      style={{
+                        position: "absolute",
+                        right: "8px",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        width: "20px",
+                        height: "20px",
+                        padding: 0,
+                        border: "none",
+                        borderRadius: "50%",
+                        background: "#e2e8f0",
+                        color: "#475569",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div style={{ marginBottom: "16px" }}>
@@ -2996,14 +3023,41 @@ export default function SwitchVlanPage({ API_URL, currentUser, getAuthHeaders, d
                 <label style={{ display: "block", fontSize: "12px", fontWeight: "600", color: "#334155", marginBottom: "4px" }}>
                   Subnet CIDR (Optional)
                 </label>
-                <input
-                  type="text"
-                  style={{ width: "100%", padding: "8px 12px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }}
-                  placeholder="e.g. 192.168.10.0/24"
-                  value={editVlanSubnet}
-                  onChange={(e) => setEditVlanSubnet(e.target.value)}
-                  disabled={savingEditVlan}
-                />
+                <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                  <input
+                    type="text"
+                    style={{ width: "100%", padding: editVlanSubnet ? "8px 34px 8px 12px" : "8px 12px", borderRadius: "6px", border: "1px solid #cbd5e1", fontSize: "13px" }}
+                    placeholder="e.g. 192.168.10.0/24"
+                    value={editVlanSubnet}
+                    onChange={(e) => setEditVlanSubnet(e.target.value)}
+                    disabled={savingEditVlan}
+                  />
+                  {editVlanSubnet && !savingEditVlan && (
+                    <button
+                      type="button"
+                      onClick={() => setEditVlanSubnet("")}
+                      aria-label="Clear subnet"
+                      title="Clear typed subnet"
+                      style={{
+                        position: "absolute",
+                        right: "8px",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        width: "20px",
+                        height: "20px",
+                        padding: 0,
+                        border: "none",
+                        borderRadius: "50%",
+                        background: "#e2e8f0",
+                        color: "#475569",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div style={{ marginBottom: "16px" }}>

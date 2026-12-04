@@ -5,8 +5,10 @@ from sqlalchemy import select
 
 from ..database import SessionLocal
 from ..models.device import Device
+from .firewall.manager import get_active_firewall_driver
 from .l2_quarantine import quarantine_device_l2, clear_all_l2_quarantines, _is_cloud_host
 from .network_enforcement import enforce_device_access
+from .router.manager import get_active_router_driver
 
 
 SCHEDULE_CHECK_INTERVAL = 3
@@ -22,6 +24,10 @@ def _run_schedule_enforcement_sync() -> list[tuple[str, str, str | None]]:
             select(Device).order_by(Device.id)
         ).all()
 
+        is_cloud = _is_cloud_host()
+        active_driver = get_active_firewall_driver(db)
+        router_driver = None if is_cloud else get_active_router_driver(db)
+
         try:
             import zoneinfo
             current_datetime = datetime.now(zoneinfo.ZoneInfo("Africa/Nairobi"))
@@ -34,6 +40,8 @@ def _run_schedule_enforcement_sync() -> list[tuple[str, str, str | None]]:
                     device,
                     db,
                     current_datetime=current_datetime,
+                    active_driver=active_driver,
+                    router_driver=router_driver,
                 )
                 if (
                     device.ip_address
@@ -84,7 +92,7 @@ async def schedule_enforcement_loop():
         except Exception as exc:
             quarantined_targets = []
 
-        interval = 15 if is_cloud else SCHEDULE_CHECK_INTERVAL
+        interval = 60 if is_cloud else SCHEDULE_CHECK_INTERVAL
         if not is_cloud and not quarantined_targets:
             clear_all_l2_quarantines()
         for _ in range(interval):

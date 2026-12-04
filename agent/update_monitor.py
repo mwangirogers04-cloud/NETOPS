@@ -200,20 +200,34 @@ def send_update_status(information, server_url=None):
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        with urllib.request.urlopen(request, timeout=12) as response:
             response_data = response.read().decode("utf-8")
             return response_data
 
-    except urllib.error.URLError as error:
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
         return f"Unable to contact NETOPS server at {api_url}: {error}"
 
 
-def collect_update_status():
+_cached_linux_updates = None
+_cached_linux_updates_at = 0.0
+UPDATE_CHECK_TTL_SECONDS = int(os.environ.get("NETOPS_UPDATE_CHECK_TTL", 300))
+
+
+def collect_update_status(force_refresh=False):
     """Collect the complete endpoint update status."""
+    global _cached_linux_updates, _cached_linux_updates_at
     system_info = get_system_info()
 
     if system_info["operating_system"] == "Linux":
-        update_info = check_linux_updates()
+        now_ts = time.time()
+        if (
+            force_refresh
+            or _cached_linux_updates is None
+            or (now_ts - _cached_linux_updates_at) >= UPDATE_CHECK_TTL_SECONDS
+        ):
+            _cached_linux_updates = check_linux_updates()
+            _cached_linux_updates_at = now_ts
+        update_info = _cached_linux_updates
     else:
         update_info = {
             "update_status": "unsupported",
@@ -465,8 +479,9 @@ def send_web_activity(domains, network_info, server_url=None):
 
 
 if __name__ == "__main__":
-    REPORT_INTERVAL = int(os.environ.get("NETOPS_AGENT_INTERVAL", 15))
+    REPORT_INTERVAL = int(os.environ.get("NETOPS_AGENT_INTERVAL", 30))
     run_once = "--once" in sys.argv
+    consecutive_failures = 0
 
     while True:
         information = collect_update_status()
@@ -482,14 +497,20 @@ if __name__ == "__main__":
         response = send_update_status(information, target_url)
         print(response)
 
-        # Collect and sync active and cached browsing domains to NETOPS
-        try:
-            visited_domains = collect_linux_web_activity()
-            if visited_domains:
-                print(f"Syncing {len(visited_domains)} active/cached browsing domains to NETOPS...")
-                send_web_activity(visited_domains, information, target_url)
-        except Exception as w_err:
-            print(f"Browsing sync notice: {w_err}")
+        server_reachable = isinstance(response, str) and not response.startswith("Unable to contact NETOPS server")
+
+        # Collect and sync active and cached browsing domains to NETOPS only when server is reachable
+        if server_reachable:
+            consecutive_failures = 0
+            try:
+                visited_domains = collect_linux_web_activity()
+                if visited_domains:
+                    print(f"Syncing {len(visited_domains)} active/cached browsing domains to NETOPS...")
+                    send_web_activity(visited_domains, information, target_url)
+            except Exception as w_err:
+                print(f"Browsing sync notice: {w_err}")
+        else:
+            consecutive_failures += 1
 
         # Process universal router-agnostic quarantine enforcement & patch commands
         try:
@@ -509,7 +530,7 @@ if __name__ == "__main__":
                     cmd = resp_json["pending_command"]
                     execute_patch_job(cmd["job_id"], cmd["action"], target_url)
                     # Immediately send refreshed compliance report
-                    fresh_info = collect_update_status()
+                    fresh_info = collect_update_status(force_refresh=True)
                     send_update_status(fresh_info, target_url)
         except Exception as proc_err:
             print(f"Instruction processing notice: {proc_err}")
@@ -517,8 +538,13 @@ if __name__ == "__main__":
         if run_once:
             break
 
+        sleep_secs = (
+            REPORT_INTERVAL
+            if consecutive_failures == 0
+            else min(120, REPORT_INTERVAL * (2 ** min(consecutive_failures - 1, 2)))
+        )
         print(
-            f"\nNext check in {REPORT_INTERVAL}s..."
+            f"\nNext check in {sleep_secs}s..."
         )
 
-        time.sleep(REPORT_INTERVAL)
+        time.sleep(sleep_secs)

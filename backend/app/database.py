@@ -35,14 +35,14 @@ else:
         "pool_size": int(os.environ.get("DB_POOL_SIZE", "10")),
         "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "5")),
         "pool_recycle": 300,
-        "pool_timeout": 20,
+        "pool_timeout": 10,
     }
 
+    connect_args: dict = {"connect_timeout": 10}
     # Only pass server-side statement options if not running on external managed pooler
     if "pooler" not in db_url and "pgbouncer" not in db_url:
-        engine_kwargs["connect_args"] = {
-            "options": "-c idle_in_transaction_session_timeout=30000 -c statement_timeout=30000"
-        }
+        connect_args["options"] = "-c idle_in_transaction_session_timeout=20000 -c statement_timeout=15000"
+    engine_kwargs["connect_args"] = connect_args
 
     engine = create_engine(db_url, **engine_kwargs)
 
