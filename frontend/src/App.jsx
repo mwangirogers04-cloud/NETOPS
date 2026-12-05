@@ -80,11 +80,13 @@ import {
   FileCode,
   FlaskConical,
   Lightbulb,
+  Flame,
 } from "lucide-react";
 import LoginPage from "./components/LoginPage";
 import UsersPage from "./components/UsersPage";
 import UserMonitoringPage from "./components/UserMonitoringPage";
 import WebActivityPage from "./components/WebActivityPage";
+import FirewallConsolePage from "./components/FirewallConsolePage";
 import SwitchVlanPage from "./components/SwitchVlanPage";
 import NetworkTopologyMap from "./components/NetworkTopologyMap";
 import NetOpsLogo from "./components/NetOpsLogo";
@@ -14623,6 +14625,9 @@ const EndpointUpdatesPage = () => {
       case "web_activity":
         return <WebActivityPage API_URL={API_URL} currentUser={currentUser} getAuthHeaders={getAuthHeaders} setActivePage={setActivePage} />;
 
+      case "firewall":
+        return <FirewallConsolePage API_URL={API_URL} currentUser={currentUser} getAuthHeaders={getAuthHeaders} />;
+
       case "settings":
         return SettingsPage();
 
@@ -19094,6 +19099,17 @@ const EndpointUpdatesPage = () => {
               }
               onClick={() =>
                 navigateToPage("dashboard")
+              }
+            />
+
+            <NavItem
+              icon={<Flame size={18} />}
+              label="Firewall"
+              active={
+                activePage === "firewall"
+              }
+              onClick={() =>
+                navigateToPage("firewall")
               }
             />
 

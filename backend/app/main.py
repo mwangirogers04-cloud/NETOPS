@@ -15,6 +15,7 @@ from .models.endpoint_update import EndpointUpdate
 from .models.patch_job import PatchJob, UpdatePolicy
 from .models.user import PasswordResetOTP, User, UserSession
 from .models.firewall_config import FirewallConfig
+from .models.firewall_rule import FirewallRule, FirewallAgentSync
 from .models.switch_config import SwitchConfig
 from .models.vlan_config import VlanConfig
 
@@ -27,6 +28,7 @@ from .api.endpoint_updates import router as endpoint_updates_router
 from .api.cisco import router as cisco_router
 from .api.sophos import router as sophos_router
 from .api.firewall import router as firewall_router
+from .api.firewall_rules import router as firewall_rules_router
 from .api.simulation import router as simulation_router
 from .api.auth import router as auth_router
 from .api.users import router as users_router
@@ -114,6 +116,7 @@ app.include_router(endpoint_updates_router)
 app.include_router(cisco_router)
 app.include_router(sophos_router)
 app.include_router(firewall_router)
+app.include_router(firewall_rules_router)
 app.include_router(simulation_router)
 app.include_router(auth_router)
 app.include_router(users_router)
@@ -344,6 +347,12 @@ async def lifespan(app: FastAPI):
         try:
             seed_default_users(db)
             sync_quarantined_targets_from_db(db)
+            try:
+                from .services.firewall_engine import apply_firewall_rules_locally
+                fw_report = apply_firewall_rules_locally(db)
+                print(f"[FIREWALL] Startup policy sync: {fw_report.get('active_rules', 0)} active rules ({fw_report.get('mode')})")
+            except Exception as fw_exc:
+                print(f"[FIREWALL] Startup sync note: {fw_exc}")
             reconcile_stats = reconcile_all_device_hostname_ip_collisions(db)
             if any(reconcile_stats.values()):
                 db.commit()

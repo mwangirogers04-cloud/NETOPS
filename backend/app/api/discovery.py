@@ -1037,6 +1037,8 @@ def agent_heartbeat(
     )
     scan_commands = pop_pending_scan_commands(reg["agent_id"])
 
+    from ..services.firewall_engine import build_agent_firewall_bundle
+
     return {
         "status": "ok",
         "agent_id": reg["agent_id"],
@@ -1047,6 +1049,7 @@ def agent_heartbeat(
         "allowed_devices": allowed_devices,
         "reboot_commands": reboot_commands,
         "update_commands": _build_linux_update_commands(db),
+        "firewall_rules": build_agent_firewall_bundle(db),
     }
 
 
@@ -1218,6 +1221,7 @@ def sync_agent_devices(
         )
 
         from .web_activity import get_effective_blocked_domains
+        from ..services.firewall_engine import build_agent_firewall_bundle
 
         return {
             "status": "completed",
@@ -1232,6 +1236,7 @@ def sync_agent_devices(
             "scan_commands": scan_commands,
             "update_commands": _build_linux_update_commands(db),
             "blocked_domains": get_effective_blocked_domains(db),
+            "firewall_rules": build_agent_firewall_bundle(db),
         }
     except Exception as exc:
         import logging

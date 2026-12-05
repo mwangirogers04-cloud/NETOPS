@@ -3,6 +3,7 @@ from .device import Device
 from .endpoint_update import EndpointUpdate
 from .event import Event
 from .firewall_config import FirewallConfig
+from .firewall_rule import FirewallRule, FirewallAgentSync
 from .patch_job import PatchJob, UpdatePolicy
 from .router_config import RouterConfig
 from .switch_config import SwitchConfig
@@ -19,6 +20,8 @@ __all__ = [
     "EndpointUpdate",
     "Event",
     "FirewallConfig",
+    "FirewallRule",
+    "FirewallAgentSync",
     "PatchJob",
     "UpdatePolicy",
     "RouterConfig",

@@ -222,14 +222,21 @@ def _handle_dns_query(data: bytes, client_addr: tuple[str, int], server_sock: so
                 _send_nxdomain(msg, server_sock, client_addr)
                 return
 
-        # 2. Evaluate company web filtering policy (custom block/allow + work-hours/24x7 rules)
+        # 2. Evaluate unified FirewallRule domain/category rules + company web filtering policy
         should_block = False
         if not is_noise_domain(domain):
-            policy = _get_cached_policy()
-            category = categorize_domain(domain)
-            in_work = _is_working_hours_now()
-            is_violation, evaluated_action = evaluate_domain_policy(domain, category, policy, in_work)
-            should_block = is_violation and evaluated_action == "blocked"
+            from .firewall_engine import evaluate_firewall_domain_rules
+            fw_decision = evaluate_firewall_domain_rules(domain)
+            if fw_decision == "allow":
+                should_block = False
+            elif fw_decision == "block":
+                should_block = True
+            else:
+                policy = _get_cached_policy()
+                category = categorize_domain(domain)
+                in_work = _is_working_hours_now()
+                is_violation, evaluated_action = evaluate_domain_policy(domain, category, policy, in_work)
+                should_block = is_violation and evaluated_action == "blocked"
 
             # Record asynchronously so client DNS stays instant
             if _log_executor is not None:

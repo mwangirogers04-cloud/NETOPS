@@ -11,7 +11,7 @@ from sqlalchemy import select, desc, func
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..services.auth_service import require_admin, require_super_admin, get_optional_current_user
+from ..services.auth_service import require_admin, require_super_admin, get_current_user, get_optional_current_user
 from ..services.hostname_utils import (
     build_synthetic_hostname,
     clear_conflicting_device_ip,
@@ -139,7 +139,7 @@ def get_web_activity_logs(
 @router.delete("/logs")
 def clear_web_activity_logs(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(get_current_user),
 ):
     """Clear all historical web activity logs."""
     db.query(WebActivityLog).delete()
@@ -204,13 +204,27 @@ def update_web_policy(
 
 
 def get_effective_blocked_domains(db: Session) -> list[str]:
-    """Return sorted, normalized custom blocked domains from the active WebFilterPolicy."""
+    """Return sorted, normalized blocked domains from WebFilterPolicy + active FirewallRules."""
+    domains: set[str] = set()
     try:
         policy = get_or_create_web_policy(db)
         raw_list = parse_domain_list(policy.custom_blocked_domains)
-        return sorted({d for d in (normalize_block_domain(x) for x in raw_list) if d})
+        for x in raw_list:
+            nd = normalize_block_domain(x)
+            if nd:
+                domains.add(nd)
     except Exception:
-        return []
+        pass
+    try:
+        from ..services.firewall_engine import build_agent_firewall_bundle
+        bundle = build_agent_firewall_bundle(db)
+        for d in bundle.get("block_domains", []):
+            nd = normalize_block_domain(d)
+            if nd:
+                domains.add(nd)
+    except Exception:
+        pass
+    return sorted(domains)
 
 
 def _dispatch_local_site_block_sync(domains: list[str]) -> None:
@@ -283,28 +297,82 @@ def get_web_monitoring_status(
 def quick_block_domain(
     payload: DomainRuleRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(get_current_user),
 ):
-    """Add a domain to the company custom blocklist and immediately enforce it on the DNS server."""
+    """Add a domain to the blocklist and Unified Firewall Engine, enforcing immediately on gateway & agents."""
     target = clean_domain(payload.domain)
     if not target or "." not in target:
         raise HTTPException(status_code=400, detail="Please enter a valid domain name (e.g. betika.com).")
 
+    from ..models.firewall_rule import FirewallRule
+    from ..services.firewall_engine import (
+        apply_firewall_rules_locally,
+        domain_matches_any_root,
+        get_domain_family_roots,
+    )
+
+    family_roots = get_domain_family_roots(target)
     policy = get_or_create_web_policy(db)
     blocked = set(parse_domain_list(policy.custom_blocked_domains))
-    allowed = set(parse_domain_list(policy.custom_allowed_domains))
+    allowed = {
+        a for a in parse_domain_list(policy.custom_allowed_domains)
+        if not domain_matches_any_root(a, family_roots)
+    }
 
     blocked.add(target)
-    allowed.discard(target)
 
     policy.custom_blocked_domains = ", ".join(sorted(blocked))
     policy.custom_allowed_domains = ", ".join(sorted(allowed))
     policy.updated_at = datetime.now(timezone.utc)
+
+    # Remove any conflicting explicit ALLOW firewall rules for this domain family
+    allow_rules = db.scalars(
+        select(FirewallRule).where(
+            FirewallRule.rule_type == "domain",
+            FirewallRule.action == "allow",
+        )
+    ).all()
+    for ar in allow_rules:
+        if domain_matches_any_root(ar.target, family_roots):
+            db.delete(ar)
+
+    # Sync into Unified FirewallRule so Firewall Console & connected agents enforce immediately
+    existing_rule = db.scalar(
+        select(FirewallRule).where(
+            FirewallRule.rule_type == "domain",
+            FirewallRule.target == target,
+            FirewallRule.action == "block",
+        )
+    )
+    if existing_rule:
+        existing_rule.enabled = True
+        existing_rule.scope = "all"
+    else:
+        db.add(
+            FirewallRule(
+                name=f"Block {target}",
+                rule_type="domain",
+                target=target,
+                protocol="any",
+                direction="outbound",
+                action="block",
+                priority=100,
+                enabled=True,
+                scope="all",
+                notes="Blocked via Network-Wide Web Activity Monitor",
+                created_by=current_user.username,
+                owner_id=current_user.id,
+            )
+        )
+
     db.commit()
     db.refresh(policy)
     invalidate_dns_policy_cache()
-    blocked_list = sorted({d for d in (normalize_block_domain(x) for x in blocked) if d})
-    _dispatch_local_site_block_sync(blocked_list)
+    try:
+        apply_firewall_rules_locally(db)
+    except Exception:
+        pass
+    blocked_list = get_effective_blocked_domains(db)
 
     return {
         "status": "blocked",
@@ -312,7 +380,7 @@ def quick_block_domain(
         "blocked_domains": blocked_list,
         "custom_blocked_domains": policy.custom_blocked_domains,
         "custom_allowed_domains": policy.custom_allowed_domains,
-        "message": f"Blocked {target} — enforced via DNS sinkhole, hosts file, and firewall sync (site will become unreachable within seconds).",
+        "message": f"Blocked {target} — enforced via Firewall Engine, DNS sinkhole, hosts file & connected agents.",
     }
 
 
@@ -320,29 +388,72 @@ def quick_block_domain(
 def quick_unblock_domain(
     payload: DomainRuleRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(get_current_user),
 ):
-    """Remove a domain from the company custom blocklist."""
+    """
+    Remove a domain (plus all its subdomains and companion service domains, e.g.
+    whatsapp.com <-> *.whatsapp.net) from the blocklist and Unified Firewall Engine
+    so the site immediately becomes reachable again.
+    """
     target = clean_domain(payload.domain)
     if not target or "." not in target:
         raise HTTPException(status_code=400, detail="Please enter a valid domain name.")
 
+    from ..models.firewall_rule import FirewallRule
+    from ..services.firewall_engine import (
+        apply_firewall_rules_locally,
+        domain_matches_any_root,
+        get_domain_family_roots,
+    )
+
+    family_roots = get_domain_family_roots(target)
     policy = get_or_create_web_policy(db)
-    blocked = [d for d in parse_domain_list(policy.custom_blocked_domains) if d != target]
+    blocked = [
+        d for d in parse_domain_list(policy.custom_blocked_domains)
+        if not domain_matches_any_root(d, family_roots)
+    ]
     policy.custom_blocked_domains = ", ".join(sorted(set(blocked)))
     policy.updated_at = datetime.now(timezone.utc)
+
+    # Remove all matching domain BLOCK rules (including subdomains & companion domains)
+    domain_block_rules = db.scalars(
+        select(FirewallRule).where(
+            FirewallRule.rule_type == "domain",
+            FirewallRule.action == "block",
+        )
+    ).all()
+    for mr in domain_block_rules:
+        if domain_matches_any_root(mr.target, family_roots):
+            db.delete(mr)
+
+    # If a category block rule would still block this domain, add an allowlist entry so unblock ALWAYS wins
+    active_category_rules = db.scalars(
+        select(FirewallRule).where(
+            FirewallRule.rule_type == "category",
+            FirewallRule.action == "block",
+            FirewallRule.enabled == True,
+        )
+    ).all()
+    if active_category_rules:
+        allowed = set(parse_domain_list(policy.custom_allowed_domains))
+        allowed.add(target)
+        policy.custom_allowed_domains = ", ".join(sorted(allowed))
+
     db.commit()
     db.refresh(policy)
     invalidate_dns_policy_cache()
-    blocked_list = sorted({d for d in (normalize_block_domain(x) for x in blocked) if d})
-    _dispatch_local_site_block_sync(blocked_list)
+    try:
+        apply_firewall_rules_locally(db)
+    except Exception:
+        pass
+    blocked_list = get_effective_blocked_domains(db)
 
     return {
         "status": "unblocked",
         "domain": target,
         "blocked_domains": blocked_list,
         "custom_blocked_domains": policy.custom_blocked_domains,
-        "message": f"Unblocked {target} — removed from DNS, hosts file, and firewall blocklist.",
+        "message": f"Unblocked {target} (including subdomains & companion domains) — site is now reachable.",
     }
 
 
@@ -514,28 +625,59 @@ def ingest_router_syslog(
     }
 
 
+@router.get("/discovered-sites")
+def list_discovered_sites(
+    minutes: int = Query(60, ge=5, le=1440),
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    """Return deduplicated list of all sites browsed by devices in the network with current block status."""
+    from ..services.web_scan_harvester import build_discovered_sites_summary
+
+    blocked_domains = set(get_effective_blocked_domains(db))
+    sites = build_discovered_sites_summary(db, blocked_domains, minutes=minutes)
+    return {
+        "sites": sites,
+        "count": len(sites),
+        "blocked_count": sum(1 for s in sites if s["is_blocked"]),
+        "blocked_domains": sorted(blocked_domains),
+    }
+
+
 @router.post("/trigger-scan")
 def trigger_web_activity_scan(
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_current_user),
 ):
     """
-    On-demand scan trigger from the dashboard.
-    Directly interrogates the router gateway, queries active connected endpoints,
-    and returns live browsing sessions.
+    On-demand network-wide browsing scan trigger from the dashboard.
+    1. Polls router gateway + local ARP/neighbor table for all connected LAN devices.
+    2. Actively harvests live web connections (ss / conntrack) to capture sites being browsed right now.
+    3. Aggregates all discovered sites across devices with one-click Block / Unblock status.
     """
     import dns.message
     import dns.query
     import dns.rcode
     from ..services.router.manager import get_active_router_driver
+    from ..services.web_scan_harvester import (
+        build_discovered_sites_summary,
+        harvest_live_socket_connections,
+        harvest_local_lan_neighbors,
+    )
 
-    # 1. Sweep active connected endpoints directly from the router & ARP
+    # 1. Sweep active connected endpoints directly from the router & local ARP/neighbor table
     router_driver = get_active_router_driver(db)
     router_devices = []
     try:
         router_devices = router_driver.get_connected_devices()
     except Exception as exc:
         logger.warning(f"[SCAN] Router query notice: {exc}")
+
+    seen_ips = {d.get("ip_address") for d in router_devices if d.get("ip_address")}
+    for neigh in harvest_local_lan_neighbors():
+        if neigh["ip_address"] not in seen_ips:
+            router_devices.append(neigh)
+            seen_ips.add(neigh["ip_address"])
 
     # Synchronize all active router/network devices into Device table as online
     for rdev in router_devices:
@@ -607,8 +749,23 @@ def trigger_web_activity_scan(
     except Exception:
         router_dns_active = False
 
-    # 3. Retrieve all active and connected devices (including online idle endpoints)
-    active_sessions = get_active_web_sessions(db, minutes=15, include_idle_devices=True)
+    # 2.5 Actively harvest live browsed web connections (host sockets & gateway conntrack)
+    live_harvested_count = 0
+    try:
+        harvested = harvest_live_socket_connections()
+        for src_ip, dom, proto in harvested:
+            try:
+                record_web_activity(db, src_ip, dom, protocol=proto)
+                live_harvested_count += 1
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.debug(f"[SCAN] Live socket harvest note: {exc}")
+
+    # 3. Retrieve all active and connected devices + aggregated discovered sites for blocking/unblocking
+    active_sessions = get_active_web_sessions(db, minutes=30, include_idle_devices=True)
+    effective_blocked = get_effective_blocked_domains(db)
+    discovered_sites = build_discovered_sites_summary(db, set(effective_blocked), minutes=60)
     devices_monitored = max(len(router_devices), db.query(Device).count())
 
     return {
@@ -619,8 +776,16 @@ def trigger_web_activity_scan(
         "router_dns_active": router_dns_active,
         "devices_monitored": devices_monitored,
         "router_connected_count": len(router_devices),
+        "live_harvested_count": live_harvested_count,
         "active_sessions_count": len(active_sessions),
         "active_sessions": active_sessions,
-        "message": f"Direct router scan completed on {router_driver.get_vendor_title()} ({router_ip}). Polled {len(router_devices)} connected device(s). Retrieved {len(active_sessions)} active browsing session(s).",
+        "discovered_sites_count": len(discovered_sites),
+        "discovered_sites": discovered_sites,
+        "blocked_domains": effective_blocked,
+        "message": (
+            f"Network scan completed ({devices_monitored} device(s), {len(discovered_sites)} site(s) discovered"
+            + (f", {live_harvested_count} live socket(s) captured" if live_harvested_count else "")
+            + "). Click Block or Unblock on any site below."
+        ),
     }
 

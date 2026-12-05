@@ -109,6 +109,10 @@ export default function WebActivityPage({
   const [lastRefreshedAt, setLastRefreshedAt] = useState(new Date());
   const [clearingHistory, setClearingHistory] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [discoveredSites, setDiscoveredSites] = useState([]);
+  const [scanMeta, setScanMeta] = useState(null);
+  const [siteFilterStatus, setSiteFilterStatus] = useState("all"); // 'all' | 'allowed' | 'blocked'
+  const [siteSearch, setSiteSearch] = useState("");
   const [viewMode, setViewMode] = useState("grouped"); // 'grouped' | 'flat'
   const [hideNoise, setHideNoise] = useState(true);
   const [activeMinutes, setActiveMinutes] = useState(15);
@@ -127,6 +131,21 @@ export default function WebActivityPage({
     setTimeout(() => {
       setActionBanner((prev) => (prev?.text === text ? null : prev));
     }, 4000);
+  };
+
+  // Fetch deduplicated list of all sites browsed by devices in the network
+  const fetchDiscoveredSites = async () => {
+    try {
+      const res = await fetch(`${API_URL}/web-activity/discovered-sites?minutes=60`, {
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setDiscoveredSites(Array.isArray(data.sites) ? data.sites : []);
+      }
+    } catch (err) {
+      console.error("Error fetching discovered sites:", err);
+    }
   };
 
   // Fetch live DNS resolver & passive sniffer status
@@ -199,6 +218,7 @@ export default function WebActivityPage({
         fetchAnalytics(),
         fetchPolicy(),
         fetchDnsStatus(),
+        fetchDiscoveredSites(),
       ]);
       setLastRefreshedAt(new Date());
     } catch (err) {
@@ -241,16 +261,26 @@ export default function WebActivityPage({
         method: "POST",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
       });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.discovered_sites)) {
+          setDiscoveredSites(data.discovered_sites);
+        }
+        setScanMeta({
+          timestamp: data.timestamp,
+          devices_monitored: data.devices_monitored ?? 0,
+          discovered_sites_count: data.discovered_sites_count ?? (data.discovered_sites?.length || 0),
+          live_harvested_count: data.live_harvested_count ?? 0,
+        });
+        showBanner(data.message || "Network browsing scan completed.", "success");
+      }
       await Promise.all([
         fetchActiveSessions(activeMinutes),
         fetchAnalytics(),
         fetchDnsStatus(),
+        fetchDiscoveredSites(),
       ]);
       setLastRefreshedAt(new Date());
-      if (res.ok) {
-        const data = await res.json();
-        showBanner(data.message || "Network browsing scan completed.", "success");
-      }
     } catch (err) {
       console.error("Error triggering web activity scan:", err);
       showBanner("Scan failed. Check backend connectivity.", "error");
@@ -259,14 +289,10 @@ export default function WebActivityPage({
     }
   };
 
-  // Quick 1-click block or unblock a domain
+  // Quick 1-click block or unblock a domain (available to all connected users)
   const handleToggleBlockDomain = async (domain, currentlyBlocked) => {
     const clean = (domain || "").trim().toLowerCase();
     if (!clean) return;
-    if (!isAdmin) {
-      showBanner("Administrator privileges are required to block domains.", "error");
-      return;
-    }
     setBlockingDomain(clean);
     try {
       const endpoint = currentlyBlocked
@@ -288,17 +314,25 @@ export default function WebActivityPage({
               }
             : prev
         );
+        setDiscoveredSites((prev) =>
+          prev.map((s) =>
+            s.domain === clean || clean.endsWith(`.${s.domain}`)
+              ? { ...s, is_blocked: !currentlyBlocked, is_violation: !currentlyBlocked }
+              : s
+          )
+        );
         setQuickBlockInput("");
         showBanner(
           data.message ||
             (currentlyBlocked
-              ? `Unblocked ${clean} — removed from DNS, hosts file, and firewall blocklist.`
-              : `Blocked ${clean} — site is now unreachable (enforced via DNS, hosts file, and firewall sync).`),
+              ? `Unblocked ${clean} — removed from Firewall Engine, DNS, hosts file & connected agents.`
+              : `Blocked ${clean} — site is now unreachable (enforced via Firewall Engine, DNS, hosts file & connected agents).`),
           "success"
         );
         fetchDnsStatus();
         fetchActiveSessions();
         fetchAnalytics();
+        fetchDiscoveredSites();
       } else {
         showBanner(data.detail || "Failed to update domain block rule.", "error");
       }
@@ -362,10 +396,12 @@ export default function WebActivityPage({
         headers: getAuthHeaders(),
       });
       if (res.ok) {
+        setDiscoveredSites([]);
         await loadAll();
         showBanner("Historical web activity logs cleared.", "success");
       } else {
-        showBanner("Failed to clear logs. Ensure you have administrator permissions.", "error");
+        const errData = await res.json().catch(() => ({}));
+        showBanner(errData.detail || "Failed to clear logs. Please ensure you are signed in.", "error");
       }
     } catch (err) {
       showBanner(`Error clearing history: ${err.message}`, "error");
@@ -722,6 +758,273 @@ export default function WebActivityPage({
           </button>
         </div>
       )}
+
+      {/* NETWORK SCAN DISCOVERED SITES PANEL (1-CLICK BLOCK / UNBLOCK) */}
+      <div
+        className="panel"
+        style={{
+          marginBottom: "18px",
+          padding: "16px 18px",
+          border: "1px solid #cbd5e1",
+          borderLeft: "4px solid #0284c7",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "10px",
+            marginBottom: "12px",
+          }}
+        >
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+              <Globe size={17} color="#0284c7" />
+              <h3 style={{ margin: 0, fontSize: "15px", fontWeight: 700, color: "#0f172a" }}>
+                Sites Browsed by Network Devices ({discoveredSites.length})
+              </h3>
+              {scanMeta && (
+                <span
+                  style={{
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: "999px",
+                    background: "#e0f2fe",
+                    color: "#0369a1",
+                  }}
+                >
+                  Last Scan: {scanMeta.devices_monitored} device(s) · {scanMeta.discovered_sites_count} site(s)
+                </span>
+              )}
+            </div>
+            <div style={{ fontSize: "12px", color: "#64748b", marginTop: "3px" }}>
+              Click <strong>Scan Network</strong> to harvest active sites across all devices, then click{" "}
+              <strong>Block</strong> or <strong>Unblock</strong> on any site — synced instantly with the Firewall Console &amp; connected agents.
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            {[
+              ["all", `All (${discoveredSites.length})`],
+              ["allowed", `Allowed (${discoveredSites.filter((s) => !s.is_blocked).length})`],
+              ["blocked", `Blocked (${discoveredSites.filter((s) => s.is_blocked).length})`],
+            ].map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => setSiteFilterStatus(val)}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: "999px",
+                  fontSize: "11.5px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  border: siteFilterStatus === val ? "1px solid #0284c7" : "1px solid #cbd5e1",
+                  background: siteFilterStatus === val ? "#0284c7" : "#ffffff",
+                  color: siteFilterStatus === val ? "#ffffff" : "#475569",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+
+            <div style={{ position: "relative" }}>
+              <Search
+                size={13}
+                style={{ position: "absolute", left: "9px", top: "50%", transform: "translateY(-50%)", color: "#94a3b8" }}
+              />
+              <input
+                type="text"
+                value={siteSearch}
+                onChange={(e) => setSiteSearch(e.target.value)}
+                placeholder="Filter sites or device..."
+                style={{
+                  padding: "5px 10px 5px 28px",
+                  borderRadius: "8px",
+                  border: "1px solid #cbd5e1",
+                  fontSize: "12px",
+                  width: "180px",
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {(() => {
+          const visibleSites = discoveredSites.filter((site) => {
+            if (siteFilterStatus === "blocked" && !site.is_blocked) return false;
+            if (siteFilterStatus === "allowed" && site.is_blocked) return false;
+            if (siteSearch.trim()) {
+              const q = siteSearch.trim().toLowerCase();
+              const devMatch = (site.devices || []).some(
+                (d) =>
+                  (d.hostname || "").toLowerCase().includes(q) ||
+                  (d.ip_address || "").toLowerCase().includes(q)
+              );
+              return (
+                (site.domain || "").toLowerCase().includes(q) ||
+                (site.category || "").toLowerCase().includes(q) ||
+                devMatch
+              );
+            }
+            return true;
+          });
+
+          if (visibleSites.length === 0) {
+            return (
+              <div
+                style={{
+                  padding: "20px",
+                  textAlign: "center",
+                  color: "#64748b",
+                  fontSize: "13px",
+                  background: "#f8fafc",
+                  borderRadius: "8px",
+                  border: "1px dashed #cbd5e1",
+                }}
+              >
+                No sites match this filter yet. Click <strong>Scan Network</strong> above to harvest active browsing across devices.
+              </div>
+            );
+          }
+
+          return (
+            <div style={{ overflowX: "auto", maxHeight: "340px", overflowY: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12.5px" }}>
+                <thead>
+                  <tr
+                    style={{
+                      borderBottom: "2px solid #e2e8f0",
+                      textAlign: "left",
+                      color: "#64748b",
+                      fontSize: "11px",
+                      textTransform: "uppercase",
+                    }}
+                  >
+                    <th style={{ padding: "8px" }}>Website / Domain</th>
+                    <th style={{ padding: "8px" }}>Category</th>
+                    <th style={{ padding: "8px" }}>Browsed By Devices</th>
+                    <th style={{ padding: "8px" }}>Hits</th>
+                    <th style={{ padding: "8px" }}>Status</th>
+                    <th style={{ padding: "8px", textAlign: "right" }}>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleSites.map((site) => {
+                    const isBusy = blockingDomain === site.domain;
+                    const isBlocked = Boolean(site.is_blocked || domainMatchesList(site.domain, customBlockedList));
+                    return (
+                      <tr key={site.domain} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                        <td style={{ padding: "9px 8px", fontWeight: 700, color: "#0f172a", fontFamily: "monospace" }}>
+                          {site.domain}
+                          {site.protocols?.length > 0 && (
+                            <div style={{ fontSize: "10.5px", fontWeight: 500, color: "#94a3b8", fontFamily: "sans-serif" }}>
+                              {site.protocols.join(" · ")}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ padding: "9px 8px" }}>
+                          <span
+                            style={{
+                              padding: "2px 8px",
+                              borderRadius: "999px",
+                              fontSize: "11px",
+                              fontWeight: 600,
+                              background: "#f1f5f9",
+                              color: "#334155",
+                              textTransform: "capitalize",
+                            }}
+                          >
+                            {(site.category || "general").replace("_", " ")}
+                          </span>
+                        </td>
+                        <td style={{ padding: "9px 8px" }}>
+                          {site.devices && site.devices.length > 0 ? (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: "4px" }}>
+                              {site.devices.slice(0, 4).map((d) => (
+                                <span
+                                  key={`${site.domain}-${d.ip_address}`}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: "4px",
+                                    padding: "2px 7px",
+                                    borderRadius: "6px",
+                                    fontSize: "11px",
+                                    background: "#f0f9ff",
+                                    color: "#0369a1",
+                                    border: "1px solid #bae6fd",
+                                  }}
+                                >
+                                  <Laptop size={11} />
+                                  {d.hostname && d.hostname !== d.ip_address
+                                    ? `${d.hostname} (${d.ip_address})`
+                                    : d.ip_address}
+                                </span>
+                              ))}
+                              {site.devices.length > 4 && (
+                                <span style={{ fontSize: "11px", color: "#64748b" }}>
+                                  +{site.devices.length - 4} more
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span style={{ fontSize: "11.5px", color: "#94a3b8" }}>Firewall Policy</span>
+                          )}
+                        </td>
+                        <td style={{ padding: "9px 8px", fontFamily: "monospace", fontWeight: 700, color: "#334155" }}>
+                          {site.hit_count || 0}
+                        </td>
+                        <td style={{ padding: "9px 8px" }}>
+                          <span
+                            style={{
+                              padding: "3px 8px",
+                              borderRadius: "999px",
+                              fontSize: "11px",
+                              fontWeight: 700,
+                              background: isBlocked ? "#fee2e2" : "#dcfce7",
+                              color: isBlocked ? "#991b1b" : "#166534",
+                            }}
+                          >
+                            {isBlocked ? "BLOCKED" : "ALLOWED"}
+                          </span>
+                        </td>
+                        <td style={{ padding: "9px 8px", textAlign: "right" }}>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => handleToggleBlockDomain(site.domain, isBlocked)}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "5px",
+                              padding: "5px 12px",
+                              borderRadius: "7px",
+                              border: "none",
+                              fontSize: "12px",
+                              fontWeight: 700,
+                              cursor: isBusy ? "wait" : "pointer",
+                              background: isBlocked ? "#059669" : "#dc2626",
+                              color: "#ffffff",
+                              opacity: isBusy ? 0.65 : 1,
+                            }}
+                          >
+                            {isBlocked ? <Unlock size={13} /> : <Ban size={13} />}
+                            {isBusy ? "Updating..." : isBlocked ? "Unblock" : "Block"}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          );
+        })()}
+      </div>
 
       {/* Zero-Agent Network Monitoring Status & Quick Block Bar */}
       <div

@@ -1043,8 +1043,144 @@ def login_for_token(server_url, username, password):
         return None
 
 
-def _apply_host_enforcement(server_url, res_body, net_info):
-    """Apply router-agnostic OS host firewall quarantine/restore for THIS endpoint when instructed."""
+def _send_firewall_ack(server_url, token, agent_id, net_info, fw_result):
+    """Report firewall rule sync status back to NETOPS so the Firewall Console shows live sync."""
+    if not server_url or not isinstance(fw_result, dict):
+        return
+    try:
+        endpoint = f"{server_url.rstrip('/')}/firewall/agent-ack"
+        primary_ip = None
+        for iface in (net_info or {}).get("interfaces", []):
+            if iface.get("ip"):
+                primary_ip = iface.get("ip")
+                break
+        payload = {
+            "agent_id": agent_id or (socket.gethostname() or platform.node()),
+            "hostname": socket.gethostname() or platform.node(),
+            "ip_address": primary_ip,
+            "os_name": f"{platform.system()} {platform.release()}",
+            "rules_version": fw_result.get("version") or "",
+            "applied_count": int(fw_result.get("applied_count") or 0),
+            "status": fw_result.get("status") or "enforced",
+            "error": fw_result.get("error"),
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "NETOPS-Agent/3.0",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8):
+            pass
+    except Exception:
+        pass
+
+
+_last_web_activity_sync_ts = 0.0
+
+
+def _collect_local_browsed_domains(max_ips=20):
+    """Harvest domains actively browsed by this machine via OS DNS cache (Windows) or active sockets (Linux/macOS)."""
+    domains = set()
+    os_type = platform.system()
+    try:
+        if os_type == "Windows":
+            res = subprocess.run(["ipconfig", "/displaydns"], capture_output=True, text=True, check=False, timeout=4)
+            for line in res.stdout.splitlines():
+                if "Record Name" in line and ":" in line:
+                    dom = line.split(":", 1)[1].strip().lower().rstrip(".")
+                    if dom and "." in dom and not dom.endswith(".local") and not dom.endswith(".arpa"):
+                        domains.add(dom)
+        elif os_type == "Linux":
+            res = subprocess.run(["ss", "-tnH", "state", "established"], capture_output=True, text=True, check=False, timeout=3)
+            remote_ips = set()
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                peer = parts[3]
+                if ":" not in peer:
+                    continue
+                ip_part, port_part = peer.rsplit(":", 1)
+                ip_part = ip_part.strip("[]").replace("::ffff:", "")
+                if port_part in ("80", "443", "8080", "8443"):
+                    try:
+                        addr = ipaddress.ip_address(ip_part)
+                        if not (addr.is_private or addr.is_loopback or addr.is_link_local):
+                            remote_ips.add(ip_part)
+                    except ValueError:
+                        pass
+            old_to = socket.getdefaulttimeout()
+            socket.setdefaulttimeout(0.7)
+            try:
+                for rip in list(remote_ips)[:max_ips]:
+                    try:
+                        host, _, _ = socket.gethostbyaddr(rip)
+                        host = host.strip().lower().rstrip(".")
+                        if host and "." in host and not host.endswith(".arpa"):
+                            domains.add(host)
+                    except Exception:
+                        pass
+            finally:
+                socket.setdefaulttimeout(old_to)
+    except Exception:
+        pass
+    return sorted(domains)[:60]
+
+
+def _report_local_web_activity(server_url, token, net_info):
+    """Periodically post actively browsed domains from this endpoint to /web-activity/agent-sync."""
+    global _last_web_activity_sync_ts
+    now = time.time()
+    if now - _last_web_activity_sync_ts < 30.0:
+        return
+    _last_web_activity_sync_ts = now
+
+    domains = _collect_local_browsed_domains()
+    if not domains:
+        return
+    primary_ip = None
+    for iface in (net_info or {}).get("interfaces", []):
+        if iface.get("ip"):
+            primary_ip = iface.get("ip")
+            break
+    if not primary_ip:
+        return
+
+    try:
+        endpoint = f"{server_url.rstrip('/')}/web-activity/agent-sync"
+        payload = {
+            "ip_address": primary_ip,
+            "hostname": socket.gethostname() or platform.node(),
+            "domains": domains,
+            "blocked_domains": [],
+        }
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "NETOPS-Agent/3.0",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8):
+            pass
+    except Exception:
+        pass
+
+
+def _apply_host_enforcement(server_url, res_body, net_info, token=None, agent_id=None):
+    """Apply router-agnostic OS host firewall quarantine/restore + unified firewall rules for THIS endpoint."""
     if host_firewall is None or not isinstance(res_body, dict):
         return
     q_devs = res_body.get("quarantined_devices", [])
@@ -1068,6 +1204,21 @@ def _apply_host_enforcement(server_url, res_body, net_info):
         if host_firewall.is_host_quarantined():
             print("[🔓 HOST RESTORE] This machine was allowed in NETOPS. Releasing OS host firewall...")
             host_firewall.release_host()
+
+    # Apply unified firewall rules (domains, IPs/CIDRs, ports/protocols)
+    fw_bundle = res_body.get("firewall_rules")
+    if isinstance(fw_bundle, dict) and hasattr(host_firewall, "apply_firewall_rules"):
+        fw_res = host_firewall.apply_firewall_rules(fw_bundle, server_url=server_url)
+        if fw_res.get("status") in ("enforced", "degraded", "error"):
+            print(
+                f"[🛡️ FIREWALL SYNC] Applied rules v{fw_res.get('version', '')}: "
+                f"{fw_res.get('domains_count', 0)} domains, {fw_res.get('network_rules_applied', 0)} IP/port rules "
+                f"({fw_res.get('status')})"
+            )
+            _send_firewall_ack(server_url, token, agent_id, net_info, fw_res)
+
+    # Periodically report actively browsed sites from this machine to Web Activity Monitor
+    _report_local_web_activity(server_url, token, net_info)
 
 
 def send_heartbeat(server_url, token, agent_id, net_info, network_name="Remote Network"):
@@ -1100,7 +1251,7 @@ def send_heartbeat(server_url, token, agent_id, net_info, network_name="Remote N
     try:
         with urllib.request.urlopen(req, timeout=12) as resp:
             res_body = json.loads(resp.read().decode())
-            _apply_host_enforcement(server_url, res_body, net_info)
+            _apply_host_enforcement(server_url, res_body, net_info, token=token, agent_id=agent_id)
             return res_body
     except Exception as exc:
         print(f"[!] Heartbeat note: {exc}")
@@ -1157,7 +1308,7 @@ def sync_to_netops(
                 f"{res_body.get('network', network)} ({res_body.get('network_name', network_name)})"
             )
             if net_info:
-                _apply_host_enforcement(server_url, res_body, net_info)
+                _apply_host_enforcement(server_url, res_body, net_info, token=token, agent_id=agent_id)
             return res_body
     except urllib.error.HTTPError as e:
         print(f"[!] Server returned error: HTTP {e.code} - {e.read().decode()}")

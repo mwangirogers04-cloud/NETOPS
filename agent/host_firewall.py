@@ -284,3 +284,256 @@ def is_host_quarantined() -> bool:
         return ok
     return _cached_quarantine_state
 
+
+# ==============================================================================
+# UNIFIED FIREWALL RULE ENGINE (DOMAINS, IPs/CIDRs, PORTS/PROTOCOLS)
+# ==============================================================================
+
+FW_RULES_CHAIN = "NETOPS_FW_RULES"
+FW_WIN_PREFIX = "NETOPS_FW_RULE"
+FW_HOSTS_START = "# >>> NETOPS-FW-RULES START"
+FW_HOSTS_END = "# <<< NETOPS-FW-RULES END"
+
+_last_applied_rules_version: str | None = None
+
+
+def _get_hosts_path() -> str:
+    if platform.system() == "Windows":
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+        return os.path.join(sys_root, "System32", "drivers", "etc", "hosts")
+    return "/etc/hosts"
+
+
+def _expand_agent_domains(domains: list[str]) -> list[str]:
+    expanded: set[str] = set()
+    for raw in domains or []:
+        d = str(raw or "").strip().lower().strip(".")
+        if not d or "." not in d or d in ("localhost", "netops.co.ke", "api.netops.co.ke"):
+            continue
+        expanded.add(d)
+        apex = d[4:] if d.startswith("www.") and len(d) > 4 else d
+        expanded.add(apex)
+        expanded.add(f"www.{apex}")
+        expanded.add(f"m.{apex}")
+    return sorted(expanded)
+
+
+def _sync_agent_hosts_file(domains: list[str]) -> tuple[bool, str]:
+    """Write blocked domains into the OS hosts file between NETOPS-FW-RULES markers."""
+    hosts_path = _get_hosts_path()
+    try:
+        existing = ""
+        if os.path.exists(hosts_path):
+            with open(hosts_path, "r", encoding="utf-8", errors="ignore") as f:
+                existing = f.read()
+
+        out_lines: list[str] = []
+        inside = False
+        for line in existing.splitlines():
+            s = line.strip()
+            if s == FW_HOSTS_START:
+                inside = True
+                continue
+            if s == FW_HOSTS_END:
+                inside = False
+                continue
+            if not inside:
+                out_lines.append(line)
+
+        while out_lines and out_lines[-1].strip() == "":
+            out_lines.pop()
+
+        expanded = _expand_agent_domains(domains)
+        if expanded:
+            out_lines.append("")
+            out_lines.append(FW_HOSTS_START)
+            for dom in expanded:
+                out_lines.append(f"0.0.0.0 {dom}")
+                out_lines.append(f":: {dom}")
+            out_lines.append(FW_HOSTS_END)
+
+        new_text = "\n".join(out_lines) + "\n"
+        if new_text == existing:
+            return True, "unchanged"
+
+        with open(hosts_path, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        return True, f"updated ({len(expanded)} entries)"
+    except PermissionError:
+        return False, f"permission denied writing {hosts_path}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _flush_os_dns_cache() -> None:
+    os_type = platform.system()
+    if os_type == "Windows":
+        _run_cmd(["ipconfig", "/flushdns"])
+    elif os_type == "Darwin":
+        _run_cmd(["dscacheutil", "-flushcache"])
+        _run_cmd(["killall", "-HUP", "mDNSResponder"])
+    else:
+        _run_cmd(["resolvectl", "flush-caches"])
+
+
+def _apply_linux_fw_rules(rules: list[dict], server_ips: list[str]) -> tuple[int, str | None]:
+    """Apply IP/CIDR and Port/Protocol rules into Linux iptables NETOPS_FW_RULES chain."""
+    _run_cmd([IPTABLES_BIN, "-N", FW_RULES_CHAIN])
+    ok_flush, err_flush = _run_cmd([IPTABLES_BIN, "-F", FW_RULES_CHAIN])
+    if not ok_flush:
+        return 0, f"iptables flush failed: {err_flush}"
+
+    for parent in ("OUTPUT", "INPUT"):
+        chk, _ = _run_cmd([IPTABLES_BIN, "-C", parent, "-j", FW_RULES_CHAIN])
+        if not chk:
+            _run_cmd([IPTABLES_BIN, "-I", parent, "1", "-j", FW_RULES_CHAIN])
+
+    # Safety: never block loopback or the NETOPS management server
+    _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-i", "lo", "-j", "RETURN"])
+    _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-o", "lo", "-j", "RETURN"])
+    for s_ip in server_ips:
+        _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-d", s_ip, "-j", "RETURN"])
+        _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-s", s_ip, "-j", "RETURN"])
+
+    applied = 0
+    for rule in rules:
+        rtype = rule.get("rule_type")
+        target = str(rule.get("target") or "").strip()
+        proto = str(rule.get("protocol") or "any").lower()
+        direction = str(rule.get("direction") or "both").lower()
+        action = str(rule.get("action") or "block").lower()
+        if not target:
+            continue
+
+        if rtype == "ip":
+            if ":" in target:
+                continue  # IPv4 chain
+            protos = ["tcp", "udp"] if proto == "any" else [proto]
+            for p in protos:
+                jump = "ACCEPT" if action == "allow" else ("REJECT" if p == "tcp" else "DROP")
+                extra = ["--reject-with", "tcp-reset"] if jump == "REJECT" else []
+                if direction in ("outbound", "both"):
+                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "-d", target, "-j", jump] + extra)
+                    if ok:
+                        applied += 1
+                if direction in ("inbound", "both"):
+                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "-s", target, "-j", jump] + extra)
+                    if ok:
+                        applied += 1
+
+        elif rtype == "port":
+            port_arg = target.replace("-", ":")
+            protos = ["tcp", "udp"] if proto == "any" else [proto]
+            for p in protos:
+                if p not in ("tcp", "udp"):
+                    continue
+                jump = "ACCEPT" if action == "allow" else ("REJECT" if p == "tcp" else "DROP")
+                extra = ["--reject-with", "tcp-reset"] if jump == "REJECT" else []
+                if direction in ("outbound", "both"):
+                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "--dport", port_arg, "-j", jump] + extra)
+                    if ok:
+                        applied += 1
+                if direction in ("inbound", "both"):
+                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "--sport", port_arg, "-j", jump] + extra)
+                    if ok:
+                        applied += 1
+
+    return applied, None
+
+
+def _apply_windows_fw_rules(rules: list[dict]) -> tuple[int, str | None]:
+    """Apply IP/CIDR and Port/Protocol rules into Windows Firewall via netsh advfirewall."""
+    # Clean previously managed NETOPS_FW_RULE entries
+    _run_cmd(["powershell", "-NoProfile", "-Command",
+              f"Get-NetFirewallRule -DisplayName '{FW_WIN_PREFIX}_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"])
+
+    applied = 0
+    for idx, rule in enumerate(rules):
+        rtype = rule.get("rule_type")
+        target = str(rule.get("target") or "").strip()
+        proto = str(rule.get("protocol") or "any").upper()
+        direction = str(rule.get("direction") or "both").lower()
+        action = "allow" if str(rule.get("action") or "block").lower() == "allow" else "block"
+        if not target:
+            continue
+
+        dirs = ["out", "in"] if direction == "both" else (["out"] if direction == "outbound" else ["in"])
+        for d in dirs:
+            rname = f"{FW_WIN_PREFIX}_{rule.get('id', idx)}_{d}"
+            if rtype == "ip":
+                ok, _ = _run_cmd([
+                    "netsh", "advfirewall", "firewall", "add", "rule",
+                    f"name={rname}", f"dir={d}", f"action={action}",
+                    f"remoteip={target}",
+                ])
+                if ok:
+                    applied += 1
+            elif rtype == "port":
+                protos = ["TCP", "UDP"] if proto == "ANY" else [proto]
+                for p in protos:
+                    port_flag = f"remoteport={target}" if d == "out" else f"localport={target}"
+                    ok, _ = _run_cmd([
+                        "netsh", "advfirewall", "firewall", "add", "rule",
+                        f"name={rname}_{p}", f"dir={d}", f"action={action}",
+                        f"protocol={p}", port_flag,
+                    ])
+                    if ok:
+                        applied += 1
+    return applied, None
+
+
+def apply_firewall_rules(rule_bundle: dict, server_url: str | None = None, force: bool = False) -> dict:
+    """
+    Synchronize the compiled NETOPS firewall rule bundle (domains, IPs/CIDRs, ports)
+    to this endpoint's native OS firewall and hosts file.
+    Skips redundant work if the bundle version has not changed.
+    """
+    global _last_applied_rules_version
+    if not isinstance(rule_bundle, dict):
+        return {"status": "skipped", "reason": "invalid bundle"}
+
+    version = str(rule_bundle.get("version") or "")
+    if not force and version and version == _last_applied_rules_version:
+        return {
+            "status": "unchanged",
+            "version": version,
+            "applied_count": 0,
+        }
+
+    block_domains = rule_bundle.get("block_domains") or []
+    rules = rule_bundle.get("rules") or []
+    os_type = platform.system()
+    server_ips = _resolve_server_ips(server_url)
+
+    errors: list[str] = []
+    hosts_ok, hosts_msg = _sync_agent_hosts_file(block_domains)
+    if not hosts_ok:
+        errors.append(hosts_msg)
+    else:
+        _flush_os_dns_cache()
+
+    if os_type == "Windows":
+        net_applied, net_err = _apply_windows_fw_rules(rules)
+    else:
+        net_applied, net_err = _apply_linux_fw_rules(rules, server_ips)
+
+    if net_err:
+        errors.append(net_err)
+
+    total_applied = len(block_domains) + net_applied
+    status_val = "enforced" if not errors else ("degraded" if (hosts_ok or net_applied > 0) else "error")
+
+    if version and status_val in ("enforced", "degraded"):
+        _last_applied_rules_version = version
+
+    return {
+        "status": status_val,
+        "version": version,
+        "os": os_type,
+        "domains_count": len(block_domains),
+        "network_rules_applied": net_applied,
+        "applied_count": total_applied,
+        "error": "; ".join(errors) if errors else None,
+    }
+
+
