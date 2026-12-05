@@ -155,10 +155,9 @@ def build_hosts_content(existing_text: str, domains: Iterable[str]) -> str:
     if expanded:
         out.append("")
         out.append(MARKER_START)
-        # Signal browsers (Firefox/Chrome) to disable DNS-over-HTTPS bypass while blocks are active
-        for doh_canary in ("use-application-dns.net", "mozilla.cloudflare-dns.com"):
-            out.append(f"0.0.0.0 {doh_canary}")
-            out.append(f":: {doh_canary}")
+        # Signal Firefox to gracefully disable DNS-over-HTTPS bypass while blocks are active
+        out.append("0.0.0.0 use-application-dns.net")
+        out.append(":: use-application-dns.net")
         for dom in expanded:
             out.append(f"0.0.0.0 {dom}")
             out.append(f":: {dom}")
