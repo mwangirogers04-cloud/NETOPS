@@ -241,6 +241,7 @@ COMPANION_DOMAIN_FAMILIES: tuple[set[str], ...] = (
     {"x.com", "twitter.com", "twimg.com"},
     {"discord.com", "discordapp.com", "discord.gg", "discordapp.net"},
     {"telegram.org", "t.me"},
+    {"flashscore.com", "flashscore.co.ke", "flashscore.ninja", "flashscore.mobi"},
 )
 
 
