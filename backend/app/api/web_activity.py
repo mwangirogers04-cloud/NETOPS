@@ -98,11 +98,20 @@ class ManualLogRequest(BaseModel):
 @router.get("/active-sessions")
 def get_active_sessions(
     minutes: int = Query(5, ge=1, le=60),
+    network: str | None = Query(None, description="Optional target CIDR filter"),
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_current_user),
 ):
     """Retrieve currently connected devices and domains active within the last N minutes."""
-    return get_active_web_sessions(db, minutes=minutes)
+    owner_id = current_user.id if current_user else None
+    include_all = bool(not current_user or getattr(current_user, "role", None) in ("admin", "super_admin"))
+    return get_active_web_sessions(
+        db,
+        minutes=minutes,
+        owner_id=owner_id,
+        include_all_owners=include_all,
+        network=network,
+    )
 
 
 @router.get("/logs", response_model=list[WebActivityLogResponse])
@@ -1062,7 +1071,15 @@ def trigger_web_activity_scan(
         logger.debug(f"[SCAN] Live socket harvest note: {exc}")
 
     # 3. Retrieve all active and connected devices + aggregated discovered sites for blocking/unblocking
-    active_sessions = get_active_web_sessions(db, minutes=30, include_idle_devices=True)
+    owner_id = current_user.id if current_user else None
+    include_all = bool(not current_user or getattr(current_user, "role", None) in ("admin", "super_admin"))
+    active_sessions = get_active_web_sessions(
+        db,
+        minutes=30,
+        include_idle_devices=True,
+        owner_id=owner_id,
+        include_all_owners=include_all,
+    )
     effective_blocked = get_effective_blocked_domains(db)
     discovered_sites = build_discovered_sites_summary(db, set(effective_blocked), minutes=60)
     devices_monitored = max(len(router_devices), db.query(Device).count())

@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import os
 import re
@@ -691,11 +692,95 @@ def get_web_activity_analytics(db: Session, hours: int = 24) -> dict:
     }
 
 
-def get_active_web_sessions(db: Session, minutes: int = 5, include_idle_devices: bool = True) -> list[dict]:
+def _get_active_network_cidrs(
+    owner_id: int | None = None,
+    include_all_owners: bool = True,
+    explicit_network: str | None = None,
+) -> list[ipaddress.IPv4Network]:
+    """Return the private IPv4 subnet(s) currently active on this host or connected remote agent(s)."""
+    cidrs: list[ipaddress.IPv4Network] = []
+    seen: set[str] = set()
+
+    def _add(cidr_str: str | None) -> None:
+        if not cidr_str or "/" not in str(cidr_str):
+            return
+        try:
+            net = ipaddress.ip_network(str(cidr_str).strip(), strict=False)
+            if net.version == 4 and net.is_private and str(net) not in seen:
+                seen.add(str(net))
+                cidrs.append(net)
+        except Exception:
+            pass
+
+    if explicit_network:
+        _add(explicit_network)
+        if cidrs:
+            return cidrs
+
+    # 1. Active remote agents (important in cloud mode or multi-site setups)
+    try:
+        from .agent_registry import get_online_agents
+        for agent in get_online_agents(owner_id=owner_id, include_all_owners=include_all_owners):
+            _add(agent.get("default_network"))
+            for iface in agent.get("interfaces", []):
+                if not iface.get("is_virtual"):
+                    _add(iface.get("network"))
+    except Exception:
+        pass
+
+    # 2. Local physical LAN/WLAN interfaces when running on an on-prem host
+    if not _is_cloud_host() and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from .discovery import detect_local_subnets, has_local_physical_interface
+            if has_local_physical_interface():
+                subnets_info = detect_local_subnets()
+                for iface in subnets_info.get("interfaces", []):
+                    if not iface.get("is_virtual"):
+                        _add(iface.get("network"))
+                if not cidrs:
+                    _add(subnets_info.get("default_network"))
+        except Exception:
+            pass
+
+    return cidrs
+
+
+def _is_ip_in_cidrs(ip_str: str | None, cidrs: list[ipaddress.IPv4Network]) -> bool:
+    if not ip_str or not cidrs:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+        return addr.version == 4 and any(addr in net for net in cidrs)
+    except Exception:
+        return False
+
+
+def _is_recently_seen(last_seen: datetime | None, max_age_seconds: int) -> bool:
+    """Return True if a device's last_seen timestamp is within max_age_seconds (handles UTC or local naive timestamps)."""
+    if last_seen is None:
+        return False
+    now_utc = datetime.now(timezone.utc)
+    if last_seen.tzinfo is not None:
+        age = (now_utc - last_seen.astimezone(timezone.utc)).total_seconds()
+        return age <= max_age_seconds
+    # Naive timestamps in SQLite/Postgres may be UTC or local wall-clock; accept if fresh under either
+    age_utc = abs((now_utc.replace(tzinfo=None) - last_seen).total_seconds())
+    age_local = abs((datetime.now() - last_seen).total_seconds())
+    return min(age_utc, age_local) <= max_age_seconds
+
+
+def get_active_web_sessions(
+    db: Session,
+    minutes: int = 5,
+    include_idle_devices: bool = True,
+    owner_id: int | None = None,
+    include_all_owners: bool = True,
+    network: str | None = None,
+) -> list[dict]:
     """
     Returns devices and domains actively communicating within the last `minutes`.
-    Also includes currently online network devices (even if idle) so no connected
-    computer is omitted from the scan.
+    Also includes currently online devices on the *active* network subnet(s)
+    (excluding stale devices from previous networks seen hours/days ago).
     """
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=minutes)
     q = (
@@ -745,27 +830,45 @@ def get_active_web_sessions(db: Session, minutes: int = 5, include_idle_devices:
                 sessions[key]["action"] = "blocked"
                 sessions[key]["is_violation"] = True
 
-    # Include all online / reachable network devices so no online machine is omitted
+    # Include currently online devices belonging to the active network subnet(s) and recently seen
     if include_idle_devices:
+        active_cidrs = _get_active_network_cidrs(
+            owner_id=owner_id,
+            include_all_owners=include_all_owners,
+            explicit_network=network,
+        )
+        freshness_seconds = max(minutes, 15) * 60
         device_ips_in_sessions = {s["ip_address"] for s in sessions.values()}
-        online_devices = db.scalars(select(Device).where(Device.status == "online")).all()
+
+        dev_query = select(Device).where(Device.status == "online")
+        if not include_all_owners and owner_id is not None:
+            dev_query = dev_query.where(Device.owner_id == owner_id)
+
+        online_devices = db.scalars(dev_query).all()
         for dev in online_devices:
-            if dev.ip_address and dev.ip_address not in device_ips_in_sessions:
-                sessions[(dev.ip_address, "__idle__")] = {
-                    "id": None,
-                    "device_id": dev.id,
-                    "ip_address": dev.ip_address,
-                    "mac_address": dev.mac_address,
-                    "hostname": dev.hostname or dev.ip_address,
-                    "domain": None,
-                    "category": "general",
-                    "protocol": "NETWORK",
-                    "is_violation": False,
-                    "action": "monitored",
-                    "hit_count": 0,
-                    "last_seen": dev.last_seen.isoformat() if dev.last_seen else None,
-                    "seconds_ago": 9999,
-                    "status": "online_idle",
-                }
+            if not dev.ip_address or dev.ip_address in device_ips_in_sessions:
+                continue
+            # Exclude stale devices from old networks that haven't been seen recently
+            if not _is_recently_seen(dev.last_seen, freshness_seconds):
+                continue
+            # Exclude devices outside the currently active LAN/WLAN subnet(s)
+            if active_cidrs and not _is_ip_in_cidrs(dev.ip_address, active_cidrs):
+                continue
+            sessions[(dev.ip_address, "__idle__")] = {
+                "id": None,
+                "device_id": dev.id,
+                "ip_address": dev.ip_address,
+                "mac_address": dev.mac_address,
+                "hostname": dev.hostname or dev.ip_address,
+                "domain": None,
+                "category": "general",
+                "protocol": "NETWORK",
+                "is_violation": False,
+                "action": "monitored",
+                "hit_count": 0,
+                "last_seen": dev.last_seen.isoformat() if dev.last_seen else None,
+                "seconds_ago": 9999,
+                "status": "online_idle",
+            }
 
     return sorted(list(sessions.values()), key=lambda s: s["seconds_ago"])

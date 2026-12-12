@@ -277,3 +277,62 @@ def test_cloud_troubleshoot_relays_to_remote_agent(monkeypatch):
     finally:
         clear_agent_registry()
         app.dependency_overrides.clear()
+
+
+def test_active_web_sessions_excludes_stale_and_other_network_devices():
+    from datetime import datetime, timedelta, timezone
+    from backend.app.services.web_traffic_sniffer import get_active_web_sessions
+
+    clear_agent_registry()
+    _, SessionLocal = _make_test_client()
+    now = datetime.now(timezone.utc)
+    try:
+        with SessionLocal() as db:
+            # Current network, freshly seen -> MUST be included
+            db.add(
+                Device(
+                    hostname="CURRENT-PC",
+                    mac_address="AA:11:22:33:44:01",
+                    ip_address="192.168.0.105",
+                    status="online",
+                    last_seen=now - timedelta(minutes=2),
+                    network_name="Home Network",
+                )
+            )
+            # Other network (192.168.8.x), even if marked online recently -> MUST be excluded
+            db.add(
+                Device(
+                    hostname="HOST-192-168-8-7",
+                    mac_address="C8:4F:86:EF:6E:AC",
+                    ip_address="192.168.8.7",
+                    status="online",
+                    last_seen=now - timedelta(minutes=1),
+                    network_name="Old Network",
+                )
+            )
+            # Current network, stale (3 days ago) -> MUST be excluded
+            db.add(
+                Device(
+                    hostname="STALE-PC",
+                    mac_address="AA:11:22:33:44:03",
+                    ip_address="192.168.0.222",
+                    status="online",
+                    last_seen=now - timedelta(days=3),
+                    network_name="Home Network",
+                )
+            )
+            db.commit()
+
+            sessions = get_active_web_sessions(
+                db,
+                minutes=15,
+                include_idle_devices=True,
+                network="192.168.0.0/24",
+            )
+            ips = {s["ip_address"] for s in sessions}
+            assert "192.168.0.105" in ips
+            assert "192.168.8.7" not in ips
+            assert "192.168.0.222" not in ips
+    finally:
+        clear_agent_registry()
+        app.dependency_overrides.clear()
