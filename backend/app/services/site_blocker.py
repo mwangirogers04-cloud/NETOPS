@@ -178,6 +178,20 @@ def sync_hosts_file(domains: Iterable[str], hosts_path: Path | None = None) -> t
         path.write_text(updated, encoding="utf-8")
         return True, f"updated ({len(expand_blocked_domains(domains))} hostnames)"
     except PermissionError:
+        if platform.system().lower() != "windows" and shutil.which("sudo"):
+            try:
+                res = subprocess.run(
+                    ["sudo", "-n", "/usr/bin/tee", str(path)],
+                    input=updated,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if res.returncode == 0:
+                    return True, f"updated via sudo ({len(expand_blocked_domains(domains))} hostnames)"
+            except Exception:
+                pass
         return False, f"permission denied writing {path}"
     except Exception as exc:
         return False, f"hosts update error: {exc}"
