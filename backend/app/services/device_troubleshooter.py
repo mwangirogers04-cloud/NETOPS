@@ -666,3 +666,127 @@ def apply_diagnostic_fix(db: Session, device: Device, action: str, new_ip: str |
         "success": False,
         "message": f"Unsupported diagnostic fix action: {action}",
     }
+
+
+def build_device_diagnostics_from_probe(
+    db: Session,
+    device: Device,
+    probe: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Build a full DeviceTroubleshootResponse from live L2/L3/L4 probe results
+    collected by a remote connected netops_probe agent on the target device's LAN.
+    """
+    dev_ip = device.ip_address
+    dev_mac = (device.mac_address or "").upper()
+    recorded_iface = device.network_interface or "wlan0"
+    agent_host = probe.get("agent_hostname") or "Remote Agent"
+    detected_iface = probe.get("detected_interface") or recorded_iface
+
+    ping_ok = bool(probe.get("ping_reachable"))
+    arp_ok = bool(probe.get("arp_reachable"))
+    detected_ip = probe.get("detected_ip")
+    open_ports = probe.get("open_ports") or []
+    approval_status = getattr(device, "approval_status", "pending")
+    is_quarantined = (
+        getattr(device, "vlan_id", None) == 90
+        or approval_status in ("blocked", "quarantined", "rejected")
+    )
+
+    checks: list[dict[str, Any]] = [
+        {
+            "name": f"Layer 2 ARP / Neighbor Check (via {agent_host})",
+            "status": "pass" if arp_ok else "fail",
+            "details": probe.get("arp_detail") or ("Active ARP entry found" if arp_ok else "No ARP entry found"),
+            "data": {"interface": detected_iface, "detected_ip": detected_ip, "via_remote_agent": True},
+        },
+        {
+            "name": f"Layer 3 ICMP Ping (via {agent_host})",
+            "status": "pass" if ping_ok else "fail",
+            "details": probe.get("ping_detail") or ("ICMP reply received" if ping_ok else "No ICMP reply"),
+            "data": {"target_ip": detected_ip or dev_ip, "via_remote_agent": True},
+        },
+        {
+            "name": f"Layer 4 TCP Service Ports (via {agent_host})",
+            "status": "pass" if open_ports else "warn",
+            "details": (
+                f"Open ports detected: {', '.join(str(p.get('port')) for p in open_ports)}"
+                if open_ports
+                else "No common TCP service ports responded"
+            ),
+            "data": {"open_ports": open_ports, "via_remote_agent": True},
+        },
+        {
+            "name": "NETOPS Access Policy & Quarantine State",
+            "status": "warn" if is_quarantined else "pass",
+            "details": (
+                f"Device is currently restricted/quarantined (approval_status={approval_status}, VLAN={device.vlan_id})."
+                if is_quarantined
+                else f"Device access policy is permitted (approval_status={approval_status}, VLAN={device.vlan_id})."
+            ),
+            "data": {"approval_status": approval_status, "vlan_id": device.vlan_id},
+        },
+    ]
+
+    probable_causes: list[str] = []
+    recommendations: list[str] = []
+    can_auto_fix = False
+    suggested_fix_action = None
+
+    if detected_ip and dev_ip and detected_ip != dev_ip:
+        diagnosed_status = "ip_changed"
+        verdict = f"DHCP IP Address Drift Detected ({dev_ip} -> {detected_ip})"
+        summary = (
+            f"Remote agent '{agent_host}' found MAC {dev_mac} active at {detected_ip} instead of recorded IP {dev_ip}."
+        )
+        probable_causes.append("Router DHCP lease renewed with a new IP address.")
+        recommendations.append(f"Apply automated fix to update device IP from {dev_ip} to {detected_ip}.")
+        can_auto_fix = True
+        suggested_fix_action = f"Update IP to {detected_ip} and mark ONLINE"
+    elif ping_ok or open_ports:
+        diagnosed_status = "online_reachable"
+        verdict = "Device is Online and Reachable (Verified via Remote Agent)"
+        summary = (
+            f"Remote agent '{agent_host}' confirmed {device.hostname or dev_ip} is actively responding on the remote LAN."
+        )
+        can_auto_fix = device.status != "online"
+        suggested_fix_action = "Sync device status to ONLINE in inventory" if can_auto_fix else None
+    elif arp_ok:
+        diagnosed_status = "firewall_icmp_blocked"
+        verdict = "Device Online (Host Firewall Blocking ICMP Ping)"
+        summary = (
+            f"Remote agent '{agent_host}' saw Layer 2 ARP activity for {device.hostname or dev_ip}, "
+            f"but ICMP ping and common TCP ports did not respond."
+        )
+        probable_causes.append("Host firewall (e.g., Windows Defender Firewall) is dropping ICMP Echo packets.")
+        recommendations.append("Allow ICMP Echo Request on the host firewall or mark the device ONLINE.")
+        can_auto_fix = True
+        suggested_fix_action = "Mark device ONLINE in inventory"
+    else:
+        diagnosed_status = "offline_unreachable"
+        verdict = "Device Disconnected or Powered Off (Verified via Remote Agent)"
+        summary = (
+            f"Remote agent '{agent_host}' received no ARP, ICMP, or TCP responses from {dev_ip or dev_mac} on the remote LAN."
+        )
+        probable_causes.append("Machine is powered off, sleeping, or disconnected from Wi-Fi/Ethernet.")
+        recommendations.append("Verify power and network connection on the physical machine, then re-scan.")
+
+    return {
+        "device_id": device.id,
+        "hostname": device.hostname,
+        "mac_address": device.mac_address,
+        "ip_address": device.ip_address,
+        "network_interface": recorded_iface,
+        "recorded_status": device.status,
+        "diagnosed_status": diagnosed_status,
+        "verdict": verdict,
+        "summary": summary,
+        "checks": checks,
+        "probable_causes": probable_causes,
+        "recommendations": recommendations,
+        "detected_ip": detected_ip,
+        "detected_interface": detected_iface,
+        "can_auto_fix": can_auto_fix,
+        "suggested_fix_action": suggested_fix_action,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }

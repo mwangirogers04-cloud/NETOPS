@@ -1,0 +1,279 @@
+import threading
+import time
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from agent import netops_probe
+from backend.app.database import Base, get_db
+from backend.app.main import app
+from backend.app.models.device import Device
+from backend.app.models.endpoint_update import EndpointUpdate
+from backend.app.models.patch_job import PatchJob
+from backend.app.services.agent_registry import clear_agent_registry
+
+
+def _make_test_client():
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    return TestClient(app), TestingSessionLocal
+
+
+def test_host_firewall_script_and_launchers():
+    client, _ = _make_test_client()
+    try:
+        fw_resp = client.get("/discovery/host-firewall-script")
+        assert fw_resp.status_code == 200
+        assert "apply_firewall_rules" in fw_resp.text
+
+        win_resp = client.get("/discovery/launcher/windows?token=testtok&network_name=Branch")
+        assert win_resp.status_code == 200
+        assert "host-firewall-script" in win_resp.text
+        assert "host_firewall.py" in win_resp.text
+
+        nix_resp = client.get("/discovery/launcher/linux-mac?token=testtok&network_name=Branch")
+        assert nix_resp.status_code == 200
+        assert "host-firewall-script" in nix_resp.text
+        assert "host_firewall.py" in nix_resp.text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_web_activity_still_reports_when_host_firewall_missing(monkeypatch):
+    called = []
+    monkeypatch.setattr(netops_probe, "host_firewall", None)
+    monkeypatch.setattr(netops_probe, "_host_firewall_fetch_attempted", True)
+    monkeypatch.setattr(
+        netops_probe,
+        "_report_local_web_activity",
+        lambda server_url, token, net_info: called.append((server_url, token)),
+    )
+
+    netops_probe._apply_host_enforcement(
+        "https://api.netops.co.ke",
+        {"quarantined_devices": [], "allowed_devices": []},
+        {"interfaces": [{"ip": "192.168.50.10"}]},
+        token="tok",
+        agent_id="agent-1",
+    )
+    assert called == [("https://api.netops.co.ke", "tok")]
+
+
+def test_heartbeat_delivers_windows_and_linux_update_commands():
+    clear_agent_registry()
+    client, SessionLocal = _make_test_client()
+    try:
+        with SessionLocal() as db:
+            db.add(
+                PatchJob(
+                    hostname="REMOTE-WIN-PC",
+                    ip_address="192.168.88.25",
+                    mac_address="AA:BB:CC:DD:EE:01",
+                    operating_system="Windows 11",
+                    action="INSTALL_ALL_UPDATES",
+                    status="PENDING",
+                )
+            )
+            db.commit()
+
+        resp = client.post(
+            "/discovery/agent-heartbeat",
+            json={
+                "agent_id": "remote-win-1",
+                "hostname": "REMOTE-WIN-PC",
+                "os_name": "Windows 11",
+                "network": "192.168.88.0/24",
+                "network_name": "Remote Office",
+                "interface": "Wi-Fi",
+                "interfaces": [{"interface": "Wi-Fi", "ip": "192.168.88.25", "network": "192.168.88.0/24"}],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert "patch_scan_commands" in body
+        assert "troubleshoot_commands" in body
+        assert any(c["hostname"] == "REMOTE-WIN-PC" for c in body["update_commands"])
+    finally:
+        clear_agent_registry()
+        app.dependency_overrides.clear()
+
+
+def test_cloud_patch_scan_relays_to_remote_agent(monkeypatch):
+    clear_agent_registry()
+    monkeypatch.setenv("CLOUD_MODE", "true")
+    client, SessionLocal = _make_test_client()
+    try:
+        # 1. Register remote agent online via heartbeat
+        hb = client.post(
+            "/discovery/agent-heartbeat",
+            json={
+                "agent_id": "remote-agent-patch",
+                "hostname": "BRANCH-PC",
+                "os_name": "Linux",
+                "network": "192.168.77.0/24",
+                "network_name": "Branch Office",
+                "interface": "wlan0",
+                "interfaces": [{"interface": "wlan0", "ip": "192.168.77.10", "network": "192.168.77.0/24"}],
+            },
+        )
+        assert hb.status_code == 200
+
+        # 2. Background worker simulates remote probe polling heartbeat and posting patch scan result
+        def agent_worker():
+            for _ in range(30):
+                poll = client.post(
+                    "/discovery/agent-heartbeat",
+                    json={
+                        "agent_id": "remote-agent-patch",
+                        "hostname": "BRANCH-PC",
+                        "os_name": "Linux",
+                        "network": "192.168.77.0/24",
+                        "network_name": "Branch Office",
+                        "interface": "wlan0",
+                        "interfaces": [{"interface": "wlan0", "ip": "192.168.77.10", "network": "192.168.77.0/24"}],
+                    },
+                ).json()
+                cmds = poll.get("patch_scan_commands") or []
+                if cmds:
+                    req_id = cmds[0]["request_id"]
+                    client.post(
+                        "/endpoint-updates/agent-patch-scan-result",
+                        json={
+                            "request_id": req_id,
+                            "agent_id": "remote-agent-patch",
+                            "network": "192.168.77.0/24",
+                            "network_name": "Branch Office",
+                            "devices": [
+                                {
+                                    "hostname": "BRANCH-PC",
+                                    "ip_address": "192.168.77.10",
+                                    "mac_address": "AA:BB:CC:DD:EE:10",
+                                    "operating_system": "Linux",
+                                    "update_status": "updates_available",
+                                    "pending_updates": 4,
+                                    "assessment_method": "remote_agent_native",
+                                }
+                            ],
+                        },
+                    )
+                    return
+                time.sleep(0.05)
+
+        t = threading.Thread(target=agent_worker, daemon=True)
+        t.start()
+
+        scan_resp = client.post("/endpoint-updates/scan-lan", json={"network": "192.168.77.0/24", "network_name": "Branch Office"})
+        t.join(timeout=5)
+        assert scan_resp.status_code == 200
+        data = scan_resp.json()
+        assert data["via_remote_agent"] is True
+        assert data["machines_assessed"] == 1
+        assert data["updates_available_count"] == 1
+
+        with SessionLocal() as db:
+            rec = db.scalars(select(EndpointUpdate).where(EndpointUpdate.hostname == "BRANCH-PC")).first()
+            assert rec is not None
+            assert rec.update_status == "updates_available"
+            assert rec.pending_updates == 4
+    finally:
+        clear_agent_registry()
+        app.dependency_overrides.clear()
+
+
+def test_cloud_troubleshoot_relays_to_remote_agent(monkeypatch):
+    clear_agent_registry()
+    monkeypatch.setenv("CLOUD_MODE", "true")
+    client, SessionLocal = _make_test_client()
+    try:
+        with SessionLocal() as db:
+            dev = Device(
+                hostname="REMOTE-LAPTOP",
+                mac_address="11:22:33:44:55:66",
+                ip_address="192.168.99.40",
+                status="offline",
+                approval_status="approved",
+                vlan_id=10,
+                network_name="Remote Branch",
+            )
+            db.add(dev)
+            db.commit()
+            db.refresh(dev)
+            dev_id = dev.id
+
+        # Register agent
+        client.post(
+            "/discovery/agent-heartbeat",
+            json={
+                "agent_id": "remote-agent-diag",
+                "hostname": "BRANCH-HOST",
+                "os_name": "Windows 11",
+                "network": "192.168.99.0/24",
+                "network_name": "Remote Branch",
+                "interface": "Wi-Fi",
+                "interfaces": [{"interface": "Wi-Fi", "ip": "192.168.99.5", "network": "192.168.99.0/24"}],
+            },
+        )
+
+        def agent_worker():
+            for _ in range(30):
+                poll = client.post(
+                    "/discovery/agent-heartbeat",
+                    json={
+                        "agent_id": "remote-agent-diag",
+                        "hostname": "BRANCH-HOST",
+                        "os_name": "Windows 11",
+                        "network": "192.168.99.0/24",
+                        "network_name": "Remote Branch",
+                        "interface": "Wi-Fi",
+                        "interfaces": [{"interface": "Wi-Fi", "ip": "192.168.99.5", "network": "192.168.99.0/24"}],
+                    },
+                ).json()
+                cmds = poll.get("troubleshoot_commands") or []
+                if cmds:
+                    req_id = cmds[0]["request_id"]
+                    client.post(
+                        "/devices/agent-troubleshoot-result",
+                        json={
+                            "request_id": req_id,
+                            "device_id": dev_id,
+                            "agent_id": "remote-agent-diag",
+                            "agent_hostname": "BRANCH-HOST",
+                            "detected_interface": "Wi-Fi",
+                            "ping_reachable": True,
+                            "ping_detail": "ICMP Echo Reply received from remote LAN",
+                            "arp_reachable": True,
+                            "arp_detail": "Active ARP entry matched",
+                            "open_ports": [{"port": 445, "service": "SMB Windows File Sharing"}],
+                        },
+                    )
+                    return
+                time.sleep(0.05)
+
+        t = threading.Thread(target=agent_worker, daemon=True)
+        t.start()
+
+        resp = client.post(f"/devices/{dev_id}/troubleshoot")
+        t.join(timeout=5)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["diagnosed_status"] == "online_reachable"
+        assert body["recorded_status"] == "online"
+        assert any("BRANCH-HOST" in c["name"] for c in body["checks"])
+    finally:
+        clear_agent_registry()
+        app.dependency_overrides.clear()

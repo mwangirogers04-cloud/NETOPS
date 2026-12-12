@@ -1179,46 +1179,599 @@ def _report_local_web_activity(server_url, token, net_info):
         pass
 
 
-def _apply_host_enforcement(server_url, res_body, net_info, token=None, agent_id=None):
-    """Apply router-agnostic OS host firewall quarantine/restore + unified firewall rules for THIS endpoint."""
-    if host_firewall is None or not isinstance(res_body, dict):
-        return
-    q_devs = res_body.get("quarantined_devices", [])
-    q_ips = {d.get("ip_address") for d in q_devs if d.get("ip_address")}
-    a_devs = res_body.get("allowed_devices", [])
-    a_ips = {d.get("ip_address") for d in a_devs if d.get("ip_address")}
+_host_firewall_fetch_attempted = False
 
-    local_ips = {i.get("ip") for i in net_info.get("interfaces", []) if i.get("ip")}
+
+def _ensure_host_firewall(server_url):
+    """Auto-download companion host_firewall.py if only netops_probe.py was downloaded."""
+    global host_firewall, _host_firewall_fetch_attempted
+    if host_firewall is not None or _host_firewall_fetch_attempted or not server_url:
+        return host_firewall
+    _host_firewall_fetch_attempted = True
     try:
-        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            if is_private_lan_ip(item[4][0]):
-                local_ips.add(item[4][0])
+        fw_url = f"{server_url.rstrip('/')}/discovery/host-firewall-script"
+        fw_path = os.path.join(PROBE_DIR, "host_firewall.py")
+        req = urllib.request.Request(fw_url, headers={"User-Agent": "NETOPS-Agent/3.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            content = resp.read()
+        if content and b"apply_firewall_rules" in content:
+            with open(fw_path, "wb") as fh:
+                fh.write(content)
+            import importlib
+            host_firewall = importlib.import_module("host_firewall")
+            print("[🛡️] Auto-downloaded companion host_firewall.py for remote enforcement.")
     except Exception:
         pass
+    return host_firewall
 
-    if any(lip in q_ips for lip in local_ips):
-        if not host_firewall.is_host_quarantined():
-            print("[🔒 HOST QUARANTINE] This machine was blocked/quarantined in NETOPS. Engaging OS host firewall...")
-            host_firewall.quarantine_host(server_url)
-    elif any(lip in a_ips for lip in local_ips):
-        if host_firewall.is_host_quarantined():
-            print("[🔓 HOST RESTORE] This machine was allowed in NETOPS. Releasing OS host firewall...")
-            host_firewall.release_host()
 
-    # Apply unified firewall rules (domains, IPs/CIDRs, ports/protocols)
-    fw_bundle = res_body.get("firewall_rules")
-    if isinstance(fw_bundle, dict) and hasattr(host_firewall, "apply_firewall_rules"):
-        fw_res = host_firewall.apply_firewall_rules(fw_bundle, server_url=server_url)
-        if fw_res.get("status") in ("enforced", "degraded", "error"):
-            print(
-                f"[🛡️ FIREWALL SYNC] Applied rules v{fw_res.get('version', '')}: "
-                f"{fw_res.get('domains_count', 0)} domains, {fw_res.get('network_rules_applied', 0)} IP/port rules "
-                f"({fw_res.get('status')})"
-            )
-            _send_firewall_ack(server_url, token, agent_id, net_info, fw_res)
+def _apply_host_enforcement(server_url, res_body, net_info, token=None, agent_id=None):
+    """Apply router-agnostic OS host firewall quarantine/restore + unified firewall rules for THIS endpoint."""
+    if not isinstance(res_body, dict):
+        return
 
-    # Periodically report actively browsed sites from this machine to Web Activity Monitor
+    fw_mod = _ensure_host_firewall(server_url)
+    if fw_mod is not None:
+        q_devs = res_body.get("quarantined_devices", [])
+        q_ips = {d.get("ip_address") for d in q_devs if d.get("ip_address")}
+        a_devs = res_body.get("allowed_devices", [])
+        a_ips = {d.get("ip_address") for d in a_devs if d.get("ip_address")}
+
+        local_ips = {i.get("ip") for i in net_info.get("interfaces", []) if i.get("ip")}
+        try:
+            for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                if is_private_lan_ip(item[4][0]):
+                    local_ips.add(item[4][0])
+        except Exception:
+            pass
+
+        if any(lip in q_ips for lip in local_ips):
+            if not fw_mod.is_host_quarantined():
+                print("[🔒 HOST QUARANTINE] This machine was blocked/quarantined in NETOPS. Engaging OS host firewall...")
+                fw_mod.quarantine_host(server_url)
+        elif any(lip in a_ips for lip in local_ips):
+            if fw_mod.is_host_quarantined():
+                print("[🔓 HOST RESTORE] This machine was allowed in NETOPS. Releasing OS host firewall...")
+                fw_mod.release_host()
+
+        # Apply unified firewall rules (domains, IPs/CIDRs, ports/protocols)
+        fw_bundle = res_body.get("firewall_rules")
+        if isinstance(fw_bundle, dict) and hasattr(fw_mod, "apply_firewall_rules"):
+            fw_res = fw_mod.apply_firewall_rules(fw_bundle, server_url=server_url)
+            if fw_res.get("status") in ("enforced", "degraded", "error"):
+                print(
+                    f"[🛡️ FIREWALL SYNC] Applied rules v{fw_res.get('version', '')}: "
+                    f"{fw_res.get('domains_count', 0)} domains, {fw_res.get('network_rules_applied', 0)} IP/port rules "
+                    f"({fw_res.get('status')})"
+                )
+                _send_firewall_ack(server_url, token, agent_id, net_info, fw_res)
+
+    # Always report actively browsed sites from this machine to Web Activity Monitor
     _report_local_web_activity(server_url, token, net_info)
+
+
+_handled_reboot_job_ids = set()
+_handled_update_job_ids = set()
+_job_state_lock = threading.Lock()
+_update_exec_lock = threading.Lock()
+
+
+def _post_json(server_url, path, payload, token=None, timeout=15):
+    """Helper to POST JSON to the NETOPS API."""
+    endpoint = f"{server_url.rstrip('/')}{path}"
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "NETOPS-Agent/3.0",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def _is_this_host(cmd, net_info):
+    """Return True if a command targets the machine running this probe."""
+    target_ip = (cmd.get("ip_address") or "").strip()
+    target_mac = (cmd.get("mac_address") or "").replace(":", "").replace("-", "").upper()
+    target_host = (cmd.get("hostname") or "").strip().lower()
+
+    local_hosts = {
+        (socket.gethostname() or "").strip().lower(),
+        (platform.node() or "").strip().lower(),
+    }
+    if target_host and target_host in local_hosts:
+        return True
+
+    local_ips = {i.get("ip") for i in (net_info or {}).get("interfaces", []) if i.get("ip")}
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            local_ips.add(item[4][0])
+    except Exception:
+        pass
+    if target_ip and target_ip in local_ips:
+        return True
+
+    local_macs = {
+        (i.get("mac") or "").replace(":", "").replace("-", "").upper()
+        for i in (net_info or {}).get("interfaces", [])
+        if i.get("mac")
+    }
+    try:
+        import uuid as _uuid
+        node_mac = f"{_uuid.getnode():012X}"
+        local_macs.add(node_mac)
+    except Exception:
+        pass
+    if target_mac and target_mac in local_macs:
+        return True
+    return False
+
+
+def _report_job_status(server_url, job_id, status, progress_percent=100, log_output=None, error_message=None, token=None):
+    """Report patch/reboot job progress or completion back to NETOPS Cloud."""
+    try:
+        _post_json(
+            server_url,
+            f"/endpoint-updates/jobs/{job_id}/status",
+            {
+                "status": status,
+                "progress_percent": progress_percent,
+                "log_output": log_output,
+                "error_message": error_message,
+            },
+            token=token,
+            timeout=12,
+        )
+    except Exception as exc:
+        print(f"[!] Could not report job #{job_id} status: {exc}")
+
+
+def _check_local_host_updates():
+    """Evaluate pending OS updates on this machine (Linux / Windows / macOS)."""
+    os_name = platform.system()
+    os_ver = platform.release()
+    arch = platform.machine()
+
+    if os_name == "Linux":
+        try:
+            if shutil.which("apt"):
+                res = subprocess.run(["apt", "list", "--upgradable"], capture_output=True, text=True, check=False, timeout=20)
+                lines = [l.strip() for l in res.stdout.splitlines() if l.strip() and not l.startswith("Listing...")]
+                if lines and shutil.which("apt-get"):
+                    sim = subprocess.run(["apt-get", "-s", "--with-new-pkgs", "upgrade"], capture_output=True, text=True, check=False, timeout=20)
+                    if sim.returncode == 0 and sim.stdout:
+                        inst = [l.strip() for l in sim.stdout.splitlines() if l.strip().startswith("Inst ")]
+                        lines = inst
+                return {
+                    "operating_system": "Linux",
+                    "os_version": os_ver,
+                    "architecture": arch,
+                    "update_status": "updates_available" if lines else "up_to_date",
+                    "pending_updates": len(lines),
+                    "security_updates": None,
+                }
+            if shutil.which("dnf") or shutil.which("yum"):
+                mgr = "dnf" if shutil.which("dnf") else "yum"
+                res = subprocess.run([mgr, "check-update", "-q"], capture_output=True, text=True, check=False, timeout=30)
+                pkgs = [l.strip() for l in res.stdout.splitlines() if l.strip() and not l.startswith(("Last metadata", "Obsoleting"))]
+                return {
+                    "operating_system": "Linux",
+                    "os_version": os_ver,
+                    "architecture": arch,
+                    "update_status": "updates_available" if res.returncode == 100 and pkgs else "up_to_date",
+                    "pending_updates": len(pkgs) if res.returncode == 100 else 0,
+                    "security_updates": None,
+                }
+        except Exception:
+            pass
+    elif os_name == "Windows":
+        try:
+            ps = (
+                "$s = New-Object -ComObject Microsoft.Update.Session; "
+                "$u = $s.CreateUpdateSearcher().Search('IsInstalled=0 and Type=''Software'''); "
+                "Write-Output $u.Updates.Count"
+            )
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, check=False, timeout=45)
+            cnt_txt = (res.stdout or "").strip().splitlines()
+            cnt = int(cnt_txt[-1].strip()) if cnt_txt and cnt_txt[-1].strip().isdigit() else 0
+            return {
+                "operating_system": "Windows",
+                "os_version": os_ver,
+                "architecture": arch,
+                "update_status": "updates_available" if cnt > 0 else "up_to_date",
+                "pending_updates": cnt,
+                "security_updates": None,
+            }
+        except Exception:
+            pass
+    elif os_name == "Darwin":
+        try:
+            res = subprocess.run(["softwareupdate", "-l"], capture_output=True, text=True, check=False, timeout=30)
+            out = (res.stdout or "") + "\n" + (res.stderr or "")
+            items = [l for l in out.splitlines() if l.strip().startswith(("*", "- Label:"))]
+            return {
+                "operating_system": "macOS",
+                "os_version": os_ver,
+                "architecture": arch,
+                "update_status": "updates_available" if items else "up_to_date",
+                "pending_updates": len(items),
+                "security_updates": None,
+            }
+        except Exception:
+            pass
+
+    return {
+        "operating_system": os_name or "Unknown",
+        "os_version": os_ver,
+        "architecture": arch,
+        "update_status": "up_to_date",
+        "pending_updates": 0,
+        "security_updates": None,
+    }
+
+
+def _handle_reboot_commands(server_url, reboot_commands, net_info, token=None):
+    """Execute pending reboot jobs for this host (or attempt LAN reboot) from NETOPS Cloud."""
+    if not reboot_commands:
+        return
+    os_name = platform.system()
+    for cmd in reboot_commands:
+        job_id = cmd.get("job_id")
+        if not job_id:
+            continue
+        with _job_state_lock:
+            if job_id in _handled_reboot_job_ids:
+                continue
+            _handled_reboot_job_ids.add(job_id)
+
+        target_ip = (cmd.get("ip_address") or "").strip()
+        target_host = (cmd.get("hostname") or "endpoint").strip()
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+
+        if _is_this_host(cmd, net_info):
+            print(f"[🔄 REBOOT] Received restart command for this host ({target_host}). Scheduling reboot...")
+            _report_job_status(
+                server_url,
+                job_id,
+                "COMPLETED",
+                100,
+                log_output=f"[{now_str}] Remote probe on {target_host} acknowledged restart command and scheduled OS reboot.",
+                token=token,
+            )
+            try:
+                if os_name == "Windows":
+                    subprocess.Popen(["shutdown", "/r", "/t", "60", "/c", "NETOPS System Update Reboot"])
+                else:
+                    subprocess.Popen(["shutdown", "-r", "+1", "NETOPS System Update Reboot"])
+            except Exception as exc:
+                print(f"[!] Local reboot failed: {exc}")
+        else:
+            reboot_ok = False
+            diag = None
+            if target_ip:
+                try:
+                    if os_name == "Windows":
+                        res = subprocess.run(
+                            ["shutdown", "/r", "/m", f"\\\\{target_ip}", "/t", "15", "/f"],
+                            capture_output=True, text=True, timeout=10, check=False,
+                        )
+                        reboot_ok = res.returncode == 0
+                        diag = res.stderr.strip() or res.stdout.strip()
+                    elif shutil.which("net"):
+                        res = subprocess.run(
+                            ["net", "rpc", "shutdown", "-I", target_ip, "-U", "%", "-t", "5", "-f"],
+                            capture_output=True, text=True, timeout=10, check=False,
+                        )
+                        reboot_ok = res.returncode == 0
+                        diag = res.stderr.strip() or res.stdout.strip()
+                    else:
+                        diag = "Remote RPC shutdown tool not available on this host"
+                except Exception as exc:
+                    diag = str(exc)
+
+            if reboot_ok:
+                _report_job_status(
+                    server_url, job_id, "COMPLETED", 100,
+                    log_output=f"[{now_str}] Remote LAN reboot signal delivered to {target_host} ({target_ip}).",
+                    token=token,
+                )
+            else:
+                _report_job_status(
+                    server_url, job_id, "FAILED", 100,
+                    error_message=diag or "Target rejected remote shutdown",
+                    log_output=f"[{now_str}] Could not remotely reboot {target_host} ({target_ip}): {diag or 'Access denied'}. Run netops_probe.py on that endpoint directly for local reboot support.",
+                    token=token,
+                )
+
+
+def _handle_update_commands(server_url, update_commands, net_info, token=None):
+    """Execute pending OS update jobs targeted at this machine (Linux / Windows / macOS)."""
+    if not update_commands:
+        return
+    os_name = platform.system()
+    for cmd in update_commands:
+        job_id = cmd.get("job_id")
+        if not job_id or not _is_this_host(cmd, net_info):
+            continue
+        with _job_state_lock:
+            if job_id in _handled_update_job_ids:
+                continue
+            _handled_update_job_ids.add(job_id)
+
+        print(f"[⬆️ UPDATE] Accepted update job #{job_id} for this machine ({os_name})...")
+        _report_job_status(
+            server_url, job_id, "IN_PROGRESS", 20,
+            log_output=f"NETOPS remote agent ({socket.gethostname()}) accepted update job #{job_id}; starting native OS updater.",
+            token=token,
+        )
+
+        output = ""
+        try:
+            with _update_exec_lock:
+                if os_name == "Linux":
+                    if hasattr(os, "geteuid") and os.geteuid() != 0:
+                        raise RuntimeError("Agent is not running as root; restart netops_probe.py with sudo to install updates.")
+                    if shutil.which("apt-get"):
+                        steps = [
+                            ["apt-get", "-o", "DPkg::Lock::Timeout=300", "update"],
+                            [
+                                "apt-get", "-o", "DPkg::Lock::Timeout=300",
+                                "-o", "Dpkg::Options::=--force-confdef",
+                                "-o", "Dpkg::Options::=--force-confold",
+                                "-y", "--with-new-pkgs", "upgrade",
+                            ],
+                        ]
+                    elif shutil.which("dnf"):
+                        steps = [["dnf", "-y", "upgrade"]]
+                    elif shutil.which("yum"):
+                        steps = [["yum", "-y", "update"]]
+                    else:
+                        raise RuntimeError("No supported Linux package manager (apt-get/dnf/yum) found.")
+                    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+                    for step in steps:
+                        res = subprocess.run(step, capture_output=True, text=True, timeout=1800, env=env, check=False)
+                        output += (res.stdout or "")[-500:] + (res.stderr or "")[-300:]
+                        if res.returncode != 0:
+                            raise RuntimeError(f"`{' '.join(step)}` exited with code {res.returncode}")
+                elif os_name == "Windows":
+                    ps_script = (
+                        "$ErrorActionPreference='Stop'; "
+                        "$s = New-Object -ComObject Microsoft.Update.Session; "
+                        "$search = $s.CreateUpdateSearcher().Search('IsInstalled=0 and Type=''Software'''); "
+                        "if ($search.Updates.Count -eq 0) { Write-Output 'No pending Windows updates.'; exit 0 } "
+                        "$toInstall = New-Object -ComObject Microsoft.Update.UpdateColl; "
+                        "foreach ($u in $search.Updates) { if ($u.EulaAccepted -eq $false) { $u.AcceptEula() }; [void]$toInstall.Add($u) } "
+                        "$dl = $s.CreateUpdateDownloader(); $dl.Updates = $toInstall; $dlRes = $dl.Download(); "
+                        "$inst = $s.CreateUpdateInstaller(); $inst.Updates = $toInstall; $instRes = $inst.Install(); "
+                        "Write-Output ('Installed ' + $toInstall.Count + ' update(s), ResultCode=' + $instRes.ResultCode)"
+                    )
+                    res = subprocess.run(
+                        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+                        capture_output=True, text=True, timeout=1800, check=False,
+                    )
+                    output = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+                    if res.returncode != 0:
+                        raise RuntimeError(output[-400:] or f"Windows Update exited with code {res.returncode}")
+                elif os_name == "Darwin":
+                    res = subprocess.run(["softwareupdate", "-i", "-a"], capture_output=True, text=True, timeout=1800, check=False)
+                    output = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+                    if res.returncode != 0:
+                        raise RuntimeError(output[-400:] or f"softwareupdate exited with code {res.returncode}")
+                else:
+                    raise RuntimeError(f"Unsupported OS for automated updates: {os_name}")
+
+            _report_job_status(
+                server_url, job_id, "COMPLETED", 100,
+                log_output=f"Updates installed successfully.\n{output[-600:]}",
+                token=token,
+            )
+            # Push fresh update telemetry so dashboard badge refreshes immediately
+            try:
+                status_info = _check_local_host_updates()
+                primary_if = next((i for i in (net_info or {}).get("interfaces", []) if i.get("ip")), {})
+                _post_json(
+                    server_url,
+                    "/endpoint-updates/report",
+                    {
+                        "hostname": socket.gethostname() or platform.node(),
+                        "ip_address": primary_if.get("ip"),
+                        "mac_address": primary_if.get("mac"),
+                        "operating_system": status_info.get("operating_system"),
+                        "os_version": status_info.get("os_version"),
+                        "architecture": status_info.get("architecture"),
+                        "update_status": status_info.get("update_status"),
+                        "pending_updates": status_info.get("pending_updates", 0),
+                        "security_updates": status_info.get("security_updates"),
+                    },
+                    token=token,
+                    timeout=12,
+                )
+            except Exception:
+                pass
+        except Exception as exc:
+            _report_job_status(
+                server_url, job_id, "FAILED", 100,
+                log_output=output[-600:] if output else str(exc),
+                error_message=str(exc),
+                token=token,
+            )
+
+
+def _probe_tcp_port_fast(ip, port, timeout=0.5):
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        res = sock.connect_ex((ip, port))
+        sock.close()
+        return res == 0
+    except Exception:
+        return False
+
+
+def _handle_patch_scan_command(server_url, token, cmd, net_info, agent_id=None):
+    """Execute an on-demand remote LAN patch assessment and report results to NETOPS Cloud."""
+    request_id = cmd.get("request_id")
+    target_net = cmd.get("network") or (net_info or {}).get("default_network")
+    site_name = cmd.get("network_name") or _derive_site_name(None, net_info or {})
+    print(f"[⚡ PATCH SCAN] Running remote LAN patch assessment on {target_net}...")
+
+    local_updates = _check_local_host_updates()
+    local_ips = {i.get("ip") for i in (net_info or {}).get("interfaces", []) if i.get("ip")}
+    local_macs = {
+        _normalize_mac(i.get("mac"))
+        for i in (net_info or {}).get("interfaces", [])
+        if i.get("mac")
+    }
+
+    devices, scanned_net = scan_all_private_interfaces(net_info or {}, target_network=target_net)
+    assessed = []
+    for dev in devices:
+        ip = dev.get("ip_address")
+        mac = _normalize_mac(dev.get("mac_address"))
+        host = dev.get("hostname") or ip or "unknown"
+        is_self = (ip in local_ips) or (mac and mac in local_macs)
+        if is_self:
+            assessed.append({
+                "hostname": socket.gethostname() or host,
+                "ip_address": ip,
+                "mac_address": mac,
+                "device_type": dev.get("device_type") or "Workstation",
+                "operating_system": local_updates["operating_system"],
+                "os_version": local_updates["os_version"],
+                "architecture": local_updates["architecture"],
+                "update_status": local_updates["update_status"],
+                "pending_updates": local_updates["pending_updates"],
+                "security_updates": local_updates["security_updates"],
+                "assessment_method": "remote_agent_native",
+            })
+        else:
+            open_ports = [p for p in (445, 135, 139, 5985, 22) if ip and _probe_tcp_port_fast(ip, p, timeout=0.35)]
+            if any(p in open_ports for p in (445, 135, 139, 5985)):
+                os_guess = "Windows"
+            elif 22 in open_ports:
+                os_guess = "Linux"
+            else:
+                os_guess = dev.get("device_type") or "Unknown"
+            assessed.append({
+                "hostname": host,
+                "ip_address": ip,
+                "mac_address": mac,
+                "device_type": dev.get("device_type") or "Unknown",
+                "operating_system": os_guess,
+                "os_version": None,
+                "architecture": None,
+                "update_status": "unmonitored",
+                "pending_updates": None,
+                "security_updates": None,
+                "open_ports": open_ports,
+                "assessment_method": "remote_agent_lan_probe",
+            })
+
+    try:
+        _post_json(
+            server_url,
+            "/endpoint-updates/agent-patch-scan-result",
+            {
+                "request_id": request_id,
+                "agent_id": agent_id,
+                "network": scanned_net or target_net,
+                "network_name": site_name,
+                "devices": assessed,
+            },
+            token=token,
+            timeout=20,
+        )
+        print(f"[✓ PATCH SCAN] Reported {len(assessed)} assessed endpoint(s) to NETOPS Cloud.")
+    except Exception as exc:
+        print(f"[!] Failed to report patch scan result: {exc}")
+
+
+def _handle_troubleshoot_command(server_url, token, cmd, net_info, agent_id=None):
+    """Run live L2/L3/L4 diagnostics from this remote LAN and report back to NETOPS Cloud."""
+    request_id = cmd.get("request_id")
+    device_id = cmd.get("device_id")
+    target_ip = (cmd.get("ip_address") or "").strip()
+    target_mac = _normalize_mac(cmd.get("mac_address"))
+    print(f"[🩺 TROUBLESHOOT] Probing {target_ip or target_mac} on local LAN...")
+
+    os_name = platform.system()
+    ping_ok = False
+    ping_detail = "No target IP address"
+    if target_ip:
+        try:
+            ping_cmd = ["ping", "-n", "2", "-w", "1500", target_ip] if os_name == "Windows" else ["ping", "-c", "2", "-W", "2", target_ip]
+            res = subprocess.run(ping_cmd, capture_output=True, text=True, check=False, timeout=8)
+            ping_ok = res.returncode == 0
+            ping_detail = "ICMP Echo Reply received from remote LAN" if ping_ok else "100% packet loss (timeout or ICMP blocked)"
+        except Exception as exc:
+            ping_detail = str(exc)
+
+    # Check ARP/neighbor table and detect MAC->IP drift
+    arp_table = get_arp_table()
+    arp_reachable = False
+    detected_ip = None
+    arp_detail = "No ARP entry found in local neighbor cache"
+    if target_ip and target_ip in arp_table:
+        arp_reachable = True
+        arp_detail = f"Active ARP entry found ({target_ip} -> {arp_table[target_ip]})"
+    if target_mac:
+        for ip_k, mac_v in arp_table.items():
+            if _normalize_mac(mac_v) == target_mac:
+                arp_reachable = True
+                if target_ip and ip_k != target_ip:
+                    detected_ip = ip_k
+                    arp_detail = f"MAC {target_mac} responded at new IP {ip_k} (DHCP IP drift from {target_ip})"
+                else:
+                    arp_detail = f"Active ARP entry matched MAC {target_mac} at {ip_k}"
+                break
+
+    common_ports = [
+        (80, "HTTP Web Server"),
+        (443, "HTTPS Web Server"),
+        (22, "SSH Remote Shell"),
+        (445, "SMB Windows File Sharing"),
+        (3389, "RDP Remote Desktop"),
+        (8291, "MikroTik Winbox Administration"),
+        (53, "DNS Service"),
+        (8080, "Alternative Web Server"),
+    ]
+    probe_ip = detected_ip or target_ip
+    open_ports = []
+    if probe_ip:
+        for port_num, desc in common_ports:
+            if _probe_tcp_port_fast(probe_ip, port_num, timeout=0.5):
+                open_ports.append({"port": port_num, "service": desc})
+
+    try:
+        _post_json(
+            server_url,
+            "/devices/agent-troubleshoot-result",
+            {
+                "request_id": request_id,
+                "device_id": device_id,
+                "agent_id": agent_id,
+                "agent_hostname": socket.gethostname() or platform.node(),
+                "detected_interface": (net_info or {}).get("default_interface"),
+                "ping_reachable": ping_ok,
+                "ping_detail": ping_detail,
+                "arp_reachable": arp_reachable,
+                "arp_detail": arp_detail,
+                "detected_ip": detected_ip,
+                "open_ports": open_ports,
+            },
+            token=token,
+            timeout=15,
+        )
+        print(f"[✓ TROUBLESHOOT] Reported probe results for device #{device_id} (ping={ping_ok}, arp={arp_reachable}, ports={len(open_ports)}).")
+    except Exception as exc:
+        print(f"[!] Failed to report troubleshoot result: {exc}")
 
 
 def send_heartbeat(server_url, token, agent_id, net_info, network_name="Remote Network"):
@@ -1426,18 +1979,49 @@ def run_watch_loop(server_url, token, network_override=None, network_name_arg=No
                 ).start()
 
             hb = send_heartbeat(server_url, token, agent_id, net_info, network_name=site_name)
-            if hb and hb.get("scan_commands"):
-                for cmd in hb["scan_commands"]:
-                    print(
-                        f"[⚡ SCAN TRIGGERED FROM WEB CONSOLE] "
-                        f"subnet={cmd.get('network') or current_subnet} iface={cmd.get('interface') or 'all'}"
-                    )
-                    last_rescan_at = time.time()
+            if hb:
+                if hb.get("scan_commands"):
+                    for cmd in hb["scan_commands"]:
+                        print(
+                            f"[⚡ SCAN TRIGGERED FROM WEB CONSOLE] "
+                            f"subnet={cmd.get('network') or current_subnet} iface={cmd.get('interface') or 'all'}"
+                        )
+                        last_rescan_at = time.time()
+                        threading.Thread(
+                            target=_execute_scan_job,
+                            args=(cmd.get("network"), cmd.get("interface"), cmd.get("network_name"), cmd.get("scan_request_id")),
+                            daemon=True,
+                        ).start()
+
+                if hb.get("reboot_commands"):
                     threading.Thread(
-                        target=_execute_scan_job,
-                        args=(cmd.get("network"), cmd.get("interface"), cmd.get("network_name"), cmd.get("scan_request_id")),
+                        target=_handle_reboot_commands,
+                        args=(server_url, hb["reboot_commands"], net_info, token),
                         daemon=True,
                     ).start()
+
+                if hb.get("update_commands"):
+                    threading.Thread(
+                        target=_handle_update_commands,
+                        args=(server_url, hb["update_commands"], net_info, token),
+                        daemon=True,
+                    ).start()
+
+                if hb.get("patch_scan_commands"):
+                    for pcmd in hb["patch_scan_commands"]:
+                        threading.Thread(
+                            target=_handle_patch_scan_command,
+                            args=(server_url, token, pcmd, net_info, agent_id),
+                            daemon=True,
+                        ).start()
+
+                if hb.get("troubleshoot_commands"):
+                    for tcmd in hb["troubleshoot_commands"]:
+                        threading.Thread(
+                            target=_handle_troubleshoot_command,
+                            args=(server_url, token, tcmd, net_info, agent_id),
+                            daemon=True,
+                        ).start()
 
             # Periodic background sweep so newly connected/disconnected devices stay fresh
             if (time.time() - last_rescan_at) >= rescan_interval:

@@ -21,6 +21,10 @@ _registry_lock = threading.Lock()
 _agents: dict[str, dict[str, Any]] = {}
 _pending_scan_commands: dict[str, list[dict[str, Any]]] = {}
 _scan_waiters: dict[str, dict[str, Any]] = {}
+_pending_patch_scan_commands: dict[str, list[dict[str, Any]]] = {}
+_patch_scan_waiters: dict[str, dict[str, Any]] = {}
+_pending_troubleshoot_commands: dict[str, list[dict[str, Any]]] = {}
+_troubleshoot_waiters: dict[str, dict[str, Any]] = {}
 
 
 def _is_private_ipv4_cidr(cidr: str | None) -> bool:
@@ -164,6 +168,8 @@ def _prune_stale_unlocked(now: float) -> None:
     for aid in stale_ids:
         _agents.pop(aid, None)
         _pending_scan_commands.pop(aid, None)
+        _pending_patch_scan_commands.pop(aid, None)
+        _pending_troubleshoot_commands.pop(aid, None)
 
     stale_scans = [
         sid for sid, w in _scan_waiters.items()
@@ -171,6 +177,14 @@ def _prune_stale_unlocked(now: float) -> None:
     ]
     for sid in stale_scans:
         _scan_waiters.pop(sid, None)
+
+    for waiter_map in (_patch_scan_waiters, _troubleshoot_waiters):
+        stale_keys = [
+            rid for rid, w in waiter_map.items()
+            if (now - float(w.get("created_at", 0))) > 120.0
+        ]
+        for rid in stale_keys:
+            waiter_map.pop(rid, None)
 
 
 def get_online_agents(
@@ -314,9 +328,149 @@ def wait_for_scan_completion(scan_request_id: str, timeout: float = 22.0) -> dic
     return None
 
 
+def queue_patch_scan_command(
+    *,
+    agent_id: str,
+    network: str | None = None,
+    network_name: str | None = None,
+    requested_by: int | None = None,
+) -> dict[str, Any]:
+    """Queue an on-demand remote LAN patch assessment command for a connected agent."""
+    request_id = str(uuid.uuid4())
+    cmd = {
+        "request_id": request_id,
+        "network": network,
+        "network_name": network_name,
+        "requested_by": requested_by,
+        "created_at": time.time(),
+    }
+    waiter = {
+        "event": threading.Event(),
+        "created_at": cmd["created_at"],
+        "agent_id": agent_id,
+        "result": None,
+    }
+    with _registry_lock:
+        _pending_patch_scan_commands.setdefault(agent_id, []).append(cmd)
+        if len(_pending_patch_scan_commands[agent_id]) > 3:
+            _pending_patch_scan_commands[agent_id] = _pending_patch_scan_commands[agent_id][-3:]
+        _patch_scan_waiters[request_id] = waiter
+    return cmd
+
+
+def pop_pending_patch_scan_commands(agent_id: str) -> list[dict[str, Any]]:
+    """Atomically retrieve and clear pending patch scan commands for an agent."""
+    if not agent_id:
+        return []
+    now = time.time()
+    with _registry_lock:
+        cmds = _pending_patch_scan_commands.pop(agent_id, [])
+        return [c for c in cmds if (now - float(c.get("created_at", 0))) <= 90.0]
+
+
+def complete_patch_scan_command(request_id: str | None, result: dict[str, Any]) -> None:
+    """Signal completion of an on-demand remote LAN patch scan."""
+    if not request_id:
+        return
+    with _registry_lock:
+        waiter = _patch_scan_waiters.get(request_id)
+        if waiter:
+            waiter["result"] = result
+            waiter["event"].set()
+
+
+def wait_for_patch_scan_completion(request_id: str, timeout: float = 35.0) -> dict[str, Any] | None:
+    """Block until the remote agent completes the patch scan or timeout expires."""
+    with _registry_lock:
+        waiter = _patch_scan_waiters.get(request_id)
+    if not waiter:
+        return None
+    completed = waiter["event"].wait(timeout=timeout)
+    with _registry_lock:
+        final_waiter = _patch_scan_waiters.pop(request_id, None)
+    if completed and final_waiter and final_waiter.get("result"):
+        return final_waiter["result"]
+    return None
+
+
+def queue_troubleshoot_command(
+    *,
+    agent_id: str,
+    device_id: int,
+    ip_address: str | None = None,
+    mac_address: str | None = None,
+    hostname: str | None = None,
+    network_interface: str | None = None,
+    requested_by: int | None = None,
+) -> dict[str, Any]:
+    """Queue an on-demand remote device diagnostic probe for a connected agent."""
+    request_id = str(uuid.uuid4())
+    cmd = {
+        "request_id": request_id,
+        "device_id": device_id,
+        "ip_address": ip_address,
+        "mac_address": mac_address,
+        "hostname": hostname,
+        "network_interface": network_interface,
+        "requested_by": requested_by,
+        "created_at": time.time(),
+    }
+    waiter = {
+        "event": threading.Event(),
+        "created_at": cmd["created_at"],
+        "agent_id": agent_id,
+        "result": None,
+    }
+    with _registry_lock:
+        _pending_troubleshoot_commands.setdefault(agent_id, []).append(cmd)
+        if len(_pending_troubleshoot_commands[agent_id]) > 5:
+            _pending_troubleshoot_commands[agent_id] = _pending_troubleshoot_commands[agent_id][-5:]
+        _troubleshoot_waiters[request_id] = waiter
+    return cmd
+
+
+def pop_pending_troubleshoot_commands(agent_id: str) -> list[dict[str, Any]]:
+    """Atomically retrieve and clear pending device troubleshoot commands for an agent."""
+    if not agent_id:
+        return []
+    now = time.time()
+    with _registry_lock:
+        cmds = _pending_troubleshoot_commands.pop(agent_id, [])
+        return [c for c in cmds if (now - float(c.get("created_at", 0))) <= 60.0]
+
+
+def complete_troubleshoot_command(request_id: str | None, result: dict[str, Any]) -> None:
+    """Signal completion of an on-demand remote device troubleshoot probe."""
+    if not request_id:
+        return
+    with _registry_lock:
+        waiter = _troubleshoot_waiters.get(request_id)
+        if waiter:
+            waiter["result"] = result
+            waiter["event"].set()
+
+
+def wait_for_troubleshoot_completion(request_id: str, timeout: float = 25.0) -> dict[str, Any] | None:
+    """Block until the remote agent completes the troubleshoot probe or timeout expires."""
+    with _registry_lock:
+        waiter = _troubleshoot_waiters.get(request_id)
+    if not waiter:
+        return None
+    completed = waiter["event"].wait(timeout=timeout)
+    with _registry_lock:
+        final_waiter = _troubleshoot_waiters.pop(request_id, None)
+    if completed and final_waiter and final_waiter.get("result"):
+        return final_waiter["result"]
+    return None
+
+
 def clear_agent_registry() -> None:
     """Reset in-memory registry (used by tests)."""
     with _registry_lock:
         _agents.clear()
         _pending_scan_commands.clear()
         _scan_waiters.clear()
+        _pending_patch_scan_commands.clear()
+        _patch_scan_waiters.clear()
+        _pending_troubleshoot_commands.clear()
+        _troubleshoot_waiters.clear()

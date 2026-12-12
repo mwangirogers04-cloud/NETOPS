@@ -15,7 +15,9 @@ from ..services.agent_registry import (
     complete_scan_command,
     get_best_online_agent,
     get_online_agents,
+    pop_pending_patch_scan_commands,
     pop_pending_scan_commands,
+    pop_pending_troubleshoot_commands,
     queue_scan_command,
     register_agent_heartbeat,
     wait_for_scan_completion,
@@ -316,7 +318,7 @@ class AgentHeartbeatRequest(BaseModel):
 
 
 def _build_linux_update_commands(db: Session) -> list[dict]:
-    """Pending package-update jobs for non-Windows endpoints; the matching agent installs them locally."""
+    """Pending package-update jobs for remote endpoints; the matching agent installs them locally."""
     try:
         jobs = db.scalars(
             select(PatchJob)
@@ -332,9 +334,9 @@ def _build_linux_update_commands(db: Session) -> list[dict]:
             "ip_address": pj.ip_address,
             "mac_address": pj.mac_address,
             "action": pj.action,
+            "operating_system": pj.operating_system,
         }
         for pj in jobs
-        if "windows" not in (pj.operating_system or "").lower()
     ]
 
 
@@ -1036,6 +1038,8 @@ def agent_heartbeat(
         network=effective_net,
     )
     scan_commands = pop_pending_scan_commands(reg["agent_id"])
+    patch_scan_commands = pop_pending_patch_scan_commands(reg["agent_id"])
+    troubleshoot_commands = pop_pending_troubleshoot_commands(reg["agent_id"])
 
     from ..services.firewall_engine import build_agent_firewall_bundle
 
@@ -1056,6 +1060,8 @@ def agent_heartbeat(
         "default_network": reg.get("default_network"),
         "network_name": site_name,
         "scan_commands": scan_commands,
+        "patch_scan_commands": patch_scan_commands,
+        "troubleshoot_commands": troubleshoot_commands,
         "quarantined_devices": quarantined_devices,
         "allowed_devices": allowed_devices,
         "reboot_commands": reboot_commands,
@@ -1302,6 +1308,22 @@ def download_probe_script():
     )
 
 
+@router.get("/host-firewall-script")
+def download_host_firewall_script():
+    """
+    Serves the companion NetOps OS host firewall module required by netops_probe.py
+    for remote quarantine, domain blocking, and unified firewall rule enforcement.
+    """
+    fw_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../agent/host_firewall.py"))
+    if not os.path.exists(fw_path):
+        raise HTTPException(status_code=404, detail="Host firewall script not found.")
+    return FileResponse(
+        fw_path,
+        media_type="text/x-python",
+        filename="host_firewall.py",
+    )
+
+
 @router.get("/launcher/windows")
 def download_windows_launcher(
     token: str | None = Query(None, description="User auth token for 1-click execution"),
@@ -1328,10 +1350,14 @@ def download_windows_launcher(
         "    pause\r\n"
         "    exit /b 1\r\n"
         ")\r\n\r\n"
-        "echo [*] Fetching latest network probe from NETOPS Cloud...\r\n"
+        "echo [*] Fetching latest network probe and firewall module from NETOPS Cloud...\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://api.netops.co.ke/discovery/probe-script', 'netops_probe.py')\" >nul 2>&1\r\n"
         "if not exist netops_probe.py (\r\n"
         "    curl -sSL https://api.netops.co.ke/discovery/probe-script -o netops_probe.py\r\n"
+        ")\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://api.netops.co.ke/discovery/host-firewall-script', 'host_firewall.py')\" >nul 2>&1\r\n"
+        "if not exist host_firewall.py (\r\n"
+        "    curl -sSL https://api.netops.co.ke/discovery/host-firewall-script -o host_firewall.py\r\n"
         ")\r\n\r\n"
         "if not exist netops_probe.py (\r\n"
         "    echo [!] Error: Could not download scanner probe from https://api.netops.co.ke\r\n"
@@ -1380,8 +1406,9 @@ def download_linux_mac_launcher(
         "    echo '[!] Python is not installed. Please install Python 3.'\n"
         "    exit 1\n"
         "fi\n\n"
-        "echo '[*] Fetching latest network probe from NETOPS Cloud...'\n"
-        "curl -sSL 'https://api.netops.co.ke/discovery/probe-script' -o 'netops_probe.py'\n\n"
+        "echo '[*] Fetching latest network probe and firewall module from NETOPS Cloud...'\n"
+        "curl -sSL 'https://api.netops.co.ke/discovery/probe-script' -o 'netops_probe.py'\n"
+        "curl -sSL 'https://api.netops.co.ke/discovery/host-firewall-script' -o 'host_firewall.py' || true\n\n"
         "echo '[*] Connecting this machine to NETOPS Cloud (auto-detecting private LAN/WLAN)...'\n"
         "echo '[*] Keep this terminal open while scanning or managing devices on https://www.netops.co.ke'\n"
         "echo ''\n"

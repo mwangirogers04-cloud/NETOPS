@@ -1,15 +1,23 @@
 import ipaddress
+import os
 import subprocess
 import threading
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..services.agent_registry import get_online_agents
-from ..services.discovery import detect_local_subnets, is_private_lan_network
+from ..services.agent_registry import (
+    complete_troubleshoot_command,
+    get_best_online_agent,
+    get_online_agents,
+    queue_troubleshoot_command,
+    wait_for_troubleshoot_completion,
+)
+from ..services.discovery import detect_local_subnets, has_local_physical_interface, is_private_lan_network
 from ..models.device import Device
 from ..models.device_vulnerability import DeviceVulnerability
 from ..models.endpoint_update import EndpointUpdate
@@ -2026,18 +2034,44 @@ def bulk_allow_devices(
 # DEVICE TROUBLESHOOTING & DIAGNOSTICS
 # ------------------------------------------------------------
 
+class AgentTroubleshootResultPayload(BaseModel):
+    request_id: str | None = None
+    device_id: int | None = None
+    agent_id: str | None = None
+    agent_hostname: str | None = None
+    detected_interface: str | None = None
+    ping_reachable: bool = False
+    ping_detail: str | None = None
+    arp_reachable: bool = False
+    arp_detail: str | None = None
+    detected_ip: str | None = None
+    open_ports: list[dict] = []
+
+
+@router.post("/agent-troubleshoot-result")
+def submit_agent_troubleshoot_result(
+    payload: AgentTroubleshootResultPayload,
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    """Receive live L2/L3/L4 diagnostic probe results from a remote connected netops_probe agent."""
+    complete_troubleshoot_command(payload.request_id, payload.model_dump())
+    return {"status": "ok", "request_id": payload.request_id}
+
+
 @router.post(
     "/{device_id}/troubleshoot",
     response_model=DeviceTroubleshootResponse,
 )
 def troubleshoot_device(
     device_id: int,
+    current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Run on-demand multi-layer diagnostic suite on a machine (especially offline machines)
     to identify root causes: ARP link status, IP drift, ICMP firewall blocking,
     open TCP ports, routing issues, VLAN quarantine, and agent telemetry.
+    In cloud mode, relays live L2/L3/L4 probing to the user's connected remote netops_probe agent.
     """
     device = db.get(Device, device_id)
     if device is None:
@@ -2046,7 +2080,36 @@ def troubleshoot_device(
             detail="Device not found",
         )
 
-    diag_result = run_device_diagnostics(db, device)
+    is_cloud_env = (
+        os.environ.get("CLOUD_MODE", "").lower() in ("true", "1")
+        or bool(os.environ.get("RENDER"))
+        or not has_local_physical_interface()
+    )
+    diag_result = None
+    if is_cloud_env:
+        owner_id = current_user.id if current_user else device.owner_id
+        include_all = bool(current_user and getattr(current_user, "role", None) in ("admin", "super_admin"))
+        matched_agent = get_best_online_agent(
+            owner_id=owner_id,
+            include_all_owners=include_all,
+        )
+        if matched_agent:
+            cmd = queue_troubleshoot_command(
+                agent_id=matched_agent["agent_id"],
+                device_id=device.id,
+                ip_address=device.ip_address,
+                mac_address=device.mac_address,
+                hostname=device.hostname,
+                network_interface=device.network_interface,
+                requested_by=owner_id,
+            )
+            probe_data = wait_for_troubleshoot_completion(cmd["request_id"], timeout=25.0)
+            if probe_data is not None:
+                from ..services.device_troubleshooter import build_device_diagnostics_from_probe
+                diag_result = build_device_diagnostics_from_probe(db, device, probe_data)
+
+    if diag_result is None:
+        diag_result = run_device_diagnostics(db, device)
 
     # If diagnostics discovered that the device is actually online and responding,
     # synchronize status to online in the database

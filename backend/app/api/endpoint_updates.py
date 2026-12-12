@@ -34,6 +34,13 @@ from ..services.hostname_utils import (
     same_physical_endpoint,
 )
 from ..services.network_patch_scanner import scan_lan_for_updates
+from ..services.agent_registry import (
+    complete_patch_scan_command,
+    get_best_online_agent,
+    queue_patch_scan_command,
+    wait_for_patch_scan_completion,
+)
+from ..services.discovery import has_local_physical_interface
 from ..services.device_credential_store import save_device_credentials
 from ..services.patch_remediation_service import (
     create_patch_job,
@@ -915,17 +922,175 @@ class LanScanRequest(BaseModel):
     network_name: str | None = None
 
 
+class AgentPatchScanDevice(BaseModel):
+    hostname: str | None = None
+    ip_address: str | None = None
+    mac_address: str | None = None
+    device_type: str | None = None
+    operating_system: str | None = None
+    os_version: str | None = None
+    architecture: str | None = None
+    update_status: str = "unmonitored"
+    pending_updates: int | None = None
+    security_updates: int | None = None
+    open_ports: list[int] | None = None
+    assessment_method: str | None = None
+
+
+class AgentPatchScanResultPayload(BaseModel):
+    request_id: str | None = None
+    agent_id: str | None = None
+    network: str | None = None
+    network_name: str | None = None
+    devices: list[AgentPatchScanDevice] = []
+
+
+@router.post("/agent-patch-scan-result")
+def submit_agent_patch_scan_result(
+    payload: AgentPatchScanResultPayload,
+    current_user: User | None = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+):
+    """Receive LAN patch assessment results from a remote connected netops_probe agent."""
+    now = datetime.now(timezone.utc)
+    evaluated: list[dict] = []
+    updates_available_count = 0
+    up_to_date_count = 0
+
+    for item in payload.devices:
+        norm_mac = normalize_mac(item.mac_address) if item.mac_address else None
+        host = (item.hostname or item.ip_address or "unknown").strip()
+        existing = None
+        if norm_mac:
+            existing = db.scalars(
+                select(EndpointUpdate).where(func.upper(EndpointUpdate.mac_address) == norm_mac.upper())
+            ).first()
+        if not existing and item.ip_address:
+            existing = db.scalars(
+                select(EndpointUpdate).where(EndpointUpdate.ip_address == item.ip_address)
+            ).first()
+        if not existing and host:
+            existing = db.scalars(
+                select(EndpointUpdate).where(func.lower(EndpointUpdate.hostname) == host.lower())
+            ).first()
+
+        if existing:
+            existing.hostname = host or existing.hostname
+            if item.ip_address:
+                existing.ip_address = item.ip_address
+            if norm_mac:
+                existing.mac_address = norm_mac
+            if item.operating_system:
+                existing.operating_system = item.operating_system
+            if item.os_version:
+                existing.os_version = item.os_version
+            if item.architecture:
+                existing.architecture = item.architecture
+            # Preserve richer agent telemetry if the remote LAN probe only saw open ports
+            if item.assessment_method == "remote_agent_native" or existing.update_status in (None, "", "unmonitored"):
+                existing.update_status = item.update_status or "unmonitored"
+                existing.pending_updates = int(item.pending_updates or 0)
+                existing.security_updates = item.security_updates
+            existing.last_checked = now
+            eff_status = existing.update_status
+            eff_pending = existing.pending_updates
+        else:
+            rec = EndpointUpdate(
+                hostname=host,
+                ip_address=item.ip_address,
+                mac_address=norm_mac,
+                operating_system=item.operating_system or "Unknown",
+                os_version=item.os_version or "Unknown",
+                architecture=item.architecture or "unknown",
+                update_status=item.update_status or "unmonitored",
+                pending_updates=int(item.pending_updates or 0),
+                security_updates=item.security_updates,
+                last_checked=now,
+            )
+            db.add(rec)
+            eff_status = rec.update_status
+            eff_pending = rec.pending_updates
+
+        if eff_status == "updates_available":
+            updates_available_count += 1
+        elif eff_status == "up_to_date":
+            up_to_date_count += 1
+
+        evaluated.append({
+            "hostname": host,
+            "ip_address": item.ip_address,
+            "mac_address": norm_mac,
+            "operating_system": item.operating_system or "Unknown",
+            "update_status": eff_status,
+            "pending_updates": eff_pending,
+            "assessment_method": item.assessment_method or "remote_agent_lan_probe",
+        })
+
+    db.commit()
+    create_event(
+        db=db,
+        event_type="lan_patch_scan",
+        message=(
+            f"Remote LAN update scan complete for {payload.network or 'remote subnet'}: "
+            f"{len(evaluated)} online machines assessed on {payload.network_name or 'Remote Network'} "
+            f"({updates_available_count} need updates, {up_to_date_count} up to date)."
+        ),
+    )
+    db.commit()
+
+    summary = {
+        "status": "completed",
+        "network": payload.network or "remote",
+        "network_name": payload.network_name or "Remote Network",
+        "total_devices_scanned": len(evaluated),
+        "machines_assessed": len(evaluated),
+        "updates_available_count": updates_available_count,
+        "up_to_date_count": up_to_date_count,
+        "devices": evaluated,
+        "via_remote_agent": True,
+    }
+    complete_patch_scan_command(payload.request_id, summary)
+    return summary
+
+
 @router.post("/scan-lan")
 def run_lan_patch_scan(
     payload: LanScanRequest | None = None,
+    current_user: User | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Agentless LAN scan: discovers and evaluates update/patch status
     strictly for machines that are online at that particular time and at that particular network.
+    In cloud mode, relays the scan to the user's connected remote netops_probe agent.
     """
     target_net = payload.network if payload else None
     target_net_name = payload.network_name if payload else None
+
+    is_cloud_env = (
+        os.environ.get("CLOUD_MODE", "").lower() in ("true", "1")
+        or bool(os.environ.get("RENDER"))
+        or not has_local_physical_interface()
+    )
+    if is_cloud_env:
+        owner_id = current_user.id if current_user else None
+        include_all = bool(current_user and getattr(current_user, "role", None) in ("admin", "super_admin"))
+        matched_agent = get_best_online_agent(
+            owner_id=owner_id,
+            target_network=target_net,
+            include_all_owners=include_all,
+        )
+        if matched_agent:
+            cmd = queue_patch_scan_command(
+                agent_id=matched_agent["agent_id"],
+                network=target_net or matched_agent.get("default_network"),
+                network_name=target_net_name or matched_agent.get("network_name"),
+                requested_by=owner_id,
+            )
+            remote_res = wait_for_patch_scan_completion(cmd["request_id"], timeout=35.0)
+            if remote_res is not None:
+                return remote_res
+
     try:
         results = scan_lan_for_updates(network=target_net, db=db, network_name=target_net_name)
         return results
