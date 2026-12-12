@@ -1039,6 +1039,17 @@ def agent_heartbeat(
 
     from ..services.firewall_engine import build_agent_firewall_bundle
 
+    agent_ips: list[str] = []
+    agent_macs: list[str] = []
+    for iface in (request.interfaces or []):
+        if isinstance(iface, dict):
+            ip_val = iface.get("ip") or iface.get("ip_address")
+            if ip_val:
+                agent_ips.append(str(ip_val).strip())
+            mac_val = iface.get("mac") or iface.get("mac_address")
+            if mac_val:
+                agent_macs.append(str(mac_val).strip())
+
     return {
         "status": "ok",
         "agent_id": reg["agent_id"],
@@ -1049,7 +1060,14 @@ def agent_heartbeat(
         "allowed_devices": allowed_devices,
         "reboot_commands": reboot_commands,
         "update_commands": _build_linux_update_commands(db),
-        "firewall_rules": build_agent_firewall_bundle(db),
+        "firewall_rules": build_agent_firewall_bundle(
+            db,
+            client_ip=agent_ips[0] if agent_ips else None,
+            client_ips=agent_ips,
+            client_macs=agent_macs,
+            client_hostname=request.hostname,
+            owner_id=owner_id,
+        ),
     }
 
 
@@ -1223,6 +1241,17 @@ def sync_agent_devices(
         from .web_activity import get_effective_blocked_domains
         from ..services.firewall_engine import build_agent_firewall_bundle
 
+        sync_agent_ips: list[str] = []
+        sync_agent_macs: list[str] = []
+        for iface in (getattr(request, "interfaces", None) or []):
+            if isinstance(iface, dict):
+                ip_val = iface.get("ip") or iface.get("ip_address")
+                if ip_val:
+                    sync_agent_ips.append(str(ip_val).strip())
+                mac_val = iface.get("mac") or iface.get("mac_address")
+                if mac_val:
+                    sync_agent_macs.append(str(mac_val).strip())
+
         return {
             "status": "completed",
             "network": effective_network,
@@ -1236,7 +1265,14 @@ def sync_agent_devices(
             "scan_commands": scan_commands,
             "update_commands": _build_linux_update_commands(db),
             "blocked_domains": get_effective_blocked_domains(db),
-            "firewall_rules": build_agent_firewall_bundle(db),
+            "firewall_rules": build_agent_firewall_bundle(
+                db,
+                client_ip=sync_agent_ips[0] if sync_agent_ips else None,
+                client_ips=sync_agent_ips,
+                client_macs=sync_agent_macs,
+                client_hostname=getattr(request, "hostname", None),
+                owner_id=owner_id,
+            ),
         }
     except Exception as exc:
         import logging

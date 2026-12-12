@@ -15,11 +15,13 @@ Regardless of what router, Wi-Fi AP, or hotspot the remote device is connected t
    administrators retain full command, control, and one-click unblocking.
 """
 
+import ipaddress
 import logging
 import os
 import platform
 import shutil
 import socket
+import struct
 import subprocess
 import urllib.parse
 
@@ -28,6 +30,7 @@ logger = logging.getLogger("netops-host-firewall")
 RULE_PREFIX = "NETOPS_QUARANTINE"
 IPTABLES_CHAIN = "NETOPS_HOST_QUARANTINE"
 IPTABLES_BIN = shutil.which("iptables") or "/usr/sbin/iptables"
+IP6TABLES_BIN = shutil.which("ip6tables") or "/usr/sbin/ip6tables"
 
 _cached_quarantine_state = False
 
@@ -304,6 +307,9 @@ def _get_hosts_path() -> str:
     return "/etc/hosts"
 
 
+_AGENT_SUBDOMAIN_PREFIXES = ("www", "m", "mobile", "ke", "www.ke", "app", "api", "live", "web", "play")
+
+
 def _expand_agent_domains(domains: list[str]) -> list[str]:
     expanded: set[str] = set()
     for raw in domains or []:
@@ -313,8 +319,11 @@ def _expand_agent_domains(domains: list[str]) -> list[str]:
         expanded.add(d)
         apex = d[4:] if d.startswith("www.") and len(d) > 4 else d
         expanded.add(apex)
-        expanded.add(f"www.{apex}")
-        expanded.add(f"m.{apex}")
+        if apex.count(".") <= 2:
+            for pfx in _AGENT_SUBDOMAIN_PREFIXES:
+                expanded.add(f"{pfx}.{apex}")
+        else:
+            expanded.add(f"www.{apex}")
     return sorted(expanded)
 
 
@@ -347,6 +356,9 @@ def _sync_agent_hosts_file(domains: list[str]) -> tuple[bool, str]:
         if expanded:
             out_lines.append("")
             out_lines.append(FW_HOSTS_START)
+            # Signal Firefox to disable DoH bypass while site blocks are active
+            out_lines.append("0.0.0.0 use-application-dns.net")
+            out_lines.append(":: use-application-dns.net")
             for dom in expanded:
                 out_lines.append(f"0.0.0.0 {dom}")
                 out_lines.append(f":: {dom}")
@@ -356,11 +368,24 @@ def _sync_agent_hosts_file(domains: list[str]) -> tuple[bool, str]:
         if new_text == existing:
             return True, "unchanged"
 
-        with open(hosts_path, "w", encoding="utf-8") as f:
-            f.write(new_text)
-        return True, f"updated ({len(expanded)} entries)"
-    except PermissionError:
-        return False, f"permission denied writing {hosts_path}"
+        try:
+            with open(hosts_path, "w", encoding="utf-8") as f:
+                f.write(new_text)
+            return True, f"updated ({len(expanded)} entries)"
+        except PermissionError:
+            # Linux/macOS non-root fallback via sudo -n tee
+            if platform.system() != "Windows" and shutil.which("sudo"):
+                res = subprocess.run(
+                    ["sudo", "-n", "tee", hosts_path],
+                    input=new_text,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if res.returncode == 0:
+                    return True, f"updated via sudo ({len(expanded)} entries)"
+            return False, f"permission denied writing {hosts_path}"
     except Exception as exc:
         return False, str(exc)
 
@@ -377,68 +402,81 @@ def _flush_os_dns_cache() -> None:
 
 
 def _apply_linux_fw_rules(rules: list[dict], server_ips: list[str]) -> tuple[int, str | None]:
-    """Apply IP/CIDR and Port/Protocol rules into Linux iptables NETOPS_FW_RULES chain."""
-    _run_cmd([IPTABLES_BIN, "-N", FW_RULES_CHAIN])
-    ok_flush, err_flush = _run_cmd([IPTABLES_BIN, "-F", FW_RULES_CHAIN])
-    if not ok_flush:
-        return 0, f"iptables flush failed: {err_flush}"
-
-    for parent in ("OUTPUT", "INPUT"):
-        chk, _ = _run_cmd([IPTABLES_BIN, "-C", parent, "-j", FW_RULES_CHAIN])
-        if not chk:
-            _run_cmd([IPTABLES_BIN, "-I", parent, "1", "-j", FW_RULES_CHAIN])
-
-    # Safety: never block loopback or the NETOPS management server
-    _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-i", "lo", "-j", "RETURN"])
-    _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-o", "lo", "-j", "RETURN"])
-    for s_ip in server_ips:
-        _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-d", s_ip, "-j", "RETURN"])
-        _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-s", s_ip, "-j", "RETURN"])
-
+    """Apply IP/CIDR (IPv4 + IPv6) and Port/Protocol rules into Linux iptables/ip6tables NETOPS_FW_RULES chain."""
     applied = 0
-    for rule in rules:
-        rtype = rule.get("rule_type")
-        target = str(rule.get("target") or "").strip()
-        proto = str(rule.get("protocol") or "any").lower()
-        direction = str(rule.get("direction") or "both").lower()
-        action = str(rule.get("action") or "block").lower()
-        if not target:
+    v4_err: str | None = None
+
+    for binary, is_v6 in ((IPTABLES_BIN, False), (IP6TABLES_BIN, True)):
+        if is_v6 and not os.path.exists(binary) and not shutil.which("ip6tables"):
+            continue
+        _run_cmd([binary, "-N", FW_RULES_CHAIN])
+        ok_flush, err_flush = _run_cmd([binary, "-F", FW_RULES_CHAIN])
+        if not ok_flush:
+            if not is_v6:
+                v4_err = f"iptables flush failed: {err_flush}"
             continue
 
-        if rtype == "ip":
-            if ":" in target:
-                continue  # IPv4 chain
-            protos = ["tcp", "udp"] if proto == "any" else [proto]
-            for p in protos:
-                jump = "ACCEPT" if action == "allow" else ("REJECT" if p == "tcp" else "DROP")
-                extra = ["--reject-with", "tcp-reset"] if jump == "REJECT" else []
-                if direction in ("outbound", "both"):
-                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "-d", target, "-j", jump] + extra)
-                    if ok:
-                        applied += 1
-                if direction in ("inbound", "both"):
-                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "-s", target, "-j", jump] + extra)
-                    if ok:
-                        applied += 1
+        for parent in ("OUTPUT", "INPUT", "FORWARD"):
+            chk, _ = _run_cmd([binary, "-C", parent, "-j", FW_RULES_CHAIN])
+            if not chk:
+                _run_cmd([binary, "-I", parent, "1", "-j", FW_RULES_CHAIN])
 
-        elif rtype == "port":
-            port_arg = target.replace("-", ":")
-            protos = ["tcp", "udp"] if proto == "any" else [proto]
-            for p in protos:
-                if p not in ("tcp", "udp"):
+        # Safety: never block loopback or the NETOPS management server
+        _run_cmd([binary, "-A", FW_RULES_CHAIN, "-i", "lo", "-j", "RETURN"])
+        _run_cmd([binary, "-A", FW_RULES_CHAIN, "-o", "lo", "-j", "RETURN"])
+        for s_ip in server_ips:
+            if (":" in s_ip) != is_v6:
+                continue
+            _run_cmd([binary, "-A", FW_RULES_CHAIN, "-d", s_ip, "-j", "RETURN"])
+            _run_cmd([binary, "-A", FW_RULES_CHAIN, "-s", s_ip, "-j", "RETURN"])
+
+        for rule in rules:
+            rtype = rule.get("rule_type")
+            target = str(rule.get("target") or "").strip()
+            src_ip = str(rule.get("source_ip") or "").strip()
+            proto = str(rule.get("protocol") or "any").lower()
+            direction = str(rule.get("direction") or "both").lower()
+            action = str(rule.get("action") or "block").lower()
+            if not target:
+                continue
+
+            if rtype == "ip":
+                if (":" in target) != is_v6:
                     continue
-                jump = "ACCEPT" if action == "allow" else ("REJECT" if p == "tcp" else "DROP")
-                extra = ["--reject-with", "tcp-reset"] if jump == "REJECT" else []
-                if direction in ("outbound", "both"):
-                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "--dport", port_arg, "-j", jump] + extra)
-                    if ok:
-                        applied += 1
-                if direction in ("inbound", "both"):
-                    ok, _ = _run_cmd([IPTABLES_BIN, "-A", FW_RULES_CHAIN, "-p", p, "--sport", port_arg, "-j", jump] + extra)
-                    if ok:
-                        applied += 1
+                if src_ip and (":" in src_ip) != is_v6:
+                    continue
+                protos = ["tcp", "udp"] if proto == "any" else [proto]
+                for p in protos:
+                    jump = "ACCEPT" if action == "allow" else ("REJECT" if p == "tcp" else "DROP")
+                    extra = ["--reject-with", "tcp-reset"] if jump == "REJECT" else []
+                    src_args = ["-s", src_ip] if src_ip else []
+                    if direction in ("outbound", "both"):
+                        ok, _ = _run_cmd([binary, "-A", FW_RULES_CHAIN, "-p", p] + src_args + ["-d", target, "-j", jump] + extra)
+                        if ok:
+                            applied += 1
+                    if direction in ("inbound", "both") and not src_ip:
+                        ok, _ = _run_cmd([binary, "-A", FW_RULES_CHAIN, "-p", p, "-s", target, "-j", jump] + extra)
+                        if ok:
+                            applied += 1
 
-    return applied, None
+            elif rtype == "port" and not is_v6:
+                port_arg = target.replace("-", ":")
+                protos = ["tcp", "udp"] if proto == "any" else [proto]
+                for p in protos:
+                    if p not in ("tcp", "udp"):
+                        continue
+                    jump = "ACCEPT" if action == "allow" else ("REJECT" if p == "tcp" else "DROP")
+                    extra = ["--reject-with", "tcp-reset"] if jump == "REJECT" else []
+                    if direction in ("outbound", "both"):
+                        ok, _ = _run_cmd([binary, "-A", FW_RULES_CHAIN, "-p", p, "--dport", port_arg, "-j", jump] + extra)
+                        if ok:
+                            applied += 1
+                    if direction in ("inbound", "both"):
+                        ok, _ = _run_cmd([binary, "-A", FW_RULES_CHAIN, "-p", p, "--sport", port_arg, "-j", jump] + extra)
+                        if ok:
+                            applied += 1
+
+    return applied, v4_err
 
 
 def _apply_windows_fw_rules(rules: list[dict]) -> tuple[int, str | None]:
@@ -482,6 +520,110 @@ def _apply_windows_fw_rules(rules: list[dict]) -> tuple[int, str | None]:
     return applied, None
 
 
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _dns_query_upstream(domain: str, qtype: int = 1, dns_server: str = "1.1.1.1", timeout: float = 0.9) -> list[str]:
+    """Minimal UDP DNS query (A=1, AAAA=28) directly to upstream resolver (bypasses local hosts sinkhole)."""
+    try:
+        txid = os.urandom(2)
+        header = txid + struct.pack(">HHHHH", 0x0100, 1, 0, 0, 0)
+        qname = b"".join(
+            bytes([len(label)]) + label.encode("ascii")
+            for label in domain.strip(".").split(".")
+            if label
+        ) + b"\x00"
+        packet = header + qname + struct.pack(">HH", qtype, 1)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(packet, (dns_server, 53))
+            resp, _ = sock.recvfrom(2048)
+        if len(resp) < 12 or resp[:2] != txid:
+            return []
+        qdcount, ancount = struct.unpack(">HH", resp[4:8])
+        offset = 12
+
+        def _skip(buf: bytes, pos: int) -> int:
+            while pos < len(buf):
+                ln = buf[pos]
+                if ln == 0:
+                    return pos + 1
+                if (ln & 0xC0) == 0xC0:
+                    return pos + 2
+                pos += 1 + ln
+            return pos
+
+        for _ in range(qdcount):
+            offset = _skip(resp, offset) + 4
+        ips: list[str] = []
+        for _ in range(ancount):
+            if offset >= len(resp):
+                break
+            offset = _skip(resp, offset)
+            if offset + 10 > len(resp):
+                break
+            rtype, _rc, _ttl, rdlen = struct.unpack(">HHIH", resp[offset : offset + 10])
+            offset += 10
+            rdata = resp[offset : offset + rdlen]
+            offset += rdlen
+            if rtype == 1 and rdlen == 4:
+                ips.append(socket.inet_ntop(socket.AF_INET, rdata))
+            elif rtype == 28 and rdlen == 16:
+                ips.append(socket.inet_ntop(socket.AF_INET6, rdata))
+        return ips
+    except Exception:
+        return []
+
+
+def _resolve_blocked_domain_ips(domains: list[str], server_ips: list[str]) -> list[str]:
+    """Resolve public IPv4 + IPv6 (and NAT64) addresses for blocked domains so OS firewall blocks DoH & active sockets."""
+    protected = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", *server_ips}
+    found: set[str] = set()
+    targets: set[str] = set()
+    for raw in domains or []:
+        d = str(raw or "").strip().lower().strip(".")
+        if not d or "." not in d or d in ("localhost", "netops.co.ke", "api.netops.co.ke"):
+            continue
+        targets.add(d)
+        apex = d[4:] if d.startswith("www.") and len(d) > 4 else d
+        targets.add(apex)
+        targets.add(f"www.{apex}")
+        if apex.count(".") <= 2:
+            targets.add(f"m.{apex}")
+            targets.add(f"ke.{apex}")
+    for dom in sorted(targets)[:60]:
+        v4_ips = _dns_query_upstream(dom, 1, "1.1.1.1", timeout=0.6) or _dns_query_upstream(dom, 1, "8.8.8.8", timeout=0.6)
+        v6_ips = _dns_query_upstream(dom, 28, "1.1.1.1", timeout=0.6)
+        for ip in v4_ips:
+            if ip in protected:
+                continue
+            try:
+                obj = ipaddress.ip_address(ip)
+                if obj.is_private or obj.is_loopback or obj.is_link_local or obj.is_multicast or obj.is_unspecified:
+                    continue
+                found.add(ip)
+                # Synthesize NAT64 IPv6 for IPv6-only/mobile ISPs
+                packed = socket.inet_aton(ip)
+                nat64_ip = str(ipaddress.IPv6Address(int.from_bytes(b"\x00\x64\xff\x9b" + b"\x00" * 8 + packed, "big")))
+                found.add(nat64_ip)
+            except ValueError:
+                continue
+        for ip in v6_ips:
+            if ip in protected:
+                continue
+            try:
+                obj = ipaddress.ip_address(ip)
+                if isinstance(obj, ipaddress.IPv6Address) and obj in _NAT64_NET:
+                    found.add(ip)
+                    continue
+                if obj.is_private or obj.is_loopback or obj.is_link_local or obj.is_multicast or obj.is_unspecified:
+                    continue
+                found.add(ip)
+            except ValueError:
+                continue
+    return sorted(found)
+
+
 def apply_firewall_rules(rule_bundle: dict, server_url: str | None = None, force: bool = False) -> dict:
     """
     Synchronize the compiled NETOPS firewall rule bundle (domains, IPs/CIDRs, ports)
@@ -501,9 +643,40 @@ def apply_firewall_rules(rule_bundle: dict, server_url: str | None = None, force
         }
 
     block_domains = rule_bundle.get("block_domains") or []
-    rules = rule_bundle.get("rules") or []
+    per_client_blocks = rule_bundle.get("per_client_blocks") or {}
+    rules = list(rule_bundle.get("rules") or [])
     os_type = platform.system()
     server_ips = _resolve_server_ips(server_url)
+
+    # Also block resolved public IPv4 + IPv6 of blocked domains at OS firewall level (defeats DoH & active sockets)
+    if block_domains:
+        dom_ips = _resolve_blocked_domain_ips(block_domains, server_ips)
+        for idx, dip in enumerate(dom_ips):
+            rules.append({
+                "id": f"domip_{idx}",
+                "rule_type": "ip",
+                "target": dip,
+                "protocol": "any",
+                "direction": "outbound",
+                "action": "block",
+            })
+
+    # On Linux LAN gateways/probes, also enforce per-client FORWARD rules for other LAN computers
+    if os_type != "Windows" and isinstance(per_client_blocks, dict):
+        for client_ip, c_doms in per_client_blocks.items():
+            if not client_ip or not c_doms:
+                continue
+            c_ips = _resolve_blocked_domain_ips(c_doms, server_ips)
+            for idx, dip in enumerate(c_ips):
+                rules.append({
+                    "id": f"client_{client_ip}_{idx}",
+                    "rule_type": "ip",
+                    "source_ip": client_ip,
+                    "target": dip,
+                    "protocol": "any",
+                    "direction": "outbound",
+                    "action": "block",
+                })
 
     errors: list[str] = []
     hosts_ok, hosts_msg = _sync_agent_hosts_file(block_domains)

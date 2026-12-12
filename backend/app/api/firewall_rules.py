@@ -615,11 +615,20 @@ def toggle_firewall_preset(
 
 @router.get("/agent-rules")
 def get_agent_firewall_rules(
+    client_ip: str | None = Query(None),
+    client_mac: str | None = Query(None),
+    client_hostname: str | None = Query(None),
     db: Session = Depends(get_db),
     current_user: User | None = Depends(get_optional_current_user),
 ):
     """Return the compiled, versioned firewall rule bundle for connected endpoint agents."""
-    return build_agent_firewall_bundle(db)
+    return build_agent_firewall_bundle(
+        db,
+        client_ip=client_ip,
+        client_mac=client_mac,
+        client_hostname=client_hostname,
+        owner_id=current_user.id if current_user else None,
+    )
 
 
 @router.post("/agent-ack")

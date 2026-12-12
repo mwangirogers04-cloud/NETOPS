@@ -341,3 +341,82 @@ def test_whatsapp_block_and_unblock_cleans_companion_subdomains():
     finally:
         app.dependency_overrides.clear()
 
+
+def test_per_computer_site_block_and_unblock():
+    from backend.app.services.firewall_engine import build_agent_firewall_bundle
+
+    TestingSessionLocal = _make_test_db()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    user = _fake_standard_user()
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_optional_current_user] = lambda: user
+
+    try:
+        client = TestClient(app)
+
+        # 1. Block youtube.com ONLY for PC-ALICE (192.168.8.50)
+        res = client.post(
+            "/web-activity/block-domain",
+            json={
+                "domain": "youtube.com",
+                "target_ip": "192.168.8.50",
+                "target_hostname": "PC-ALICE",
+            },
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["scope"] == "device"
+        assert "youtube.com" not in (data.get("custom_blocked_domains") or "")
+        assert any(
+            b["domain"] == "youtube.com" and b["target_ip"] == "192.168.8.50" and b["action"] == "block"
+            for b in data["device_blocks"]
+        )
+
+        # Verify agent bundle: PC-ALICE gets youtube.com blocked; PC-BOB does NOT
+        with TestingSessionLocal() as db:
+            alice_bundle = build_agent_firewall_bundle(db, client_ip="192.168.8.50", client_hostname="PC-ALICE")
+            bob_bundle = build_agent_firewall_bundle(db, client_ip="192.168.8.60", client_hostname="PC-BOB")
+            assert "youtube.com" in alice_bundle["block_domains"]
+            assert "googlevideo.com" in alice_bundle["block_domains"]
+            assert "youtube.com" not in bob_bundle["block_domains"]
+
+        # 2. Unblock youtube.com for PC-ALICE -> access restored immediately
+        res_unblk = client.post(
+            "/web-activity/unblock-domain",
+            json={
+                "domain": "youtube.com",
+                "target_ip": "192.168.8.50",
+                "target_hostname": "PC-ALICE",
+            },
+        )
+        assert res_unblk.status_code == 200
+        assert res_unblk.json()["scope"] == "device"
+        assert len(res_unblk.json()["device_blocks"]) == 0
+
+        with TestingSessionLocal() as db:
+            alice_bundle_after = build_agent_firewall_bundle(db, client_ip="192.168.8.50", client_hostname="PC-ALICE")
+            assert "youtube.com" not in alice_bundle_after["block_domains"]
+
+        # 3. Global block betika.com, then unblock specifically for PC-ALICE
+        client.post("/web-activity/block-domain", json={"domain": "betika.com"})
+        client.post(
+            "/web-activity/unblock-domain",
+            json={"domain": "betika.com", "target_ip": "192.168.8.50", "target_hostname": "PC-ALICE"},
+        )
+        with TestingSessionLocal() as db:
+            alice_b = build_agent_firewall_bundle(db, client_ip="192.168.8.50", client_hostname="PC-ALICE")
+            bob_b = build_agent_firewall_bundle(db, client_ip="192.168.8.60", client_hostname="PC-BOB")
+            assert "betika.com" not in alice_b["block_domains"]
+            assert "betika.com" in bob_b["block_domains"]
+    finally:
+        app.dependency_overrides.clear()
+
+

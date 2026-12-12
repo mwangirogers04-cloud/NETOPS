@@ -409,7 +409,7 @@ export default function FirewallConsolePage({
                 <span
                   style={{
                     fontSize: "11px",
-                    fontFamily: "monospace",
+                    fontFamily: "var(--font-mono)",
                     padding: "2px 8px",
                     borderRadius: "6px",
                     background: "rgba(255,255,255,0.08)",
@@ -511,55 +511,55 @@ export default function FirewallConsolePage({
         }}
       >
         <div className="panel" style={{ padding: "16px 18px", borderLeft: "4px solid #dc2626" }}>
-          <div style={{ fontSize: "12px", fontWeight: 600, color: "#64748b", textTransform: "uppercase" }}>
+          <div style={{ fontSize: "11.5px", fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
             Active Block Rules
           </div>
-          <div style={{ fontSize: "26px", fontWeight: 800, color: "#0f172a", marginTop: "4px" }}>
+          <div style={{ fontFamily: "var(--font-display)", fontVariantNumeric: "tabular-nums", fontSize: "28px", fontWeight: 800, color: "var(--text-primary)", marginTop: "5px" }}>
             {summary?.active_blocks ?? 0}
-            <span style={{ fontSize: "13px", fontWeight: 500, color: "#64748b", marginLeft: "6px" }}>
+            <span style={{ fontSize: "13px", fontWeight: 500, color: "var(--text-muted)", marginLeft: "6px" }}>
               / {summary?.total_rules ?? 0} total
             </span>
           </div>
-          <div style={{ fontSize: "12px", color: "#059669", marginTop: "4px" }}>
+          <div style={{ fontSize: "12px", color: "#10b981", marginTop: "4px", fontWeight: 600 }}>
             {summary?.active_allows ?? 0} explicit allow rule(s)
           </div>
         </div>
 
-        <div className="panel" style={{ padding: "16px 18px", borderLeft: "4px solid #059669" }}>
-          <div style={{ fontSize: "12px", fontWeight: 600, color: "#64748b", textTransform: "uppercase" }}>
+        <div className="panel" style={{ padding: "16px 18px", borderLeft: "4px solid #10b981" }}>
+          <div style={{ fontSize: "11.5px", fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
             Blocked Domains
           </div>
-          <div style={{ fontSize: "26px", fontWeight: 800, color: "#0f172a", marginTop: "4px" }}>
+          <div style={{ fontFamily: "var(--font-display)", fontVariantNumeric: "tabular-nums", fontSize: "28px", fontWeight: 800, color: "var(--text-primary)", marginTop: "5px" }}>
             {summary?.blocked_domains_count ?? 0}
           </div>
-          <div style={{ fontSize: "12px", color: summary?.dns_running ? "#059669" : "#d97706", marginTop: "4px" }}>
+          <div style={{ fontSize: "12px", color: summary?.dns_running ? "#10b981" : "#f59e0b", marginTop: "4px", fontWeight: 600 }}>
             DNS Sinkhole: {summary?.dns_running ? "Listening (Port 53)" : "Host + Agent Mode"}
           </div>
         </div>
 
-        <div className="panel" style={{ padding: "16px 18px", borderLeft: "4px solid #7c3aed" }}>
-          <div style={{ fontSize: "12px", fontWeight: 600, color: "#64748b", textTransform: "uppercase" }}>
+        <div className="panel" style={{ padding: "16px 18px", borderLeft: "4px solid #8b5cf6" }}>
+          <div style={{ fontSize: "11.5px", fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
             Blocked Hits (Live)
           </div>
-          <div style={{ fontSize: "26px", fontWeight: 800, color: "#0f172a", marginTop: "4px" }}>
+          <div style={{ fontFamily: "var(--font-display)", fontVariantNumeric: "tabular-nums", fontSize: "28px", fontWeight: 800, color: "var(--text-primary)", marginTop: "5px" }}>
             {totalHits.toLocaleString()}
           </div>
-          <div style={{ fontSize: "12px", color: "#64748b", marginTop: "4px" }}>
+          <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "4px" }}>
             Kernel packets + DNS sinkhole blocks
           </div>
         </div>
 
-        <div className="panel" style={{ padding: "16px 18px", borderLeft: "4px solid #0284c7" }}>
-          <div style={{ fontSize: "12px", fontWeight: 600, color: "#64748b", textTransform: "uppercase" }}>
+        <div className="panel" style={{ padding: "16px 18px", borderLeft: "4px solid var(--accent)" }}>
+          <div style={{ fontSize: "11.5px", fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
             Connected Agents Synced
           </div>
-          <div style={{ fontSize: "26px", fontWeight: 800, color: "#0f172a", marginTop: "4px" }}>
+          <div style={{ fontFamily: "var(--font-display)", fontVariantNumeric: "tabular-nums", fontSize: "28px", fontWeight: 800, color: "var(--text-primary)", marginTop: "5px" }}>
             {summary?.synced_agents ?? 0}
-            <span style={{ fontSize: "13px", fontWeight: 500, color: "#64748b", marginLeft: "6px" }}>
+            <span style={{ fontSize: "13px", fontWeight: 500, color: "var(--text-muted)", marginLeft: "6px" }}>
               / {summary?.connected_agents ?? 0} online
             </span>
           </div>
-          <div style={{ fontSize: "12px", color: "#0284c7", marginTop: "4px" }}>
+          <div style={{ fontSize: "12px", color: "var(--accent-text)", marginTop: "4px", fontWeight: 600 }}>
             Auto-enforced on Linux, Windows & macOS
           </div>
         </div>
@@ -570,16 +570,16 @@ export default function FirewallConsolePage({
         className="panel"
         style={{
           padding: "20px",
-          background: "linear-gradient(180deg, #ffffff 0%, #f8fafc 100%)",
-          border: "1px solid #e2e8f0",
+          background: "var(--bg-surface)",
+          border: "1px solid var(--border)",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px", flexWrap: "wrap" }}>
           <Zap size={18} color="#dc2626" />
-          <h3 style={{ margin: 0, fontSize: "15px", fontWeight: 700, color: "#0f172a" }}>
+          <h3 style={{ margin: 0, fontFamily: "var(--font-display)", fontSize: "15.5px", fontWeight: 800, color: "var(--text-primary)" }}>
             Instant Block Anything
           </h3>
-          <span style={{ fontSize: "12px", color: "#64748b" }}>
+          <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
             Type a website, IP, CIDR subnet, port (e.g. tcp:3389 or rdp), device IP/MAC, or category
           </span>
         </div>
@@ -717,8 +717,8 @@ export default function FirewallConsolePage({
               style={{
                 padding: "13px 14px",
                 borderRadius: "10px",
-                border: preset.active ? "1.5px solid #dc2626" : "1px solid #e2e8f0",
-                background: preset.active ? "#fef2f2" : "#ffffff",
+                border: preset.active ? "1.5px solid #dc2626" : "1px solid var(--border)",
+                background: preset.active ? "rgba(220, 38, 38, 0.1)" : "var(--bg-subtle)",
                 cursor: "pointer",
                 display: "flex",
                 alignItems: "flex-start",
@@ -728,10 +728,10 @@ export default function FirewallConsolePage({
               }}
             >
               <div>
-                <div style={{ fontSize: "13px", fontWeight: 700, color: "#0f172a" }}>
+                <div style={{ fontFamily: "var(--font-display)", fontSize: "13px", fontWeight: 700, color: "var(--text-primary)" }}>
                   {preset.name}
                 </div>
-                <div style={{ fontSize: "11.5px", color: "#64748b", marginTop: "3px", lineHeight: 1.35 }}>
+                <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginTop: "3px", lineHeight: 1.35 }}>
                   {preset.description}
                 </div>
               </div>
@@ -742,8 +742,8 @@ export default function FirewallConsolePage({
                   borderRadius: "999px",
                   fontSize: "11px",
                   fontWeight: 700,
-                  background: preset.active ? "#dc2626" : "#e2e8f0",
-                  color: preset.active ? "#ffffff" : "#475569",
+                  background: preset.active ? "#dc2626" : "var(--bg-muted)",
+                  color: preset.active ? "#ffffff" : "var(--text-secondary)",
                 }}
               >
                 {preset.active ? "BLOCKED" : "OFF"}
@@ -789,9 +789,9 @@ export default function FirewallConsolePage({
                     fontSize: "12px",
                     fontWeight: 600,
                     cursor: "pointer",
-                    border: typeFilter === val ? "1px solid #0f172a" : "1px solid #e2e8f0",
-                    background: typeFilter === val ? "#0f172a" : "#ffffff",
-                    color: typeFilter === val ? "#ffffff" : "#475569",
+                    border: typeFilter === val ? "1px solid transparent" : "1px solid var(--border-strong)",
+                    background: typeFilter === val ? "var(--brand-gradient)" : "var(--bg-subtle)",
+                    color: typeFilter === val ? "#ffffff" : "var(--text-secondary)",
                   }}
                 >
                   {label}
@@ -871,7 +871,7 @@ export default function FirewallConsolePage({
                         opacity: rule.enabled ? 1 : 0.55,
                       }}
                     >
-                      <td style={{ padding: "10px 8px", fontFamily: "monospace", fontWeight: 600, color: "#475569" }}>
+                      <td style={{ padding: "10px 8px", fontFamily: "var(--font-mono)", fontWeight: 600, color: "var(--text-muted)" }}>
                         #{rule.priority}
                       </td>
                       <td style={{ padding: "10px 8px" }}>
@@ -912,8 +912,8 @@ export default function FirewallConsolePage({
                         </span>
                       </td>
                       <td style={{ padding: "10px 8px" }}>
-                        <div style={{ fontWeight: 700, color: "#0f172a" }}>{rule.name}</div>
-                        <div style={{ fontFamily: "monospace", fontSize: "12px", color: "#475569" }}>
+                        <div style={{ fontWeight: 700, color: "var(--text-primary)" }}>{rule.name}</div>
+                        <div style={{ fontFamily: "var(--font-mono)", fontSize: "12px", color: "var(--text-muted)" }}>
                           {rule.target}
                         </div>
                       </td>
@@ -944,7 +944,7 @@ export default function FirewallConsolePage({
                           ? "Gateway Only"
                           : "Agents Only"}
                       </td>
-                      <td style={{ padding: "10px 8px", fontFamily: "monospace", fontWeight: 700, color: "#0f172a" }}>
+                      <td style={{ padding: "10px 8px", fontFamily: "var(--font-mono)", fontWeight: 700, color: "var(--text-primary)" }}>
                         {(rule.hit_count || 0).toLocaleString()}
                       </td>
                       <td style={{ padding: "10px 8px", fontSize: "12px", color: "#64748b" }}>
@@ -1041,13 +1041,13 @@ export default function FirewallConsolePage({
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: "13px", color: "#0f172a" }}>
+                  <div style={{ fontWeight: 700, fontSize: "13px", color: "var(--text-primary)" }}>
                     {ag.hostname || ag.agent_id}
                   </div>
                   <div style={{ fontSize: "12px", color: "#64748b" }}>
                     {ag.ip_address || "Unknown IP"} · {ag.os_name || "Endpoint"}
                   </div>
-                  <div style={{ fontSize: "11px", color: "#94a3b8", marginTop: "2px", fontFamily: "monospace" }}>
+                  <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px", fontFamily: "var(--font-mono)" }}>
                     v{ag.rules_version || "-"} · {ag.applied_count} applied
                   </div>
                 </div>

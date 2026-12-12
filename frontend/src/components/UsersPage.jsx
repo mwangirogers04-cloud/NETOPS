@@ -471,48 +471,61 @@ export default function UsersPage({ API_URL, currentUser, getAuthHeaders }) {
           }
         }
         .user-stat-card {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 12px;
+          position: relative;
+          overflow: hidden;
+          background: var(--bg-surface);
+          border: 1px solid var(--border);
+          border-radius: 14px;
           padding: 16px 20px;
           display: flex;
           align-items: center;
           gap: 14px;
-          box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+          box-shadow: var(--shadow-sm);
+          transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+        }
+        .user-stat-card:hover {
+          transform: translateY(-2px);
+          box-shadow: var(--shadow-md);
+          border-color: var(--accent-border);
         }
         .user-stat-icon {
           width: 44px;
           height: 44px;
-          border-radius: 10px;
+          border-radius: 11px;
           display: flex;
           align-items: center;
           justify-content: center;
           font-size: 20px;
         }
-        .user-stat-icon.blue { background: #eff6ff; color: #2563eb; }
-        .user-stat-icon.gold { background: #fef3c7; color: #d97706; }
-        .user-stat-icon.green { background: #ecfdf5; color: #059669; }
-        .user-stat-icon.slate { background: #f1f5f9; color: #475569; }
+        .user-stat-icon.blue { background: var(--accent-soft); color: var(--accent-text); }
+        .user-stat-icon.gold { background: rgba(245, 158, 11, 0.16); color: #d97706; }
+        .user-stat-icon.green { background: rgba(16, 185, 129, 0.16); color: #059669; }
+        .user-stat-icon.slate { background: var(--bg-subtle); color: var(--text-secondary); }
+        [data-theme="dark"] .user-stat-icon.gold { color: #fbbf24; }
+        [data-theme="dark"] .user-stat-icon.green { color: #34d399; }
         .user-stat-val {
-          font-size: 24px;
+          font-family: var(--font-display);
+          font-variant-numeric: tabular-nums;
+          font-size: 26px;
           font-weight: 800;
-          color: #0f172a;
+          color: var(--text-primary);
           line-height: 1;
         }
         .user-stat-label {
-          font-size: 12px;
-          color: #475569;
-          margin-top: 4px;
+          font-size: 11.5px;
+          color: var(--text-muted);
+          margin-top: 5px;
           text-transform: uppercase;
-          letter-spacing: 0.5px;
-          font-weight: 600;
+          letter-spacing: 0.06em;
+          font-weight: 700;
         }
         .user-avatar-circle {
           width: 34px;
           height: 34px;
           border-radius: 50%;
-          background: linear-gradient(135deg, #2563eb, #7c3aed);
+          background: var(--brand-gradient);
           color: #ffffff;
+          font-family: var(--font-display);
           font-size: 13px;
           font-weight: 700;
           display: inline-flex;
@@ -522,44 +535,44 @@ export default function UsersPage({ API_URL, currentUser, getAuthHeaders }) {
         }
         .user-table-cell-primary {
           font-weight: 700;
-          color: #0f172a;
+          color: var(--text-primary);
           font-size: 14px;
         }
         .user-table-cell-sub {
           font-size: 12px;
-          color: #475569;
+          color: var(--text-muted);
         }
         .role-chip {
           display: inline-flex;
           align-items: center;
           gap: 5px;
-          padding: 3px 8px;
-          border-radius: 6px;
-          font-size: 11px;
+          padding: 3px 9px;
+          border-radius: 999px;
+          font-size: 10.5px;
           font-weight: 700;
           text-transform: uppercase;
-          letter-spacing: 0.5px;
+          letter-spacing: 0.05em;
         }
         .role-chip.super_admin {
-          background: #fef3c7;
-          color: #b45309;
-          border: 1px solid #fcd34d;
+          background: rgba(245, 158, 11, 0.16);
+          color: var(--role-superadmin);
+          border: 1px solid rgba(245, 158, 11, 0.4);
         }
         .role-chip.admin {
-          background: #eff6ff;
-          color: #1d4ed8;
-          border: 1px solid #93c5fd;
+          background: var(--accent-soft);
+          color: var(--accent-text);
+          border: 1px solid var(--accent-border);
         }
         .role-chip.user {
-          background: #f1f5f9;
-          color: #334155;
-          border: 1px solid #cbd5e1;
+          background: var(--bg-subtle);
+          color: var(--text-secondary);
+          border: 1px solid var(--border-strong);
         }
         .modal-overlay {
           position: fixed;
           inset: 0;
-          background: rgba(15, 23, 42, 0.45);
-          backdrop-filter: blur(4px);
+          background: rgba(15, 23, 42, 0.52);
+          backdrop-filter: blur(5px);
           display: flex;
           align-items: center;
           justify-content: center;
@@ -567,36 +580,37 @@ export default function UsersPage({ API_URL, currentUser, getAuthHeaders }) {
           padding: 20px;
         }
         .user-modal-box {
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
+          background: var(--bg-surface);
+          border: 1px solid var(--border-strong);
           border-radius: 16px;
           padding: 28px;
           width: 100%;
           max-width: 520px;
-          box-shadow: 0 20px 45px -12px rgba(15, 23, 42, 0.2);
+          box-shadow: var(--shadow-lg);
         }
         .login-input {
           width: 100%;
-          background: #f8fafc;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
+          background: var(--input-bg);
+          border: 1px solid var(--border-strong);
+          border-radius: 9px;
           padding: 10px 12px;
-          color: #0f172a;
+          color: var(--text-primary);
           font-size: 13px;
           outline: none;
           box-sizing: border-box;
         }
         .login-input:focus {
-          border-color: #2563eb;
-          background: #ffffff;
-          box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+          border-color: var(--accent);
+          background: var(--bg-surface);
+          box-shadow: 0 0 0 3px var(--accent-soft);
         }
         .copy-pill-btn {
-          background: #eff6ff;
-          border: 1px solid #93c5fd;
-          color: #1d4ed8;
+          background: var(--accent-soft);
+          border: 1px solid var(--accent-border);
+          color: var(--accent-text);
           padding: 4px 8px;
           border-radius: 6px;
+          font-family: var(--font-mono);
           font-size: 11px;
           cursor: pointer;
           transition: all 0.2s;

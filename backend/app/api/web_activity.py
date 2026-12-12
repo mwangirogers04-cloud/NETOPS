@@ -170,7 +170,7 @@ def get_web_policy(
 def update_web_policy(
     payload: UpdateWebFilterPolicyRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_admin),
+    current_user: User = Depends(get_current_user),
 ):
     """Update institution web filtering and monitoring policy."""
     policy = get_or_create_web_policy(db)
@@ -254,6 +254,50 @@ def list_effective_blocked_domains(
 
 class DomainRuleRequest(BaseModel):
     domain: str
+    target_ip: str | None = None
+    target_mac: str | None = None
+    target_hostname: str | None = None
+
+
+def _serialize_device_domain_rules(db: Session) -> list[dict[str, Any]]:
+    """Return all enabled per-computer domain block/allow FirewallRule rows."""
+    from ..models.firewall_rule import FirewallRule
+    from ..services.firewall_engine import is_device_scoped_rule
+
+    rules = db.scalars(
+        select(FirewallRule)
+        .where(
+            FirewallRule.enabled == True,
+            FirewallRule.rule_type == "domain",
+        )
+        .order_by(FirewallRule.id.desc())
+    ).all()
+    out: list[dict[str, Any]] = []
+    for r in rules:
+        if not is_device_scoped_rule(r):
+            continue
+        out.append(
+            {
+                "id": r.id,
+                "name": r.name,
+                "domain": r.target,
+                "action": r.action,
+                "target_ip": r.target_device_ip,
+                "target_mac": r.target_device_mac,
+                "target_hostname": r.target_device_hostname,
+            }
+        )
+    return out
+
+
+@router.get("/device-blocks")
+def list_device_domain_blocks(
+    db: Session = Depends(get_db),
+    current_user: User | None = Depends(get_optional_current_user),
+):
+    """Return active per-computer domain block and allow override rules."""
+    items = _serialize_device_domain_rules(db)
+    return {"device_blocks": items, "count": len(items)}
 
 
 @router.get("/dns-status")
@@ -293,13 +337,42 @@ def get_web_monitoring_status(
     }
 
 
+def _get_enforcement_summary(db: Session) -> dict[str, Any]:
+    """Return active agent count and cloud-mode warning so users know how enforcement is delivered."""
+    from ..models.firewall_rule import FirewallAgentSync
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=5)
+    try:
+        active_agents = db.scalar(
+            select(func.count(FirewallAgentSync.id)).where(FirewallAgentSync.last_synced_at >= cutoff)
+        ) or 0
+    except Exception:
+        active_agents = 0
+    cloud = is_cloud_runtime()
+    warning = None
+    if cloud and active_agents == 0:
+        warning = (
+            "Rule saved in cloud, but no active NETOPS agent has synced in the last 5 minutes. "
+            "Run the NETOPS agent on the target computer/network (or point Router DNS to your NETOPS server) "
+            "for the block to take effect."
+        )
+    return {
+        "cloud_mode": cloud,
+        "active_agents": int(active_agents),
+        "warning": warning,
+    }
+
+
 @router.post("/block-domain")
 def quick_block_domain(
     payload: DomainRuleRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Add a domain to the blocklist and Unified Firewall Engine, enforcing immediately on gateway & agents."""
+    """
+    Add a domain to the blocklist and Unified Firewall Engine, enforcing immediately.
+    When target_ip / target_mac / target_hostname is supplied, blocks the site ONLY
+    for that particular computer; otherwise blocks network-wide.
+    """
     target = clean_domain(payload.domain)
     if not target or "." not in target:
         raise HTTPException(status_code=400, detail="Please enter a valid domain name (e.g. betika.com).")
@@ -309,10 +382,105 @@ def quick_block_domain(
         apply_firewall_rules_locally,
         domain_matches_any_root,
         get_domain_family_roots,
+        is_device_scoped_rule,
+        rule_matches_device,
     )
+
+    t_ip = (payload.target_ip or "").strip() or None
+    t_mac = normalize_mac(payload.target_mac) if payload.target_mac else None
+    t_host = (payload.target_hostname or "").strip() or None
+    is_per_device = bool(t_ip or t_mac or t_host)
 
     family_roots = get_domain_family_roots(target)
     policy = get_or_create_web_policy(db)
+
+    if is_per_device:
+        dev_label = t_host or t_ip or t_mac or "device"
+        # Remove any conflicting per-device ALLOW rules for this device + domain family
+        allow_rules = db.scalars(
+            select(FirewallRule).where(
+                FirewallRule.rule_type == "domain",
+                FirewallRule.action == "allow",
+            )
+        ).all()
+        for ar in allow_rules:
+            if (
+                is_device_scoped_rule(ar)
+                and rule_matches_device(ar, client_ip=t_ip, client_mac=t_mac, client_hostname=t_host)
+                and domain_matches_any_root(ar.target, family_roots)
+            ):
+                db.delete(ar)
+
+        # Upsert per-device BLOCK rule
+        existing_blocks = db.scalars(
+            select(FirewallRule).where(
+                FirewallRule.rule_type == "domain",
+                FirewallRule.target == target,
+                FirewallRule.action == "block",
+            )
+        ).all()
+        matched_rule = next(
+            (
+                r for r in existing_blocks
+                if is_device_scoped_rule(r)
+                and rule_matches_device(r, client_ip=t_ip, client_mac=t_mac, client_hostname=t_host)
+            ),
+            None,
+        )
+        if matched_rule:
+            matched_rule.enabled = True
+            matched_rule.scope = "all"
+            if t_ip:
+                matched_rule.target_device_ip = t_ip
+            if t_mac:
+                matched_rule.target_device_mac = t_mac
+            if t_host:
+                matched_rule.target_device_hostname = t_host
+        else:
+            db.add(
+                FirewallRule(
+                    name=f"Block {target} on {dev_label}",
+                    rule_type="domain",
+                    target=target,
+                    protocol="any",
+                    direction="outbound",
+                    action="block",
+                    priority=90,
+                    enabled=True,
+                    scope="all",
+                    target_device_ip=t_ip,
+                    target_device_mac=t_mac,
+                    target_device_hostname=t_host,
+                    notes=f"Blocked for {dev_label} ({t_ip or t_mac or ''}) via Network-Wide Web Activity Monitor",
+                    created_by=current_user.username,
+                    owner_id=current_user.id,
+                )
+            )
+
+        db.commit()
+        db.refresh(policy)
+        invalidate_dns_policy_cache()
+        try:
+            apply_firewall_rules_locally(db)
+        except Exception:
+            pass
+
+        enf_info = _get_enforcement_summary(db)
+        return {
+            "status": "blocked",
+            "scope": "device",
+            "domain": target,
+            "target_ip": t_ip,
+            "target_mac": t_mac,
+            "target_hostname": t_host,
+            "blocked_domains": get_effective_blocked_domains(db),
+            "device_blocks": _serialize_device_domain_rules(db),
+            "custom_blocked_domains": policy.custom_blocked_domains,
+            "custom_allowed_domains": policy.custom_allowed_domains,
+            "enforcement": enf_info,
+            "message": f"Blocked {target} on {dev_label}" + (f" ({t_ip})" if t_ip and t_ip != dev_label else "") + " — internet access to this site is now denied on that computer.",
+        }
+
     blocked = set(parse_domain_list(policy.custom_blocked_domains))
     allowed = {
         a for a in parse_domain_list(policy.custom_allowed_domains)
@@ -325,7 +493,7 @@ def quick_block_domain(
     policy.custom_allowed_domains = ", ".join(sorted(allowed))
     policy.updated_at = datetime.now(timezone.utc)
 
-    # Remove any conflicting explicit ALLOW firewall rules for this domain family
+    # Remove any conflicting global explicit ALLOW firewall rules for this domain family
     allow_rules = db.scalars(
         select(FirewallRule).where(
             FirewallRule.rule_type == "domain",
@@ -333,17 +501,18 @@ def quick_block_domain(
         )
     ).all()
     for ar in allow_rules:
-        if domain_matches_any_root(ar.target, family_roots):
+        if not is_device_scoped_rule(ar) and domain_matches_any_root(ar.target, family_roots):
             db.delete(ar)
 
-    # Sync into Unified FirewallRule so Firewall Console & connected agents enforce immediately
-    existing_rule = db.scalar(
+    # Sync into Unified FirewallRule (global) so Firewall Console & connected agents enforce immediately
+    existing_rules = db.scalars(
         select(FirewallRule).where(
             FirewallRule.rule_type == "domain",
             FirewallRule.target == target,
             FirewallRule.action == "block",
         )
-    )
+    ).all()
+    existing_rule = next((r for r in existing_rules if not is_device_scoped_rule(r)), None)
     if existing_rule:
         existing_rule.enabled = True
         existing_rule.scope = "all"
@@ -374,13 +543,17 @@ def quick_block_domain(
         pass
     blocked_list = get_effective_blocked_domains(db)
 
+    enf_info = _get_enforcement_summary(db)
     return {
         "status": "blocked",
+        "scope": "global",
         "domain": target,
         "blocked_domains": blocked_list,
+        "device_blocks": _serialize_device_domain_rules(db),
         "custom_blocked_domains": policy.custom_blocked_domains,
         "custom_allowed_domains": policy.custom_allowed_domains,
-        "message": f"Blocked {target} — enforced via Firewall Engine, DNS sinkhole, hosts file & connected agents.",
+        "enforcement": enf_info,
+        "message": f"Blocked {target} network-wide — enforced via Firewall Engine, DNS sinkhole, hosts file & connected agents.",
     }
 
 
@@ -394,6 +567,8 @@ def quick_unblock_domain(
     Remove a domain (plus all its subdomains and companion service domains, e.g.
     whatsapp.com <-> *.whatsapp.net) from the blocklist and Unified Firewall Engine
     so the site immediately becomes reachable again.
+    When target_ip / target_mac / target_hostname is supplied, releases the block
+    for that particular computer (adding a per-device allow override if globally blocked).
     """
     target = clean_domain(payload.domain)
     if not target or "." not in target:
@@ -404,10 +579,121 @@ def quick_unblock_domain(
         apply_firewall_rules_locally,
         domain_matches_any_root,
         get_domain_family_roots,
+        is_device_scoped_rule,
+        rule_matches_device,
     )
+
+    t_ip = (payload.target_ip or "").strip() or None
+    t_mac = normalize_mac(payload.target_mac) if payload.target_mac else None
+    t_host = (payload.target_hostname or "").strip() or None
+    is_per_device = bool(t_ip or t_mac or t_host)
 
     family_roots = get_domain_family_roots(target)
     policy = get_or_create_web_policy(db)
+
+    if is_per_device:
+        dev_label = t_host or t_ip or t_mac or "device"
+        # 1. Delete all matching per-device BLOCK rules for this computer + domain family
+        domain_block_rules = db.scalars(
+            select(FirewallRule).where(
+                FirewallRule.rule_type == "domain",
+                FirewallRule.action == "block",
+            )
+        ).all()
+        for mr in domain_block_rules:
+            if (
+                is_device_scoped_rule(mr)
+                and rule_matches_device(mr, client_ip=t_ip, client_mac=t_mac, client_hostname=t_host)
+                and domain_matches_any_root(mr.target, family_roots)
+            ):
+                db.delete(mr)
+
+        # 2. Check if the domain is STILL blocked globally (WebFilterPolicy, global domain rule, or category rule)
+        still_globally_blocked = any(
+            domain_matches_any_root(d, family_roots)
+            for d in parse_domain_list(policy.custom_blocked_domains)
+        )
+        if not still_globally_blocked:
+            for mr in domain_block_rules:
+                if (
+                    not is_device_scoped_rule(mr)
+                    and mr.enabled
+                    and domain_matches_any_root(mr.target, family_roots)
+                ):
+                    still_globally_blocked = True
+                    break
+        if not still_globally_blocked:
+            active_category_rules = db.scalars(
+                select(FirewallRule).where(
+                    FirewallRule.rule_type == "category",
+                    FirewallRule.action == "block",
+                    FirewallRule.enabled == True,
+                )
+            ).all()
+            if active_category_rules:
+                still_globally_blocked = True
+
+        # If globally blocked, add a per-device ALLOW override so THIS computer regains access
+        if still_globally_blocked:
+            existing_allows = db.scalars(
+                select(FirewallRule).where(
+                    FirewallRule.rule_type == "domain",
+                    FirewallRule.target == target,
+                    FirewallRule.action == "allow",
+                )
+            ).all()
+            matched_allow = next(
+                (
+                    r for r in existing_allows
+                    if is_device_scoped_rule(r)
+                    and rule_matches_device(r, client_ip=t_ip, client_mac=t_mac, client_hostname=t_host)
+                ),
+                None,
+            )
+            if matched_allow:
+                matched_allow.enabled = True
+            else:
+                db.add(
+                    FirewallRule(
+                        name=f"Allow {target} on {dev_label}",
+                        rule_type="domain",
+                        target=target,
+                        protocol="any",
+                        direction="outbound",
+                        action="allow",
+                        priority=80,
+                        enabled=True,
+                        scope="all",
+                        target_device_ip=t_ip,
+                        target_device_mac=t_mac,
+                        target_device_hostname=t_host,
+                        notes=f"Unblocked for {dev_label} via Network-Wide Web Activity Monitor",
+                        created_by=current_user.username,
+                        owner_id=current_user.id,
+                    )
+                )
+
+        db.commit()
+        db.refresh(policy)
+        invalidate_dns_policy_cache()
+        try:
+            apply_firewall_rules_locally(db)
+        except Exception:
+            pass
+
+        return {
+            "status": "unblocked",
+            "scope": "device",
+            "domain": target,
+            "target_ip": t_ip,
+            "target_mac": t_mac,
+            "target_hostname": t_host,
+            "blocked_domains": get_effective_blocked_domains(db),
+            "device_blocks": _serialize_device_domain_rules(db),
+            "custom_blocked_domains": policy.custom_blocked_domains,
+            "message": f"Unblocked {target} on {dev_label}" + (f" ({t_ip})" if t_ip and t_ip != dev_label else "") + " — internet access to this site is restored.",
+        }
+
     blocked = [
         d for d in parse_domain_list(policy.custom_blocked_domains)
         if not domain_matches_any_root(d, family_roots)
@@ -415,7 +701,7 @@ def quick_unblock_domain(
     policy.custom_blocked_domains = ", ".join(sorted(set(blocked)))
     policy.updated_at = datetime.now(timezone.utc)
 
-    # Remove all matching domain BLOCK rules (including subdomains & companion domains)
+    # Remove all matching domain BLOCK rules (including subdomains, companion domains & per-device blocks)
     domain_block_rules = db.scalars(
         select(FirewallRule).where(
             FirewallRule.rule_type == "domain",
@@ -425,6 +711,17 @@ def quick_unblock_domain(
     for mr in domain_block_rules:
         if domain_matches_any_root(mr.target, family_roots):
             db.delete(mr)
+
+    # Also clean up per-device ALLOW overrides for this domain family since it's now globally unblocked
+    domain_allow_rules = db.scalars(
+        select(FirewallRule).where(
+            FirewallRule.rule_type == "domain",
+            FirewallRule.action == "allow",
+        )
+    ).all()
+    for ar in domain_allow_rules:
+        if is_device_scoped_rule(ar) and domain_matches_any_root(ar.target, family_roots):
+            db.delete(ar)
 
     # If a category block rule would still block this domain, add an allowlist entry so unblock ALWAYS wins
     active_category_rules = db.scalars(
@@ -450,10 +747,12 @@ def quick_unblock_domain(
 
     return {
         "status": "unblocked",
+        "scope": "global",
         "domain": target,
         "blocked_domains": blocked_list,
+        "device_blocks": _serialize_device_domain_rules(db),
         "custom_blocked_domains": policy.custom_blocked_domains,
-        "message": f"Unblocked {target} (including subdomains & companion domains) — site is now reachable.",
+        "message": f"Unblocked {target} network-wide (including subdomains & companion domains) — site is now reachable.",
     }
 
 

@@ -607,46 +607,64 @@ export default function LoginPage({
           display: flex;
           align-items: center;
           justify-content: center;
-          background: radial-gradient(circle at 50% 15%, #dbeafe 0%, #f1f5f9 70%);
-          font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-          color: #0f172a;
+          background-color: var(--bg-app);
+          background-image:
+            radial-gradient(circle at 20% 15%, var(--accent-soft-hover) 0%, transparent 45%),
+            radial-gradient(circle at 82% 85%, rgba(6, 182, 212, 0.14) 0%, transparent 45%);
+          font-family: var(--font-sans);
+          color: var(--text-primary);
           padding: 24px 16px;
           box-sizing: border-box;
         }
         .login-card {
+          position: relative;
+          overflow: hidden;
           width: 100%;
           max-width: 460px;
-          background: #ffffff;
-          border: 1px solid #cbd5e1;
-          border-radius: 16px;
+          background: var(--bg-surface);
+          border: 1px solid var(--border-strong);
+          border-radius: 18px;
           padding: 36px 32px;
-          box-shadow: 0 20px 40px -12px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 23, 42, 0.04);
+          box-shadow: var(--shadow-lg);
           box-sizing: border-box;
+        }
+        .login-card::before {
+          content: "";
+          position: absolute;
+          top: 0;
+          left: 0;
+          right: 0;
+          height: 4px;
+          background: var(--brand-gradient);
         }
         .login-brand-header {
           text-align: center;
           margin-bottom: 28px;
         }
         .login-brand-icon {
-          width: 60px;
-          height: 60px;
+          width: 62px;
+          height: 62px;
           display: inline-flex;
           align-items: center;
           justify-content: center;
           margin-bottom: 12px;
-          filter: drop-shadow(0 6px 20px rgba(37, 99, 235, 0.35));
+          filter: drop-shadow(0 8px 22px var(--accent-glow));
         }
         .login-brand-title {
-          font-size: 24px;
+          font-family: var(--font-display);
+          font-size: 26px;
           font-weight: 800;
-          letter-spacing: -0.5px;
-          color: #0f172a;
+          letter-spacing: -0.02em;
+          background: var(--brand-gradient);
+          -webkit-background-clip: text;
+          -webkit-text-fill-color: transparent;
+          background-clip: text;
           margin: 0;
         }
         .login-brand-subtitle {
-          font-size: 13px;
-          color: #475569;
-          margin-top: 4px;
+          font-size: 13.5px;
+          color: var(--text-muted);
+          margin-top: 5px;
         }
         .login-alert {
           border-radius: 8px;
@@ -678,32 +696,32 @@ export default function LoginPage({
         }
         .form-label {
           display: block;
-          font-size: 12px;
-          font-weight: 600;
-          color: #334155;
+          font-size: 11.5px;
+          font-weight: 700;
+          color: var(--text-secondary);
           margin-bottom: 6px;
           text-transform: uppercase;
-          letter-spacing: 0.5px;
+          letter-spacing: 0.06em;
         }
         .input-wrapper {
           position: relative;
         }
         .login-input {
           width: 100%;
-          background: #f8fafc;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
+          background: var(--input-bg);
+          border: 1px solid var(--border-strong);
+          border-radius: 10px;
           padding: 11px 14px;
-          color: #0f172a;
+          color: var(--text-primary);
           font-size: 14px;
           outline: none;
-          transition: border-color 0.2s, box-shadow 0.2s;
+          transition: border-color 0.2s, box-shadow 0.2s, background-color 0.2s;
           box-sizing: border-box;
         }
         .login-input:focus {
-          border-color: #2563eb;
-          background: #ffffff;
-          box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+          border-color: var(--accent);
+          background: var(--bg-surface);
+          box-shadow: 0 0 0 3px var(--accent-soft);
         }
         .password-toggle-btn {
           position: absolute;
@@ -712,25 +730,28 @@ export default function LoginPage({
           transform: translateY(-50%);
           background: none;
           border: none;
-          color: #64748b;
+          color: var(--text-muted);
           cursor: pointer;
           font-size: 14px;
           padding: 4px;
         }
         .password-toggle-btn:hover {
-          color: #0f172a;
+          color: var(--text-primary);
         }
         .login-submit-btn {
           width: 100%;
-          background: #2563eb;
+          background: var(--brand-gradient);
           color: #ffffff;
           border: none;
-          border-radius: 8px;
+          border-radius: 10px;
           padding: 12px 16px;
-          font-size: 14px;
+          font-family: var(--font-display);
+          font-size: 14.5px;
           font-weight: 700;
+          letter-spacing: 0.01em;
           cursor: pointer;
-          transition: background 0.2s, transform 0.1s;
+          transition: background 0.2s, transform 0.14s, box-shadow 0.2s;
+          box-shadow: 0 4px 14px var(--accent-glow);
           margin-top: 6px;
           display: flex;
           align-items: center;
@@ -738,7 +759,9 @@ export default function LoginPage({
           gap: 8px;
         }
         .login-submit-btn:hover:not(:disabled) {
-          background: #1d4ed8;
+          background: var(--brand-gradient-hover);
+          transform: translateY(-1px);
+          box-shadow: 0 7px 20px var(--accent-glow);
         }
         .login-submit-btn:disabled {
           opacity: 0.6;
@@ -747,27 +770,28 @@ export default function LoginPage({
         .login-link-btn {
           background: none;
           border: none;
-          color: #2563eb;
+          color: var(--accent-text);
           font-size: 13px;
+          font-weight: 600;
           cursor: pointer;
           padding: 0;
           transition: color 0.15s;
         }
         .login-link-btn:hover {
-          color: #1d4ed8;
+          color: var(--accent-hover);
           text-decoration: underline;
         }
         .quick-roles-panel {
           margin-top: 24px;
           padding-top: 20px;
-          border-top: 1px solid #e2e8f0;
+          border-top: 1px solid var(--border);
         }
         .quick-roles-title {
           font-size: 11px;
           font-weight: 700;
-          color: #475569;
+          color: var(--text-muted);
           text-transform: uppercase;
-          letter-spacing: 0.6px;
+          letter-spacing: 0.06em;
           margin-bottom: 10px;
           text-align: center;
         }
@@ -777,11 +801,11 @@ export default function LoginPage({
           gap: 8px;
         }
         .quick-chip {
-          background: #f8fafc;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-strong);
+          border-radius: 10px;
           padding: 8px 10px;
-          color: #334155;
+          color: var(--text-secondary);
           font-size: 12px;
           font-weight: 600;
           cursor: pointer;
@@ -792,32 +816,32 @@ export default function LoginPage({
           gap: 2px;
         }
         .quick-chip:hover {
-          border-color: #2563eb;
-          background: #eff6ff;
-          color: #1e40af;
+          border-color: var(--accent);
+          background: var(--accent-soft);
+          color: var(--accent-text);
         }
         .quick-chip small {
           font-size: 10px;
-          color: #64748b;
+          color: var(--text-muted);
         }
         .channel-card {
           display: flex;
           align-items: center;
           gap: 12px;
           padding: 12px 14px;
-          background: #f8fafc;
-          border: 1px solid #cbd5e1;
-          border-radius: 8px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-strong);
+          border-radius: 10px;
           cursor: pointer;
           margin-bottom: 10px;
           transition: all 0.2s;
         }
         .channel-card:hover {
-          border-color: #2563eb;
+          border-color: var(--accent);
         }
         .channel-card.selected {
-          border-color: #2563eb;
-          background: #eff6ff;
+          border-color: var(--accent);
+          background: var(--accent-soft);
         }
         .timer-badge {
           display: inline-flex;
@@ -825,10 +849,11 @@ export default function LoginPage({
           gap: 6px;
           padding: 6px 12px;
           border-radius: 20px;
-          font-size: 13px;
+          font-family: var(--font-mono);
+          font-size: 12.5px;
           font-weight: 700;
-          background: #eff6ff;
-          color: #1d4ed8;
+          background: var(--accent-soft);
+          color: var(--accent-text);
           margin-bottom: 16px;
         }
         .timer-badge.warning {
@@ -844,7 +869,7 @@ export default function LoginPage({
           font-size: 22px;
           font-weight: 700;
           text-align: center;
-          font-family: monospace;
+          font-family: var(--font-mono);
         }
         .dev-preview-box {
           background: #fffbeb;

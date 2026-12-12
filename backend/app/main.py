@@ -343,6 +343,25 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             print(f"[DB] Table verification note: {exc}")
 
+        # Ensure per-device firewall targeting columns exist on existing databases
+        try:
+            from sqlalchemy import inspect as sa_inspect, text as sa_text
+            inspector = sa_inspect(engine)
+            if inspector.has_table("firewall_rules"):
+                existing_cols = {c["name"] for c in inspector.get_columns("firewall_rules")}
+                needed_cols = {
+                    "target_device_ip": "VARCHAR(64)",
+                    "target_device_mac": "VARCHAR(32)",
+                    "target_device_hostname": "VARCHAR(120)",
+                }
+                with engine.begin() as conn:
+                    for col_name, col_type in needed_cols.items():
+                        if col_name not in existing_cols:
+                            conn.execute(sa_text(f"ALTER TABLE firewall_rules ADD COLUMN {col_name} {col_type}"))
+                            print(f"[DB] Added column firewall_rules.{col_name}")
+        except Exception as col_exc:
+            print(f"[DB] FirewallRule column migration note: {col_exc}")
+
         db = SessionLocal()
         try:
             seed_default_users(db)

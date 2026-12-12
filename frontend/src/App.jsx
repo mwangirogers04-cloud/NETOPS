@@ -50,6 +50,7 @@ import {
   Radio,
   Moon,
   Sun,
+  Palette,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -223,6 +224,14 @@ function App() {
       return "light";
     }
   });
+  const [accentTheme, setAccentTheme] = useState(() => {
+    try {
+      const saved = localStorage.getItem("netops_accent");
+      return ["cobalt", "emerald", "violet", "amber", "rose"].includes(saved) ? saved : "cobalt";
+    } catch {
+      return "cobalt";
+    }
+  });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try {
       return localStorage.getItem("netops_sidebar_collapsed") === "true";
@@ -241,9 +250,26 @@ function App() {
     }
   }, [theme]);
 
+  useEffect(() => {
+    document.documentElement.setAttribute("data-accent", accentTheme);
+    try {
+      localStorage.setItem("netops_accent", accentTheme);
+    } catch {
+      // ignore
+    }
+  }, [accentTheme]);
+
   const toggleTheme = () => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   };
+
+  const ACCENT_OPTIONS = [
+    { id: "cobalt", label: "Cobalt Cyan", swatch: "linear-gradient(135deg, #2563eb, #06b6d4)" },
+    { id: "emerald", label: "Emerald Matrix", swatch: "linear-gradient(135deg, #059669, #14b8a6)" },
+    { id: "violet", label: "Royal Violet", swatch: "linear-gradient(135deg, #7c3aed, #4f46e5)" },
+    { id: "amber", label: "Amber Sunset", swatch: "linear-gradient(135deg, #f59e0b, #ea580c)" },
+    { id: "rose", label: "Rose Crimson", swatch: "linear-gradient(135deg, #e11d48, #db2777)" },
+  ];
 
   const toggleSidebar = () => {
     setSidebarCollapsed((prev) => {
@@ -3080,7 +3106,7 @@ const renderInlineScheduleRow = (device, colSpan = 10) => {
             <strong style={{ color: "#0f172a", fontSize: "13px" }}>
               Access Schedule for {device.hostname || device.ip_address || `Device #${device.id}`}
             </strong>
-            <span style={{ fontSize: "12px", color: "#475569", fontFamily: "monospace" }}>
+            <span style={{ fontSize: "12px", color: "#475569", fontFamily: "var(--font-mono)" }}>
               ({device.ip_address || "No IP"} • {device.mac_address})
             </span>
           </div>
@@ -3132,7 +3158,7 @@ const renderInlineScheduleRow = (device, colSpan = 10) => {
                   background: "#f1f5f9",
                   color: "#0f172a",
                   border: "1px solid #475569",
-                  fontFamily: "monospace",
+                  fontFamily: "var(--font-mono)",
                   fontWeight: "700",
                   fontSize: "13px",
                 }}
@@ -3157,7 +3183,7 @@ const renderInlineScheduleRow = (device, colSpan = 10) => {
                   background: "#f1f5f9",
                   color: "#0f172a",
                   border: "1px solid #475569",
-                  fontFamily: "monospace",
+                  fontFamily: "var(--font-mono)",
                   fontWeight: "700",
                   fontSize: "13px",
                 }}
@@ -3182,7 +3208,7 @@ const renderInlineScheduleRow = (device, colSpan = 10) => {
                   background: "#f1f5f9",
                   color: "#0f172a",
                   border: "1px solid #475569",
-                  fontFamily: "monospace",
+                  fontFamily: "var(--font-mono)",
                   fontWeight: "700",
                   fontSize: "13px",
                 }}
@@ -3215,7 +3241,7 @@ const renderInlineScheduleRow = (device, colSpan = 10) => {
                   background: "#f1f5f9",
                   color: "#0f172a",
                   border: "1px solid #475569",
-                  fontFamily: "monospace",
+                  fontFamily: "var(--font-mono)",
                   fontWeight: "700",
                   fontSize: "13px",
                 }}
@@ -3240,7 +3266,7 @@ const renderInlineScheduleRow = (device, colSpan = 10) => {
                   background: "#f1f5f9",
                   color: "#0f172a",
                   border: "1px solid #475569",
-                  fontFamily: "monospace",
+                  fontFamily: "var(--font-mono)",
                   fontWeight: "700",
                   fontSize: "13px",
                 }}
@@ -3265,7 +3291,7 @@ const renderInlineScheduleRow = (device, colSpan = 10) => {
                   background: "#f1f5f9",
                   color: "#0f172a",
                   border: "1px solid #475569",
-                  fontFamily: "monospace",
+                  fontFamily: "var(--font-mono)",
                   fontWeight: "700",
                   fontSize: "13px",
                 }}
@@ -5177,7 +5203,7 @@ const DevicesPage = () => {
                                   marginBottom: "4px",
                                 }}
                               >
-                                <span className="status-badge allowed" style={{ fontFamily: "monospace", fontSize: "11px" }}>
+                                <span className="status-badge allowed" style={{ fontFamily: "var(--font-mono)", fontSize: "11px" }}>
                                   {schedule.start_time} - {schedule.end_time}
                                 </span>
                                 <div className="device-secondary">
@@ -5941,7 +5967,7 @@ const LanScannerPage = () => {
                           padding: detectedSubnet ? "4px 26px 4px 8px" : "4px 8px",
                           borderRadius: "6px",
                           fontSize: "12px",
-                          fontFamily: "monospace",
+                          fontFamily: "var(--font-mono)",
                           width: "156px",
                         }}
                         title="Enter any custom IPv4 CIDR subnet (e.g. 192.168.0.0/24, 192.168.1.0/24, 10.0.0.0/24)"
@@ -6028,7 +6054,7 @@ const LanScannerPage = () => {
                             color: detectedSubnet === preset ? "#ffffff" : "#475569",
                             fontWeight: detectedSubnet === preset ? "700" : "500",
                             cursor: "pointer",
-                            fontFamily: "monospace",
+                            fontFamily: "var(--font-mono)",
                           }}
                         >
                           {preset}
@@ -6372,7 +6398,7 @@ const LanScannerPage = () => {
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                          <span style={{ fontWeight: "800", color: "#b91c1c", fontFamily: "monospace", fontSize: "13px" }}>
+                          <span style={{ fontWeight: "800", color: "#b91c1c", fontFamily: "var(--font-mono)", fontSize: "13px" }}>
                             {dupIp}
                           </span>
                           <span style={{ fontSize: "11px", color: "#64748b", fontWeight: "600" }}>is shared by:</span>
@@ -6380,7 +6406,7 @@ const LanScannerPage = () => {
                             <span key={cDev.id} style={{ display: "inline-flex", alignItems: "center", gap: "4px", fontSize: "12px" }}>
                               {cIdx > 0 && <Zap size={12} color="#ef4444" />}
                               <strong style={{ color: "#0f172a" }}>{cDev.hostname || `Device #${cDev.id}`}</strong>
-                              <span style={{ fontFamily: "monospace", fontSize: "11px", color: "#475569" }}>({cDev.mac_address})</span>
+                              <span style={{ fontFamily: "var(--font-mono)", fontSize: "11px", color: "#475569" }}>({cDev.mac_address})</span>
                               {cDev.network_interface && (
                                 <span style={{ fontSize: "10px", padding: "1px 5px", borderRadius: "3px", background: "#f1f5f9", color: "#475569" }}>
                                   {cDev.network_interface}
@@ -6872,7 +6898,7 @@ const LanScannerPage = () => {
                               style={{
                                 fontSize: "14px",
                                 fontWeight: "700",
-                                fontFamily: "monospace",
+                                fontFamily: "var(--font-mono)",
                                 color: hasIpConflict ? "#dc2626" : "#2563eb",
                               }}
                             >
@@ -6962,7 +6988,7 @@ const LanScannerPage = () => {
                       <td>
                         <span
                           style={{
-                            fontFamily: "monospace",
+                            fontFamily: "var(--font-mono)",
                             fontSize: "12px",
                             color: "#475569",
                           }}
@@ -9947,7 +9973,7 @@ return (
                                 )}
                               </td>
                               <td>
-                                <strong style={{ color: "#0284c7", fontFamily: "monospace", fontSize: "13px" }}>
+                                <strong style={{ color: "#0284c7", fontFamily: "var(--font-mono)", fontSize: "13px" }}>
                                   {s.duration_formatted}
                                 </strong>
                               </td>
@@ -10117,7 +10143,7 @@ return (
                                       background: "#f1f5f9",
                                       color: "#1e293b",
                                       border: "1px solid #cbd5e1",
-                                      fontFamily: "monospace",
+                                      fontFamily: "var(--font-mono)",
                                     }}>
                                       #{ev.user_id}
                                     </span>
@@ -10234,7 +10260,7 @@ return (
                                 <td style={{ fontSize: "12px", color: "#1e293b", maxWidth: "400px", lineHeight: "1.4" }}>
                                   {ev.details || ev.message}
                                 </td>
-                                <td style={{ whiteSpace: "nowrap", fontSize: "12px", color: "#475569", fontFamily: "monospace" }}>
+                                <td style={{ whiteSpace: "nowrap", fontSize: "12px", color: "#475569", fontFamily: "var(--font-mono)" }}>
                                   {ev.created_at ? ev.created_at.replace("T", " ").slice(0, 19) : "—"}
                                 </td>
                               </tr>
@@ -10339,7 +10365,7 @@ return (
                                     background: "#f1f5f9",
                                     color: "#1e293b",
                                     border: "1px solid #cbd5e1",
-                                    fontFamily: "monospace",
+                                    fontFamily: "var(--font-mono)",
                                   }}>
                                     #{ev.user_id}
                                   </span>
@@ -10458,7 +10484,7 @@ return (
                               <td style={{ textAlign: "center" }}>
                                 {ev.device_id ? <code>#{ev.device_id}</code> : <span style={{ color: "#94a3b8" }}>—</span>}
                               </td>
-                              <td style={{ whiteSpace: "nowrap", fontSize: "12px", color: "#475569", fontFamily: "monospace" }}>
+                              <td style={{ whiteSpace: "nowrap", fontSize: "12px", color: "#475569", fontFamily: "var(--font-mono)" }}>
                                 {ev.created_at ? ev.created_at.replace("T", " ").slice(0, 19) : "—"}
                               </td>
                             </tr>
@@ -11168,7 +11194,7 @@ return (
                       value={form.management_url}
                       onChange={(e) => setForm({ ...form, management_url: e.target.value })}
                       placeholder={curVendorMeta.url_placeholder || "https://192.168.0.1"}
-                      style={{ width: "100%", padding: "10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "monospace", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
+                      style={{ width: "100%", padding: "10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "var(--font-mono)", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
                     />
                   </div>
                 </div>
@@ -11184,7 +11210,7 @@ return (
                         value={form.api_key}
                         onChange={(e) => setForm({ ...form, api_key: e.target.value })}
                         placeholder="Enter API token (e.g. FortiOS REST token or pfSense key)"
-                        style={{ width: "100%", padding: "10px 42px 10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "monospace", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
+                        style={{ width: "100%", padding: "10px 42px 10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "var(--font-mono)", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
                       />
                       <button
                         type="button"
@@ -11250,7 +11276,7 @@ return (
                       type="text"
                       value={form.quarantine_group}
                       onChange={(e) => setForm({ ...form, quarantine_group: e.target.value })}
-                      style={{ width: "100%", padding: "10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "monospace", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
+                      style={{ width: "100%", padding: "10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "var(--font-mono)", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
                     />
                   </div>
                   <div>
@@ -11261,7 +11287,7 @@ return (
                       type="text"
                       value={form.quarantine_rule}
                       onChange={(e) => setForm({ ...form, quarantine_rule: e.target.value })}
-                      style={{ width: "100%", padding: "10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "monospace", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
+                      style={{ width: "100%", padding: "10px 12px", background: "#ffffff", border: "1.5px solid #94a3b8", borderRadius: "6px", color: "#0f172a", fontSize: "13px", fontFamily: "var(--font-mono)", fontWeight: "600", outline: "none", boxSizing: "border-box" }}
                     />
                   </div>
                 </div>
@@ -11520,7 +11546,7 @@ return (
                     }
                     value={notifForm.webhook_url || ""}
                     onChange={(e) => setNotifForm({ ...notifForm, webhook_url: e.target.value })}
-                    style={{ width: "100%", padding: "8px 10px", background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: "6px", color: "#0f172a", fontSize: "12px", fontFamily: "monospace" }}
+                    style={{ width: "100%", padding: "8px 10px", background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: "6px", color: "#0f172a", fontSize: "12px", fontFamily: "var(--font-mono)" }}
                   />
                 </div>
 
@@ -11930,7 +11956,7 @@ return (
                     placeholder="Enter RADIUS shared secret..."
                     value={radiusForm.shared_secret || ""}
                     onChange={(e) => setRadiusForm({ ...radiusForm, shared_secret: e.target.value })}
-                    style={{ width: "100%", padding: "8px 10px", background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: "6px", color: "#0f172a", fontSize: "12px", fontFamily: "monospace" }}
+                    style={{ width: "100%", padding: "8px 10px", background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: "6px", color: "#0f172a", fontSize: "12px", fontFamily: "var(--font-mono)" }}
                   />
                 </div>
 
@@ -12012,7 +12038,7 @@ return (
                       placeholder="e.g. 00:1A:2B:3C:4D:5E or select below..."
                       value={radiusSimMac}
                       onChange={(e) => setRadiusSimMac(e.target.value)}
-                      style={{ flex: 1, padding: "8px 10px", background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: "6px", color: "#0f172a", fontSize: "12px", fontFamily: "monospace" }}
+                      style={{ flex: 1, padding: "8px 10px", background: "#ffffff", border: "1px solid #cbd5e1", borderRadius: "6px", color: "#0f172a", fontSize: "12px", fontFamily: "var(--font-mono)" }}
                     />
                     <select
                       onChange={(e) => { if (e.target.value) setRadiusSimMac(e.target.value); }}
@@ -12071,7 +12097,7 @@ return (
                     <div style={{ fontSize: "11px", color: "#64748b", marginBottom: "8px" }}>
                       {radiusSimResult.reason}
                     </div>
-                    <div style={{ background: "#0f172a", color: "#38bdf8", padding: "8px 10px", borderRadius: "6px", fontFamily: "monospace", fontSize: "11px", lineHeight: "1.4" }}>
+                    <div style={{ background: "#0f172a", color: "#38bdf8", padding: "8px 10px", borderRadius: "6px", fontFamily: "var(--font-mono)", fontSize: "11px", lineHeight: "1.4" }}>
                       <div>RADIUS User-Name: {radiusSimResult.radius_username}</div>
                       {Object.entries(radiusSimResult.radius_attributes || {}).map(([k, v]) => (
                         <div key={k} style={{ color: "#a5f3fc" }}>{k} = {v}</div>
@@ -12163,7 +12189,7 @@ return (
                         <ClipboardList size={12} style={{ marginRight: "4px" }} /> Copy Config
                       </button>
                     </div>
-                    <pre style={{ background: "#0f172a", color: "#e2e8f0", padding: "10px", borderRadius: "6px", fontSize: "11px", maxHeight: "200px", overflowY: "auto", fontFamily: "monospace" }}>
+                    <pre style={{ background: "#0f172a", color: "#e2e8f0", padding: "10px", borderRadius: "6px", fontSize: "11px", maxHeight: "200px", overflowY: "auto", fontFamily: "var(--font-mono)" }}>
                       {radiusUsersConfig || radiusClientsConfig}
                     </pre>
                   </div>
@@ -12771,10 +12797,10 @@ const Dashboard = () => {
                       </td>
 
                       <td>
-                        <div style={{ fontWeight: "600", fontFamily: "monospace", fontSize: "12px", color: "#1e293b" }}>
+                        <div style={{ fontWeight: "600", fontFamily: "var(--font-mono)", fontSize: "12px", color: "#1e293b" }}>
                           {device.ip_address || "—"}
                         </div>
-                        <div style={{ fontSize: "11px", fontFamily: "monospace", color: "#64748b" }}>
+                        <div style={{ fontSize: "11px", fontFamily: "var(--font-mono)", color: "#64748b" }}>
                           {device.mac_address || "—"}
                         </div>
                       </td>
@@ -15804,7 +15830,7 @@ const EndpointUpdatesPage = () => {
                               }}
                             >
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
-                                <span style={{ fontWeight: "700", color: "#1e293b", fontFamily: "monospace", fontSize: "12px" }}>
+                                <span style={{ fontWeight: "700", color: "#1e293b", fontFamily: "var(--font-mono)", fontSize: "12px" }}>
                                   {update.package_name || update.name}
                                 </span>
                                 <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
@@ -15842,7 +15868,7 @@ const EndpointUpdatesPage = () => {
                         padding: "12px",
                         borderRadius: "6px",
                         fontSize: "12px",
-                        fontFamily: "monospace",
+                        fontFamily: "var(--font-mono)",
                         maxHeight: "220px",
                         overflowY: "auto",
                         whiteSpace: "pre-wrap",
@@ -16139,7 +16165,7 @@ const EndpointUpdatesPage = () => {
             </div>
             <div>
               <span style={{ color: "#64748b", fontSize: "11px", textTransform: "uppercase" }}>MAC Address</span>
-              <div style={{ fontWeight: "700", color: "#0f172a", fontFamily: "monospace" }}>{dev.mac_address || "—"}</div>
+              <div style={{ fontWeight: "700", color: "#0f172a", fontFamily: "var(--font-mono)" }}>{dev.mac_address || "—"}</div>
             </div>
             <div>
               <span style={{ color: "#64748b", fontSize: "11px", textTransform: "uppercase" }}>Interface</span>
@@ -16448,7 +16474,7 @@ const EndpointUpdatesPage = () => {
           <div style={{ overflowY: "auto", padding: "16px 0", flex: 1 }}>
             {/* Device Context Card */}
             <div style={{ background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "8px", padding: "12px 16px", marginBottom: "16px", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: "10px", fontSize: "12px" }}>
-              <div><span style={{ color: "#64748b" }}>MAC Address:</span> <br/><strong style={{ fontFamily: "monospace" }}>{dev.mac_address}</strong></div>
+              <div><span style={{ color: "#64748b" }}>MAC Address:</span> <br/><strong style={{ fontFamily: "var(--font-mono)" }}>{dev.mac_address}</strong></div>
               <div><span style={{ color: "#64748b" }}>IP Address:</span> <br/><strong>{dev.ip_address || "None"}</strong></div>
               <div><span style={{ color: "#64748b" }}>Vendor / Hardware:</span> <br/><strong>{dev.vendor || "Generic Endpoint"}</strong></div>
               <div><span style={{ color: "#64748b" }}>Device Type / VLAN:</span> <br/><strong>{dev.device_type?.toUpperCase() || "UNKNOWN"} • VLAN {dev.vlan_id || 90}</strong></div>
@@ -16508,7 +16534,7 @@ const EndpointUpdatesPage = () => {
                         <div key={v.cve_id} style={{ background: "#ffffff", border: `1px solid ${vColor.border}`, borderRadius: "8px", padding: "14px", boxShadow: "0 1px 3px rgba(0,0,0,0.04)" }}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "8px", marginBottom: "6px" }}>
                             <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                              <span style={{ background: vColor.badge || "#dc2626", color: "#fff", padding: "2px 8px", borderRadius: "4px", fontSize: "11px", fontWeight: "800", fontFamily: "monospace" }}>
+                              <span style={{ background: vColor.badge || "#dc2626", color: "#fff", padding: "2px 8px", borderRadius: "4px", fontSize: "11px", fontWeight: "800", fontFamily: "var(--font-mono)" }}>
                                 {v.cve_id}
                               </span>
                               <span style={{ fontSize: "12px", fontWeight: "700", color: "#475569" }}>
@@ -16708,7 +16734,7 @@ const EndpointUpdatesPage = () => {
                 <Terminal size={14} style={{ marginRight: "6px" }} /> Linux / macOS / WSL (Live 1-Liner)
               </div>
               <div style={{ background: "#020617", border: "1px solid #1e293b", borderRadius: "6px", padding: "10px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "monospace" }}>
+                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "var(--font-mono)" }}>
                   {curlCmd}
                 </code>
                 <button
@@ -16732,7 +16758,7 @@ const EndpointUpdatesPage = () => {
                 <Laptop size={14} style={{ marginRight: "6px" }} /> Windows PowerShell (Live 1-Liner)
               </div>
               <div style={{ background: "#020617", border: "1px solid #1e293b", borderRadius: "6px", padding: "10px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "monospace" }}>
+                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "var(--font-mono)" }}>
                   {winCmd}
                 </code>
                 <button
@@ -16893,7 +16919,7 @@ const EndpointUpdatesPage = () => {
                 <Laptop size={14} style={{ marginRight: "6px" }} /> Windows PowerShell (1-Click Run as Administrator)
               </div>
               <div style={{ background: "#020617", border: "1px solid #1e293b", borderRadius: "6px", padding: "10px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "monospace" }}>
+                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "var(--font-mono)" }}>
                   {winPowershellCmd}
                 </code>
                 <button
@@ -16917,7 +16943,7 @@ const EndpointUpdatesPage = () => {
                 <Terminal size={14} style={{ marginRight: "6px" }} /> Linux Terminal (Debian / Ubuntu / Kali / Fedora)
               </div>
               <div style={{ background: "#020617", border: "1px solid #1e293b", borderRadius: "6px", padding: "10px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "monospace" }}>
+                <code style={{ fontSize: "12px", color: "#a5f3fc", wordBreak: "break-all", fontFamily: "var(--font-mono)" }}>
                   {linuxCurlCmd}
                 </code>
                 <button
@@ -17021,14 +17047,11 @@ const EndpointUpdatesPage = () => {
 
         body {
           min-height: 100vh;
-          background: var(--bg-app);
+          background-color: var(--bg-app);
+          background-image: var(--bg-app-gradient);
+          background-attachment: fixed;
           color: var(--text-primary);
-          font-family:
-            Inter,
-            -apple-system,
-            BlinkMacSystemFont,
-            "Segoe UI",
-            sans-serif;
+          font-family: var(--font-sans);
         }
 
         button,
@@ -17050,7 +17073,7 @@ const EndpointUpdatesPage = () => {
         .app {
           min-height: 100vh;
           display: flex;
-          background: var(--bg-app);
+          background: transparent;
           color: var(--text-primary);
         }
 
@@ -17061,7 +17084,7 @@ const EndpointUpdatesPage = () => {
         .sidebar {
           width: 244px;
           min-height: 100vh;
-          background: var(--bg-surface);
+          background: var(--bg-sidebar);
           border-right: 1px solid var(--border);
           display: flex;
           flex-direction: column;
@@ -17103,22 +17126,28 @@ const EndpointUpdatesPage = () => {
           justify-content: center;
           margin-right: 10px;
           flex-shrink: 0;
-          filter: drop-shadow(0 2px 6px rgba(37, 99, 235, 0.32));
+          filter: drop-shadow(0 3px 10px var(--accent-glow));
         }
 
         .brand-name {
-          font-size: 15px;
+          font-family: var(--font-display);
+          font-size: 16.5px;
           font-weight: 800;
-          letter-spacing: 0.02em;
-          color: var(--text-primary);
+          letter-spacing: 0.04em;
+          background: var(--brand-gradient);
+          -webkit-background-clip: text;
+          -webkit-text-fill-color: transparent;
+          background-clip: text;
           line-height: 1.1;
         }
 
         .brand-subtitle {
-          font-size: 10px;
+          font-family: var(--font-mono);
+          font-size: 9.5px;
+          font-weight: 600;
           color: var(--text-muted);
-          margin-top: 2px;
-          letter-spacing: 0.6px;
+          margin-top: 3px;
+          letter-spacing: 0.09em;
           text-transform: uppercase;
           white-space: nowrap;
         }
@@ -17209,6 +17238,7 @@ const EndpointUpdatesPage = () => {
           background: var(--accent-soft);
           color: var(--accent-text);
           font-weight: 700;
+          box-shadow: inset 0 0 0 1px var(--accent-border);
         }
 
         .nav-item.active::before {
@@ -17217,9 +17247,10 @@ const EndpointUpdatesPage = () => {
           left: 0;
           top: 6px;
           bottom: 6px;
-          width: 3px;
-          border-radius: 0 3px 3px 0;
-          background: var(--accent);
+          width: 3.5px;
+          border-radius: 0 4px 4px 0;
+          background: var(--brand-gradient);
+          box-shadow: 0 0 8px var(--accent-glow);
         }
 
         .sidebar.collapsed .nav-item {
@@ -17412,8 +17443,8 @@ const EndpointUpdatesPage = () => {
           min-height: 66px;
           border-bottom: 1px solid var(--border);
           background: var(--bg-topbar);
-          backdrop-filter: blur(10px);
-          -webkit-backdrop-filter: blur(10px);
+          backdrop-filter: blur(14px);
+          -webkit-backdrop-filter: blur(14px);
           display: flex;
           align-items: center;
           justify-content: space-between;
@@ -17424,6 +17455,37 @@ const EndpointUpdatesPage = () => {
           z-index: 20;
           box-shadow: var(--shadow-sm);
           flex-wrap: wrap;
+        }
+
+        .accent-switcher-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          padding: 4px 9px;
+          border-radius: 999px;
+          border: 1px solid var(--border-strong);
+          background: var(--bg-subtle);
+          color: var(--text-muted);
+        }
+
+        .accent-swatch-btn {
+          width: 14px;
+          height: 14px;
+          border-radius: 50%;
+          border: 2px solid transparent;
+          padding: 0;
+          cursor: pointer;
+          transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+        }
+
+        .accent-swatch-btn:hover {
+          transform: scale(1.2);
+        }
+
+        .accent-swatch-btn.selected {
+          border-color: var(--text-primary);
+          transform: scale(1.18);
+          box-shadow: 0 0 0 2px var(--bg-surface), 0 0 8px var(--accent-glow);
         }
 
         .topbar-left {
@@ -17448,10 +17510,11 @@ const EndpointUpdatesPage = () => {
         }
 
         .topbar-title {
+          font-family: var(--font-display);
           color: var(--text-primary);
-          font-size: 16px;
+          font-size: 16.5px;
           font-weight: 800;
-          letter-spacing: -0.01em;
+          letter-spacing: -0.02em;
           white-space: nowrap;
         }
 
@@ -17657,17 +17720,19 @@ const EndpointUpdatesPage = () => {
         }
 
         .page-title {
+          font-family: var(--font-display);
           color: var(--text-primary);
-          font-size: 24px;
+          font-size: 25px;
           font-weight: 800;
-          letter-spacing: -0.02em;
+          letter-spacing: -0.025em;
+          line-height: 1.18;
         }
 
         .page-description {
-          margin-top: 4px;
+          margin-top: 5px;
           color: var(--text-muted);
-          font-size: 13px;
-          line-height: 1.45;
+          font-size: 13.5px;
+          line-height: 1.5;
         }
 
         .connection-indicator {
@@ -17707,13 +17772,31 @@ const EndpointUpdatesPage = () => {
         }
 
         .stat-card {
+          position: relative;
+          overflow: hidden;
           background: var(--bg-surface);
           border: 1px solid var(--border);
-          border-radius: 12px;
+          border-radius: 14px;
           padding: 18px 20px;
           min-height: 128px;
           box-shadow: var(--shadow-sm);
           transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+        }
+
+        .stat-card::before {
+          content: "";
+          position: absolute;
+          top: 0;
+          left: 0;
+          right: 0;
+          height: 3px;
+          background: var(--brand-gradient);
+          opacity: 0.78;
+          transition: opacity 0.18s ease;
+        }
+
+        .stat-card:hover::before {
+          opacity: 1;
         }
 
         .stat-card-clickable {
@@ -17721,7 +17804,7 @@ const EndpointUpdatesPage = () => {
         }
 
         .stat-card-clickable:hover {
-          border-color: var(--accent);
+          border-color: var(--accent-border);
           transform: translateY(-2px);
           box-shadow: var(--shadow-md);
         }
@@ -17729,17 +17812,20 @@ const EndpointUpdatesPage = () => {
         .stat-title {
           color: var(--text-muted);
           font-size: 11px;
-          font-weight: 800;
-          letter-spacing: 0.7px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
         }
 
         .stat-value {
+          font-family: var(--font-display);
+          font-variant-numeric: tabular-nums;
           color: var(--text-primary);
-          font-size: 30px;
+          font-size: 31px;
           line-height: 1.05;
           font-weight: 800;
           margin-top: 10px;
-          letter-spacing: -0.02em;
+          letter-spacing: -0.03em;
         }
 
         .stat-subtitle {
@@ -17765,7 +17851,7 @@ const EndpointUpdatesPage = () => {
         .panel {
           background: var(--bg-surface);
           border: 1px solid var(--border);
-          border-radius: 12px;
+          border-radius: 14px;
           overflow: hidden;
           margin-bottom: 20px;
           box-shadow: var(--shadow-sm);
@@ -17779,13 +17865,15 @@ const EndpointUpdatesPage = () => {
           justify-content: space-between;
           gap: 15px;
           border-bottom: 1px solid var(--border);
+          background: var(--bg-subtle);
         }
 
         .panel-title {
+          font-family: var(--font-display);
           color: var(--text-primary);
-          font-size: 14.5px;
+          font-size: 15px;
           font-weight: 800;
-          letter-spacing: -0.01em;
+          letter-spacing: -0.015em;
         }
 
         .panel-subtitle {
@@ -17881,9 +17969,10 @@ const EndpointUpdatesPage = () => {
         }
 
         .vlan-mini-id {
+          font-family: var(--font-mono);
           color: var(--accent-text);
           font-size: 11px;
-          font-weight: 800;
+          font-weight: 700;
         }
 
         .vlan-mini-name {
@@ -17976,15 +18065,16 @@ const EndpointUpdatesPage = () => {
         }
 
         .primary-button {
-          border: 1px solid var(--accent);
-          background: var(--accent);
+          border: 1px solid transparent;
+          background: var(--brand-gradient);
           color: #ffffff;
-          box-shadow: 0 1px 2px rgba(37, 99, 235, 0.25);
+          box-shadow: 0 2px 8px var(--accent-glow);
         }
 
         .primary-button:hover:not(:disabled) {
-          background: var(--accent-hover);
-          border-color: var(--accent-hover);
+          background: var(--brand-gradient-hover);
+          transform: translateY(-1px);
+          box-shadow: 0 5px 14px var(--accent-glow);
         }
 
         .secondary-button {
@@ -18068,12 +18158,14 @@ const EndpointUpdatesPage = () => {
           z-index: 10;
           background: var(--table-header-bg);
           color: var(--table-header-text);
+          font-family: var(--font-display);
           text-align: left;
           padding: 12px 14px;
           font-size: 11px;
-          font-weight: 800;
-          letter-spacing: 0.05em;
-          border-bottom: 2px solid var(--border-strong);
+          font-weight: 700;
+          letter-spacing: 0.06em;
+          text-transform: uppercase;
+          border-bottom: 2px solid var(--accent);
           white-space: nowrap;
         }
 
@@ -18082,6 +18174,7 @@ const EndpointUpdatesPage = () => {
           border-bottom: 1px solid var(--border);
           color: var(--text-secondary);
           font-size: 12.5px;
+          font-variant-numeric: tabular-nums;
           vertical-align: middle;
         }
 
@@ -18104,8 +18197,9 @@ const EndpointUpdatesPage = () => {
         }
 
         .device-secondary {
+          font-family: var(--font-mono);
           color: var(--text-muted);
-          font-size: 11.5px;
+          font-size: 11px;
           margin-top: 2px;
         }
 
@@ -18255,6 +18349,60 @@ const EndpointUpdatesPage = () => {
           border-color: rgba(96, 165, 250, 0.45);
         }
 
+        [data-theme="dark"] .type-badge.ip_phone,
+        [data-theme="dark"] .type-badge.phone,
+        [data-theme="dark"] .type-badge.voip {
+          color: #34d399;
+          background: rgba(16, 185, 129, 0.18);
+          border-color: rgba(52, 211, 153, 0.45);
+        }
+
+        [data-theme="dark"] .type-badge.cctv {
+          color: #c4b5fd;
+          background: rgba(139, 92, 246, 0.18);
+          border-color: rgba(167, 139, 250, 0.45);
+        }
+
+        [data-theme="dark"] .type-badge.printer {
+          color: #67e8f9;
+          background: rgba(6, 182, 212, 0.18);
+          border-color: rgba(34, 211, 238, 0.45);
+        }
+
+        [data-theme="dark"] .type-badge.server {
+          color: #a5b4fc;
+          background: rgba(99, 102, 241, 0.18);
+          border-color: rgba(129, 140, 248, 0.45);
+        }
+
+        [data-theme="dark"] .type-badge.access_point,
+        [data-theme="dark"] .type-badge.ap,
+        [data-theme="dark"] .type-badge.wifi_ap {
+          color: #5eead4;
+          background: rgba(20, 184, 166, 0.18);
+          border-color: rgba(45, 212, 191, 0.45);
+        }
+
+        [data-theme="dark"] .device-icon.computer {
+          background: rgba(59, 130, 246, 0.2);
+          color: #93c5fd;
+        }
+
+        [data-theme="dark"] .device-icon.camera {
+          background: rgba(139, 92, 246, 0.2);
+          color: #c4b5fd;
+        }
+
+        [data-theme="dark"] .device-icon.printer {
+          background: rgba(6, 182, 212, 0.2);
+          color: #67e8f9;
+        }
+
+        [data-theme="dark"] .device-icon.unknown {
+          background: rgba(245, 158, 11, 0.2);
+          color: #fbbf24;
+        }
+
         .device-filter-bar {
           margin-bottom: 14px;
           display: flex;
@@ -18376,9 +18524,10 @@ const EndpointUpdatesPage = () => {
         }
 
         .vlan-number {
+          font-family: var(--font-mono);
           color: var(--accent-text);
           font-size: 11.5px;
-          font-weight: 800;
+          font-weight: 700;
         }
 
         .vlan-name {
@@ -18452,8 +18601,9 @@ const EndpointUpdatesPage = () => {
           border-radius: 7px;
           background: var(--accent-soft);
           color: var(--accent-text);
+          font-family: var(--font-mono);
           font-size: 11px;
-          font-weight: 800;
+          font-weight: 700;
         }
 
         .vlan-policy-name {
@@ -18555,6 +18705,7 @@ const EndpointUpdatesPage = () => {
         }
 
         .settings-row code {
+          font-family: var(--font-mono);
           color: var(--accent-text);
           font-size: 11.5px;
           word-break: break-all;
@@ -19360,6 +19511,27 @@ const EndpointUpdatesPage = () => {
                 {theme === "dark" ? <Sun size={13} color="#fbbf24" /> : <Moon size={13} />}
                 {theme === "dark" ? "Light" : "Dark"}
               </button>
+
+              <div
+                className="accent-switcher-pill"
+                role="group"
+                aria-label="Accent color theme"
+                title="Choose NetOps accent color palette"
+              >
+                <Palette size={13} />
+                {ACCENT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setAccentTheme(opt.id)}
+                    className={`accent-swatch-btn${accentTheme === opt.id ? " selected" : ""}`}
+                    style={{ background: opt.swatch }}
+                    title={`Accent theme: ${opt.label}`}
+                    aria-label={`Set accent color to ${opt.label}`}
+                    aria-pressed={accentTheme === opt.id}
+                  />
+                ))}
+              </div>
 
               <button
                 type="button"

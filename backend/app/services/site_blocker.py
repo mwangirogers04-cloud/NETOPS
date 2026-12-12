@@ -21,6 +21,7 @@ import logging
 import os
 import platform
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -36,7 +37,7 @@ MARKER_END = "# <<< NETOPS-SITE-BLOCKER END"
 IPTABLES_CHAIN = "NETOPS_SITE_BLOCK"
 
 _LOCK = threading.Lock()
-_LAST_APPLIED_DOMAINS: frozenset[str] | None = None
+_LAST_APPLIED_STATE: tuple[frozenset[str], tuple[tuple[str, tuple[str, ...]], ...]] | None = None
 
 _PROTECTED_DOMAINS = {
     "localhost",
@@ -315,9 +316,15 @@ def resolve_public_ips_for_domains(domains: Iterable[str]) -> tuple[list[str], l
 
 
 def _run_iptables_cmd(binary: str, args: list[str]) -> subprocess.CompletedProcess | None:
+    bin_path = shutil.which(binary) or f"/usr/sbin/{binary}"
+    if not os.path.exists(bin_path):
+        return None
+    cmd = [bin_path, *args]
+    if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+        cmd = ["sudo", "-n", *cmd]
     try:
         return subprocess.run(
-            [binary, *args],
+            cmd,
             capture_output=True,
             text=True,
             check=False,
@@ -327,8 +334,13 @@ def _run_iptables_cmd(binary: str, args: list[str]) -> subprocess.CompletedProce
         return None
 
 
-def _sync_iptables_chain(binary: str, ips: list[str]) -> tuple[bool, int]:
-    """Create/flush NETOPS_SITE_BLOCK chain and populate reject/drop rules for the given IPs."""
+def _sync_iptables_chain(
+    binary: str,
+    ips: list[str],
+    per_client_ips: dict[str, list[str]] | None = None,
+) -> tuple[bool, int]:
+    """Create/flush NETOPS_SITE_BLOCK chain and populate reject/drop rules for global & per-client IPs."""
+    is_v6 = (binary == "ip6tables")
     # Check if binary is available and we have permission
     chk = _run_iptables_cmd(binary, ["-L", IPTABLES_CHAIN, "-n"])
     if chk is None:
@@ -338,7 +350,7 @@ def _sync_iptables_chain(binary: str, ips: list[str]) -> tuple[bool, int]:
         # Chain might not exist yet; try creating it
         create_res = _run_iptables_cmd(binary, ["-N", IPTABLES_CHAIN])
         if create_res is None or create_res.returncode != 0:
-            # No root permission or iptables unavailable
+            # No root/sudo permission or iptables unavailable
             return False, 0
 
     # Ensure chain is hooked into OUTPUT and FORWARD
@@ -358,6 +370,24 @@ def _sync_iptables_chain(binary: str, ips: list[str]) -> tuple[bool, int]:
         r2 = _run_iptables_cmd(binary, ["-A", IPTABLES_CHAIN, "-d", ip, "-p", "udp", "-j", "DROP"])
         if (r1 and r1.returncode == 0) or (r2 and r2.returncode == 0):
             added += 1
+
+    # Per-computer rules: deny ONLY traffic originating from that specific client IP to those site IPs
+    for client_ip, dest_ips in (per_client_ips or {}).items():
+        if not client_ip or not dest_ips:
+            continue
+        if (":" in client_ip) != is_v6:
+            continue
+        for dip in dest_ips:
+            r1 = _run_iptables_cmd(
+                binary,
+                ["-A", IPTABLES_CHAIN, "-s", client_ip, "-d", dip, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"],
+            )
+            r2 = _run_iptables_cmd(
+                binary,
+                ["-A", IPTABLES_CHAIN, "-s", client_ip, "-d", dip, "-p", "udp", "-j", "DROP"],
+            )
+            if (r1 and r1.returncode == 0) or (r2 and r2.returncode == 0):
+                added += 1
 
     return True, added
 
@@ -397,21 +427,36 @@ def apply_blocked_domains(
     force: bool = False,
     hosts_path: Path | None = None,
     enable_firewall: bool = True,
+    per_client_domains: dict[str, list[str]] | None = None,
 ) -> dict:
     """
     Idempotently enforce the exact list of blocked domains on this machine:
-    - Updates /etc/hosts (or Windows hosts) sinkhole block
-    - On Linux with root privileges, updates iptables/ip6tables NETOPS_SITE_BLOCK chain
-      to defeat browser DoH and active HTTP/2/QUIC connections
+    - Updates /etc/hosts (or Windows hosts) sinkhole block for global/local domains
+    - On Linux (root or sudo -n iptables), updates iptables/ip6tables NETOPS_SITE_BLOCK chain
+      to defeat browser DoH and active HTTP/2/QUIC connections, including per-client source-IP rules
     - Flushes OS DNS caches
     """
-    global _LAST_APPLIED_DOMAINS
+    global _LAST_APPLIED_STATE
 
     cleaned = sorted({d for d in (normalize_block_domain(x) for x in (domains or [])) if d})
     cleaned_set = frozenset(cleaned)
 
+    norm_per_client: dict[str, list[str]] = {}
+    for client_ip, dom_list in (per_client_domains or {}).items():
+        cip = (client_ip or "").strip()
+        if not cip:
+            continue
+        c_doms = sorted({d for d in (normalize_block_domain(x) for x in (dom_list or [])) if d})
+        if c_doms:
+            norm_per_client[cip] = c_doms
+
+    state_key = (
+        cleaned_set,
+        tuple((k, tuple(v)) for k, v in sorted(norm_per_client.items())),
+    )
+
     with _LOCK:
-        if not force and _LAST_APPLIED_DOMAINS is not None and cleaned_set == _LAST_APPLIED_DOMAINS:
+        if not force and _LAST_APPLIED_STATE is not None and state_key == _LAST_APPLIED_STATE:
             return {
                 "status": "unchanged",
                 "domains_count": len(cleaned),
@@ -426,23 +471,32 @@ def apply_blocked_domains(
             flush_os_dns_cache()
 
         # 2. Resolve public IPs in parallel via direct upstream DNS (bypasses /etc/hosts)
-        #    and enforce iptables / ip6tables NETOPS_SITE_BLOCK chain
+        #    and enforce iptables / ip6tables NETOPS_SITE_BLOCK chain (supports root and sudo -n)
         v4_ips: list[str] = []
         v6_ips: list[str] = []
+        per_client_v4: dict[str, list[str]] = {}
+        per_client_v6: dict[str, list[str]] = {}
         fw_ok = False
         fw_count = 0
-        if enable_firewall and platform.system().lower() == "linux" and os.geteuid() == 0:
+        if enable_firewall and platform.system().lower() == "linux":
             if cleaned:
                 v4_ips, v6_ips = resolve_public_ips_for_domains(cleaned)
-            v4_ok, v4_added = _sync_iptables_chain("iptables", v4_ips)
-            v6_ok, v6_added = _sync_iptables_chain("ip6tables", v6_ips)
+            for cip, c_doms in norm_per_client.items():
+                cv4, cv6 = resolve_public_ips_for_domains(c_doms)
+                if cv4:
+                    per_client_v4[cip] = cv4
+                if cv6:
+                    per_client_v6[cip] = cv6
+            v4_ok, v4_added = _sync_iptables_chain("iptables", v4_ips, per_client_ips=per_client_v4)
+            v6_ok, v6_added = _sync_iptables_chain("ip6tables", v6_ips, per_client_ips=per_client_v6)
             fw_ok = v4_ok or v6_ok
             fw_count = v4_added + v6_added
 
         if hosts_ok or fw_ok:
-            _LAST_APPLIED_DOMAINS = cleaned_set
+            _LAST_APPLIED_STATE = state_key
             logger.info(
-                f"[SiteBlocker] Enforced {len(cleaned)} blocked domain(s) "
+                f"[SiteBlocker] Enforced {len(cleaned)} local/global domain(s), "
+                f"{len(norm_per_client)} per-device scope(s) "
                 f"(hosts={hosts_msg}, firewall_ips={fw_count})"
             )
 
@@ -450,6 +504,7 @@ def apply_blocked_domains(
             "status": "applied" if (hosts_ok or fw_ok) else "skipped",
             "domains_count": len(cleaned),
             "domains": cleaned,
+            "per_client_count": len(norm_per_client),
             "hosts_ok": hosts_ok,
             "hosts_detail": hosts_msg,
             "firewall_ok": fw_ok,

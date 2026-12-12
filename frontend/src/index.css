@@ -1,64 +1,231 @@
 :root {
   color-scheme: light;
-  --bg-app: #f1f5f9;
+
+  /* Typography System */
+  --font-display: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Crisp Daylight NOC Palette */
+  --bg-app: #f3f6fb;
+  --bg-app-gradient: radial-gradient(circle at 12% 0%, rgba(37, 99, 235, 0.065) 0%, transparent 45%),
+    radial-gradient(circle at 88% 8%, rgba(6, 182, 212, 0.06) 0%, transparent 40%);
   --bg-surface: #ffffff;
-  --bg-subtle: #f8fafc;
-  --bg-muted: #e2e8f0;
-  --bg-hover: #f1f5f9;
-  --bg-topbar: rgba(255, 255, 255, 0.92);
-  --border: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --text-primary: #0f172a;
+  --bg-surface-elevated: #ffffff;
+  --bg-subtle: #f8fafd;
+  --bg-muted: #e6ecf5;
+  --bg-hover: #eef4fc;
+  --bg-topbar: rgba(255, 255, 255, 0.86);
+  --bg-sidebar: linear-gradient(180deg, #ffffff 0%, #f9fbff 100%);
+  --border: #e2e8f3;
+  --border-strong: #cbd5e6;
+  --text-primary: #0c1425;
   --text-secondary: #334155;
   --text-muted: #64748b;
+
+  /* Default Accent: Cobalt Cyan */
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
+  --accent-secondary: #0891b2;
   --accent-soft: #eff6ff;
+  --accent-soft-hover: #dbeafe;
   --accent-border: #bfdbfe;
   --accent-text: #1d4ed8;
-  --table-header-bg: #1e293b;
-  --table-header-text: #f8fafc;
-  --table-row-hover: #f8fafc;
+  --accent-glow: rgba(37, 99, 235, 0.28);
+  --brand-gradient: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #0891b2 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #1d4ed8 0%, #4338ca 55%, #0e7490 100%);
+
+  /* Table & Inputs */
+  --table-header-bg: linear-gradient(180deg, #0f172a 0%, #17233a 100%);
+  --table-header-text: #f1f5f9;
+  --table-row-hover: #f5f9ff;
   --table-row-highlight: #eff6ff;
   --input-bg: #ffffff;
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.04);
-  --shadow-md: 0 10px 25px rgba(15, 23, 42, 0.08);
-  --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.18);
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05), 0 2px 6px rgba(15, 23, 42, 0.03);
+  --shadow-md: 0 10px 26px -6px rgba(15, 23, 42, 0.1), 0 4px 10px -4px rgba(15, 23, 42, 0.04);
+  --shadow-lg: 0 22px 52px -12px rgba(15, 23, 42, 0.22);
+
+  /* Roles */
   --role-superadmin: #b45309;
   --role-admin: #2563eb;
   --role-user: #475569;
 }
 
+/* Midnight Command Center Dark Mode */
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg-app: #0b1120;
-  --bg-surface: #111827;
-  --bg-subtle: #1e293b;
-  --bg-muted: #334155;
-  --bg-hover: #1f2937;
-  --bg-topbar: rgba(17, 24, 39, 0.92);
-  --border: #1f2937;
-  --border-strong: #334155;
-  --text-primary: #f8fafc;
+  --bg-app: #070c18;
+  --bg-app-gradient: radial-gradient(circle at 14% 0%, rgba(56, 189, 248, 0.09) 0%, transparent 45%),
+    radial-gradient(circle at 86% 6%, rgba(99, 102, 241, 0.09) 0%, transparent 42%);
+  --bg-surface: #0f172a;
+  --bg-surface-elevated: #141f36;
+  --bg-subtle: #162033;
+  --bg-muted: #24324a;
+  --bg-hover: #1b2840;
+  --bg-topbar: rgba(11, 18, 33, 0.84);
+  --bg-sidebar: linear-gradient(180deg, #0d1527 0%, #09101f 100%);
+  --border: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.25);
+  --text-primary: #f1f5f9;
   --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
+  --text-muted: #8ea1bd;
+
+  /* Default Dark Accent: Electric Sky Cobalt */
   --accent: #3b82f6;
   --accent-hover: #2563eb;
+  --accent-secondary: #22d3ee;
   --accent-soft: rgba(59, 130, 246, 0.16);
-  --accent-border: rgba(59, 130, 246, 0.4);
-  --accent-text: #93c5fd;
-  --table-header-bg: #0f172a;
+  --accent-soft-hover: rgba(59, 130, 246, 0.24);
+  --accent-border: rgba(96, 165, 250, 0.38);
+  --accent-text: #7dd3fc;
+  --accent-glow: rgba(56, 189, 248, 0.32);
+  --brand-gradient: linear-gradient(135deg, #3b82f6 0%, #6366f1 55%, #06b6d4 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #2563eb 0%, #4f46e5 55%, #0891b2 100%);
+
+  --table-header-bg: linear-gradient(180deg, #09101e 0%, #0f1a2e 100%);
   --table-header-text: #e2e8f0;
-  --table-row-hover: rgba(30, 41, 59, 0.7);
-  --table-row-highlight: rgba(37, 99, 235, 0.2);
-  --input-bg: #0f172a;
-  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
-  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
-  --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.65);
+  --table-row-hover: rgba(30, 46, 74, 0.55);
+  --table-row-highlight: rgba(59, 130, 246, 0.18);
+  --input-bg: #0b1324;
+
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
+  --shadow-md: 0 12px 30px -6px rgba(0, 0, 0, 0.52);
+  --shadow-lg: 0 24px 56px -12px rgba(0, 0, 0, 0.72);
+
   --role-superadmin: #fbbf24;
   --role-admin: #60a5fa;
   --role-user: #94a3b8;
 }
+
+/* ============================================================================
+   Accent Color Themes (User-Selectable in Topbar)
+   ============================================================================ */
+
+/* Emerald Matrix */
+[data-accent="emerald"] {
+  --accent: #059669;
+  --accent-hover: #047857;
+  --accent-secondary: #0d9488;
+  --accent-soft: #ecfdf5;
+  --accent-soft-hover: #d1fae5;
+  --accent-border: #a7f3d0;
+  --accent-text: #047857;
+  --accent-glow: rgba(5, 150, 105, 0.28);
+  --brand-gradient: linear-gradient(135deg, #059669 0%, #0d9488 55%, #0891b2 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #047857 0%, #0f766e 55%, #0e7490 100%);
+  --bg-app-gradient: radial-gradient(circle at 12% 0%, rgba(16, 185, 129, 0.07) 0%, transparent 45%),
+    radial-gradient(circle at 88% 8%, rgba(6, 182, 212, 0.055) 0%, transparent 40%);
+}
+[data-theme="dark"][data-accent="emerald"] {
+  --accent: #10b981;
+  --accent-hover: #059669;
+  --accent-secondary: #2dd4bf;
+  --accent-soft: rgba(16, 185, 129, 0.16);
+  --accent-soft-hover: rgba(16, 185, 129, 0.24);
+  --accent-border: rgba(52, 211, 153, 0.4);
+  --accent-text: #34d399;
+  --accent-glow: rgba(16, 185, 129, 0.34);
+  --brand-gradient: linear-gradient(135deg, #10b981 0%, #14b8a6 55%, #06b6d4 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #059669 0%, #0d9488 55%, #0891b2 100%);
+  --bg-app-gradient: radial-gradient(circle at 14% 0%, rgba(16, 185, 129, 0.1) 0%, transparent 45%),
+    radial-gradient(circle at 86% 6%, rgba(20, 184, 166, 0.08) 0%, transparent 42%);
+}
+
+/* Royal Violet */
+[data-accent="violet"] {
+  --accent: #7c3aed;
+  --accent-hover: #6d28d9;
+  --accent-secondary: #4f46e5;
+  --accent-soft: #f5f3ff;
+  --accent-soft-hover: #ede9fe;
+  --accent-border: #ddd6fe;
+  --accent-text: #6d28d9;
+  --accent-glow: rgba(124, 58, 237, 0.28);
+  --brand-gradient: linear-gradient(135deg, #7c3aed 0%, #4f46e5 55%, #2563eb 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #6d28d9 0%, #4338ca 55%, #1d4ed8 100%);
+  --bg-app-gradient: radial-gradient(circle at 12% 0%, rgba(124, 58, 237, 0.07) 0%, transparent 45%),
+    radial-gradient(circle at 88% 8%, rgba(79, 70, 229, 0.06) 0%, transparent 40%);
+}
+[data-theme="dark"][data-accent="violet"] {
+  --accent: #8b5cf6;
+  --accent-hover: #7c3aed;
+  --accent-secondary: #818cf8;
+  --accent-soft: rgba(139, 92, 246, 0.17);
+  --accent-soft-hover: rgba(139, 92, 246, 0.26);
+  --accent-border: rgba(167, 139, 250, 0.42);
+  --accent-text: #c4b5fd;
+  --accent-glow: rgba(139, 92, 246, 0.35);
+  --brand-gradient: linear-gradient(135deg, #8b5cf6 0%, #6366f1 55%, #3b82f6 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #7c3aed 0%, #4f46e5 55%, #2563eb 100%);
+  --bg-app-gradient: radial-gradient(circle at 14% 0%, rgba(139, 92, 246, 0.11) 0%, transparent 45%),
+    radial-gradient(circle at 86% 6%, rgba(99, 102, 241, 0.09) 0%, transparent 42%);
+}
+
+/* Amber Sunset */
+[data-accent="amber"] {
+  --accent: #d97706;
+  --accent-hover: #b45309;
+  --accent-secondary: #ea580c;
+  --accent-soft: #fffbeb;
+  --accent-soft-hover: #fef3c7;
+  --accent-border: #fde68a;
+  --accent-text: #b45309;
+  --accent-glow: rgba(217, 119, 6, 0.28);
+  --brand-gradient: linear-gradient(135deg, #f59e0b 0%, #ea580c 60%, #dc2626 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #d97706 0%, #c2410c 60%, #b91c1c 100%);
+  --bg-app-gradient: radial-gradient(circle at 12% 0%, rgba(245, 158, 11, 0.07) 0%, transparent 45%),
+    radial-gradient(circle at 88% 8%, rgba(234, 88, 12, 0.055) 0%, transparent 40%);
+}
+[data-theme="dark"][data-accent="amber"] {
+  --accent: #f59e0b;
+  --accent-hover: #d97706;
+  --accent-secondary: #fb923c;
+  --accent-soft: rgba(245, 158, 11, 0.16);
+  --accent-soft-hover: rgba(245, 158, 11, 0.24);
+  --accent-border: rgba(251, 191, 36, 0.42);
+  --accent-text: #fcd34d;
+  --accent-glow: rgba(245, 158, 11, 0.34);
+  --brand-gradient: linear-gradient(135deg, #f59e0b 0%, #f97316 60%, #ef4444 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #d97706 0%, #ea580c 60%, #dc2626 100%);
+  --bg-app-gradient: radial-gradient(circle at 14% 0%, rgba(245, 158, 11, 0.1) 0%, transparent 45%),
+    radial-gradient(circle at 86% 6%, rgba(249, 115, 22, 0.08) 0%, transparent 42%);
+}
+
+/* Rose Crimson */
+[data-accent="rose"] {
+  --accent: #e11d48;
+  --accent-hover: #be123c;
+  --accent-secondary: #db2777;
+  --accent-soft: #fff1f2;
+  --accent-soft-hover: #ffe4e6;
+  --accent-border: #fecdd3;
+  --accent-text: #be123c;
+  --accent-glow: rgba(225, 29, 72, 0.26);
+  --brand-gradient: linear-gradient(135deg, #e11d48 0%, #db2777 55%, #9333ea 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #be123c 0%, #be185d 55%, #7e22ce 100%);
+  --bg-app-gradient: radial-gradient(circle at 12% 0%, rgba(225, 29, 72, 0.065) 0%, transparent 45%),
+    radial-gradient(circle at 88% 8%, rgba(219, 39, 119, 0.055) 0%, transparent 40%);
+}
+[data-theme="dark"][data-accent="rose"] {
+  --accent: #f43f5e;
+  --accent-hover: #e11d48;
+  --accent-secondary: #f472b6;
+  --accent-soft: rgba(244, 63, 94, 0.16);
+  --accent-soft-hover: rgba(244, 63, 94, 0.24);
+  --accent-border: rgba(251, 113, 133, 0.42);
+  --accent-text: #fda4af;
+  --accent-glow: rgba(244, 63, 94, 0.34);
+  --brand-gradient: linear-gradient(135deg, #f43f5e 0%, #ec4899 55%, #a855f7 100%);
+  --brand-gradient-hover: linear-gradient(135deg, #e11d48 0%, #db2777 55%, #9333ea 100%);
+  --bg-app-gradient: radial-gradient(circle at 14% 0%, rgba(244, 63, 94, 0.1) 0%, transparent 45%),
+    radial-gradient(circle at 86% 6%, rgba(236, 72, 153, 0.08) 0%, transparent 42%);
+}
+
+/* ============================================================================
+   Base & Typography Rules
+   ============================================================================ */
 
 html,
 body,
@@ -75,17 +242,44 @@ html {
 
 body {
   min-height: 100vh;
-  background: var(--bg-app);
+  background-color: var(--bg-app);
+  background-image: var(--bg-app-gradient);
+  background-attachment: fixed;
   color: var(--text-primary);
-  font-family:
-    Inter,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  transition: background-color 0.2s ease, color 0.2s ease;
+  transition: background-color 0.22s ease, color 0.22s ease;
+}
+
+h1,
+h2,
+h3,
+h4,
+.page-title,
+.panel-title,
+.topbar-title,
+.brand-name,
+.stat-value,
+.report-card-value,
+.automation-title,
+.login-brand-title {
+  font-family: var(--font-display);
+}
+
+code,
+pre,
+kbd,
+samp,
+.font-mono {
+  font-family: var(--font-mono);
+  font-feature-settings: "liga" 0;
+}
+
+::selection {
+  background: var(--accent-soft-hover);
+  color: var(--accent-text);
 }
 
 #root {

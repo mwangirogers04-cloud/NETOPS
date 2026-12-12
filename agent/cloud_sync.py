@@ -500,6 +500,8 @@ def _handle_reboot_commands(server_url: str, reboot_commands: list[dict], token:
 
 
 _handled_update_job_ids: set = set()
+_update_jobs_lock = threading.Lock()
+_update_exec_lock = threading.Lock()
 
 
 def _is_this_host(cmd: dict) -> bool:
@@ -529,9 +531,12 @@ def _handle_update_commands(server_url: str, update_commands: list[dict], token:
         return
     for cmd in update_commands:
         job_id = cmd.get("job_id")
-        if not job_id or job_id in _handled_update_job_ids or not _is_this_host(cmd):
+        if not job_id or not _is_this_host(cmd):
             continue
-        _handled_update_job_ids.add(job_id)
+        with _update_jobs_lock:
+            if job_id in _handled_update_job_ids:
+                continue
+            _handled_update_job_ids.add(job_id)
 
         if os.geteuid() != 0:
             _report_job_status_to_cloud(
@@ -543,7 +548,16 @@ def _handle_update_commands(server_url: str, update_commands: list[dict], token:
             continue
 
         if shutil.which("apt-get"):
-            steps = [["apt-get", "update"], ["apt-get", "-y", "--with-new-pkgs", "upgrade"]]
+            steps = [
+                ["apt-get", "-o", "DPkg::Lock::Timeout=300", "update"],
+                [
+                    "apt-get",
+                    "-o", "DPkg::Lock::Timeout=300",
+                    "-o", "Dpkg::Options::=--force-confdef",
+                    "-o", "Dpkg::Options::=--force-confold",
+                    "-y", "--with-new-pkgs", "upgrade",
+                ],
+            ]
         elif shutil.which("dnf"):
             steps = [["dnf", "-y", "upgrade"]]
         elif shutil.which("yum"):
@@ -561,11 +575,12 @@ def _handle_update_commands(server_url: str, update_commands: list[dict], token:
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         output = ""
         try:
-            for step in steps:
-                res = subprocess.run(step, capture_output=True, text=True, timeout=1800, env=env, check=False)
-                output += res.stdout[-500:] + res.stderr[-300:]
-                if res.returncode != 0:
-                    raise RuntimeError(f"`{' '.join(step)}` exited with code {res.returncode}")
+            with _update_exec_lock:
+                for step in steps:
+                    res = subprocess.run(step, capture_output=True, text=True, timeout=1800, env=env, check=False)
+                    output += res.stdout[-500:] + res.stderr[-300:]
+                    if res.returncode != 0:
+                        raise RuntimeError(f"`{' '.join(step)}` exited with code {res.returncode}")
             _report_job_status_to_cloud(server_url, job_id, "COMPLETED", 100,
                                         log_output=f"Packages upgraded via native package manager.\n{output[-600:]}",
                                         token=token)

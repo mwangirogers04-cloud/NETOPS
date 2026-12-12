@@ -222,11 +222,11 @@ def _handle_dns_query(data: bytes, client_addr: tuple[str, int], server_sock: so
                 _send_nxdomain(msg, server_sock, client_addr)
                 return
 
-        # 2. Evaluate unified FirewallRule domain/category rules + company web filtering policy
+        # 2. Evaluate unified FirewallRule domain/category rules (per-device + global) + company web filtering policy
         should_block = False
         if not is_noise_domain(domain):
             from .firewall_engine import evaluate_firewall_domain_rules
-            fw_decision = evaluate_firewall_domain_rules(domain)
+            fw_decision = evaluate_firewall_domain_rules(domain, client_ip=client_ip)
             if fw_decision == "allow":
                 should_block = False
             elif fw_decision == "block":

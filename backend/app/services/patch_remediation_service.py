@@ -849,21 +849,21 @@ def _execute_local_patch_job(job_id: int):
                 db.commit()
             else:
                 subprocess.run(
-                    cmd_prefix + ["apt-get", "-f", "-y", "install"],
+                    cmd_prefix + ["apt-get", "-o", "DPkg::Lock::Timeout=300", "-f", "-y", "install"],
                     capture_output=True,
                     text=True,
                     check=False,
-                    timeout=300,
+                    timeout=420,
                     env=apt_env,
                 )
 
             # Step 1: apt-get update
             res_update = subprocess.run(
-                cmd_prefix + ["apt-get", "update"],
+                cmd_prefix + ["apt-get", "-o", "DPkg::Lock::Timeout=300", "update"],
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=180,
+                timeout=420,
                 env=apt_env,
             )
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -903,7 +903,13 @@ def _execute_local_patch_job(job_id: int):
 
             baseline_log = job.log_output or ""
             env = apt_env
-            cmd = cmd_prefix + ["apt-get", "-y", "--with-new-pkgs", "upgrade"]
+            cmd = cmd_prefix + [
+                "apt-get",
+                "-o", "DPkg::Lock::Timeout=300",
+                "-o", "Dpkg::Options::=--force-confdef",
+                "-o", "Dpkg::Options::=--force-confold",
+                "-y", "--with-new-pkgs", "upgrade",
+            ]
         else:
             # dnf / yum for RedHat / Oracle Linux / CentOS
             mgr_bin = pkg_mgr
@@ -2164,8 +2170,8 @@ def _run_remote_ssh_update(db, job, ip: str, username: str, password: str | None
             "if command -v apt-get >/dev/null 2>&1; then "
             "  echo 'UPGRADE_START: APT'; "
             "  DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true; "
-            "  DEBIAN_FRONTEND=noninteractive apt-get -f -y install || true; "
-            "  DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y --with-new-pkgs upgrade; "
+            "  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -f -y install || true; "
+            "  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -y --with-new-pkgs upgrade; "
             "elif command -v dnf >/dev/null 2>&1; then "
             "  echo 'UPGRADE_START: DNF'; "
             "  dnf -y upgrade; "

@@ -69,6 +69,8 @@ _DNS_FW_CACHE: dict[str, Any] = {
     "ts": 0.0,
     "block_domains": set(),
     "allow_domains": set(),
+    "device_block_domains": {},
+    "device_allow_domains": {},
 }
 
 DOH_BYPASS_DOMAINS = {
@@ -567,10 +569,124 @@ def _expand_rule_domains(rules: list[FirewallRule], include_web_policy: bool = T
     return effective_blocked, sorted(allowed)
 
 
-def evaluate_firewall_domain_rules(domain: str) -> str | None:
+def _norm_mac(mac: str | None) -> str:
+    if not mac:
+        return ""
+    return str(mac).strip().replace("-", ":").upper()
+
+
+def is_device_scoped_rule(rule: FirewallRule) -> bool:
+    """Return True if this FirewallRule targets a specific computer rather than the entire network."""
+    return bool(
+        (getattr(rule, "target_device_ip", None) or "").strip()
+        or (getattr(rule, "target_device_mac", None) or "").strip()
+        or (getattr(rule, "target_device_hostname", None) or "").strip()
+    )
+
+
+def rule_matches_device(
+    rule: FirewallRule,
+    client_ip: str | None = None,
+    client_mac: str | None = None,
+    client_hostname: str | None = None,
+    client_ips: list[str] | set[str] | None = None,
+    client_macs: list[str] | set[str] | None = None,
+) -> bool:
+    """
+    Return True if `rule` applies to the given computer.
+    Global rules (no target_device_*) match every computer.
+    Device-scoped rules match if any IP, MAC, or hostname matches.
+    """
+    if not is_device_scoped_rule(rule):
+        return True
+
+    r_ip = (getattr(rule, "target_device_ip", None) or "").strip()
+    r_mac = _norm_mac(getattr(rule, "target_device_mac", None))
+    r_host = (getattr(rule, "target_device_hostname", None) or "").strip().lower()
+
+    all_ips = {(client_ip or "").strip()} | {(x or "").strip() for x in (client_ips or [])}
+    all_ips.discard("")
+    all_macs = {_norm_mac(client_mac)} | {_norm_mac(x) for x in (client_macs or [])}
+    all_macs.discard("")
+    c_host = (client_hostname or "").strip().lower()
+
+    if r_ip and r_ip in all_ips:
+        return True
+    if r_mac and r_mac in all_macs:
+        return True
+    if r_host and c_host and r_host == c_host:
+        return True
+    return False
+
+
+def get_local_host_identities() -> tuple[set[str], set[str], set[str]]:
+    """Return (local_ips, local_macs, local_hostnames) for the host running NETOPS."""
+    import socket as _socket
+
+    local_ips: set[str] = {"127.0.0.1", "::1"}
+    local_macs: set[str] = set()
+    local_hostnames: set[str] = set()
+
+    for h in (_socket.gethostname(), platform.node()):
+        if h:
+            local_hostnames.add(h.strip().lower())
+            if "." in h:
+                local_hostnames.add(h.split(".", 1)[0].strip().lower())
+
+    try:
+        res = subprocess.run(["ip", "-o", "addr", "show"], capture_output=True, text=True, check=False, timeout=2)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if "inet" in parts:
+                idx = parts.index("inet")
+                if idx + 1 < len(parts):
+                    local_ips.add(parts[idx + 1].split("/")[0])
+            elif "inet6" in parts:
+                idx = parts.index("inet6")
+                if idx + 1 < len(parts):
+                    local_ips.add(parts[idx + 1].split("/")[0])
+    except Exception:
+        pass
+
+    try:
+        res = subprocess.run(["ip", "-o", "link", "show"], capture_output=True, text=True, check=False, timeout=2)
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if "link/ether" in parts:
+                idx = parts.index("link/ether")
+                if idx + 1 < len(parts):
+                    m = _norm_mac(parts[idx + 1])
+                    if m:
+                        local_macs.add(m)
+    except Exception:
+        pass
+
+    return local_ips, local_macs, local_hostnames
+
+
+def _rule_matches_local_host(
+    rule: FirewallRule,
+    local_ips: set[str],
+    local_macs: set[str],
+    local_hostnames: set[str],
+) -> bool:
+    if not is_device_scoped_rule(rule):
+        return True
+    r_ip = (getattr(rule, "target_device_ip", None) or "").strip()
+    r_mac = _norm_mac(getattr(rule, "target_device_mac", None))
+    r_host = (getattr(rule, "target_device_hostname", None) or "").strip().lower()
+    return (
+        (bool(r_ip) and r_ip in local_ips)
+        or (bool(r_mac) and r_mac in local_macs)
+        or (bool(r_host) and r_host in local_hostnames)
+    )
+
+
+def evaluate_firewall_domain_rules(domain: str, client_ip: str | None = None) -> str | None:
     """
     Fast cached check for the built-in DNS server.
     Returns 'allow', 'block', or None if no FirewallRule matches this domain.
+    Per-computer rules take precedence over global rules for the matching client_ip.
     """
     if not domain:
         return None
@@ -583,6 +699,7 @@ def evaluate_firewall_domain_rules(domain: str) -> str | None:
     if cache_stale:
         try:
             from ..database import SessionLocal
+            from ..models.device import Device
             with SessionLocal() as db:
                 rules = db.scalars(
                     select(FirewallRule)
@@ -590,10 +707,50 @@ def evaluate_firewall_domain_rules(domain: str) -> str | None:
                     .where(FirewallRule.rule_type.in_(["domain", "category"]))
                     .order_by(FirewallRule.priority.asc(), FirewallRule.id.asc())
                 ).all()
-                blk, alw = _expand_rule_domains(list(rules), include_web_policy=False)
+
+                global_rules = [r for r in rules if not is_device_scoped_rule(r)]
+                scoped_rules = [r for r in rules if is_device_scoped_rule(r)]
+
+                blk, alw = _expand_rule_domains(global_rules, include_web_policy=False)
+
+                dev_block: dict[str, set[str]] = {}
+                dev_allow: dict[str, set[str]] = {}
+
+                if scoped_rules:
+                    # Resolve MAC/hostname -> IP from Device table so DHCP IP changes still match
+                    devices = db.scalars(select(Device)).all()
+                    mac_to_ips: dict[str, set[str]] = {}
+                    host_to_ips: dict[str, set[str]] = {}
+                    for d in devices:
+                        if not d.ip_address:
+                            continue
+                        if d.mac_address:
+                            mac_to_ips.setdefault(_norm_mac(d.mac_address), set()).add(d.ip_address.strip())
+                        if d.hostname:
+                            host_to_ips.setdefault(d.hostname.strip().lower(), set()).add(d.ip_address.strip())
+
+                    for r in scoped_rules:
+                        target_ips: set[str] = set()
+                        if r.target_device_ip:
+                            target_ips.add(r.target_device_ip.strip())
+                        if r.target_device_mac:
+                            target_ips.update(mac_to_ips.get(_norm_mac(r.target_device_mac), set()))
+                        if r.target_device_hostname:
+                            target_ips.update(host_to_ips.get(r.target_device_hostname.strip().lower(), set()))
+                        if not target_ips:
+                            continue
+                        r_blk, r_alw = _expand_rule_domains([r], include_web_policy=False)
+                        for ip_key in target_ips:
+                            if r_blk:
+                                dev_block.setdefault(ip_key, set()).update(r_blk)
+                            if r_alw:
+                                dev_allow.setdefault(ip_key, set()).update(r_alw)
+
             with _DNS_FW_CACHE_LOCK:
                 _DNS_FW_CACHE["block_domains"] = set(blk)
                 _DNS_FW_CACHE["allow_domains"] = set(alw)
+                _DNS_FW_CACHE["device_block_domains"] = dev_block
+                _DNS_FW_CACHE["device_allow_domains"] = dev_allow
                 _DNS_FW_CACHE["ts"] = now
         except Exception:
             pass
@@ -601,6 +758,17 @@ def evaluate_firewall_domain_rules(domain: str) -> str | None:
     with _DNS_FW_CACHE_LOCK:
         allow_set = _DNS_FW_CACHE["allow_domains"]
         block_set = _DNS_FW_CACHE["block_domains"]
+        dev_allow_map = _DNS_FW_CACHE.get("device_allow_domains") or {}
+        dev_block_map = _DNS_FW_CACHE.get("device_block_domains") or {}
+
+    c_ip = (client_ip or "").strip()
+    if c_ip:
+        for a in dev_allow_map.get(c_ip, ()):
+            if dom == a or dom.endswith("." + a):
+                return "allow"
+        for b in dev_block_map.get(c_ip, ()):
+            if dom == b or dom.endswith("." + b):
+                return "block"
 
     for a in allow_set:
         if dom == a or dom.endswith("." + a):
@@ -611,9 +779,18 @@ def evaluate_firewall_domain_rules(domain: str) -> str | None:
     return None
 
 
-def build_agent_firewall_bundle(db: Session) -> dict[str, Any]:
+def build_agent_firewall_bundle(
+    db: Session,
+    client_ip: str | None = None,
+    client_mac: str | None = None,
+    client_hostname: str | None = None,
+    client_ips: list[str] | set[str] | None = None,
+    client_macs: list[str] | set[str] | None = None,
+    owner_id: int | None = None,
+) -> dict[str, Any]:
     """
-    Compile all enabled firewall rules applicable to connected agents into a
+    Compile all enabled firewall rules applicable to a connected agent (global rules +
+    per-computer rules matching client_ip(s)/client_mac(s)/client_hostname) into a
     deterministic, versioned JSON payload.
     """
     all_rules = db.scalars(
@@ -623,8 +800,69 @@ def build_agent_firewall_bundle(db: Session) -> dict[str, Any]:
     ).all()
 
     agent_rules = [r for r in all_rules if r.scope in ("all", "agents")]
-    block_domains, allow_domains = _expand_rule_domains(agent_rules, include_web_policy=True, db=db)
+    if owner_id is not None:
+        # Include this user's own rules plus system/admin global rules (owner_id is None)
+        agent_rules = [
+            r for r in agent_rules
+            if r.owner_id is None or r.owner_id == owner_id
+        ]
 
+    global_rules = [r for r in agent_rules if not is_device_scoped_rule(r)]
+
+    all_ips = {(client_ip or "").strip()} | {(x or "").strip() for x in (client_ips or [])}
+    all_ips.discard("")
+    all_macs = {_norm_mac(client_mac)} | {_norm_mac(x) for x in (client_macs or [])}
+    all_macs.discard("")
+    has_identity = bool(all_ips or all_macs or (client_hostname or "").strip())
+
+    if has_identity:
+        device_rules = [
+            r for r in agent_rules
+            if is_device_scoped_rule(r)
+            and rule_matches_device(
+                r,
+                client_ip=client_ip,
+                client_mac=client_mac,
+                client_hostname=client_hostname,
+                client_ips=all_ips,
+                client_macs=all_macs,
+            )
+        ]
+    else:
+        device_rules = []
+
+    global_block, global_allow = _expand_rule_domains(global_rules, include_web_policy=True, db=db)
+    dev_block, dev_allow = _expand_rule_domains(device_rules, include_web_policy=False)
+
+    # Precedence: per-device allow overrides global block; per-device block adds for this computer
+    dev_allow_set = set(dev_allow)
+    combined_block = (set(global_block) | set(dev_block))
+    block_domains = sorted(
+        b for b in combined_block if not domain_matches_any_root(b, dev_allow_set)
+    )
+    allow_domains = sorted(set(global_allow) | dev_allow_set)
+
+    # Also include per-client LAN domain blocks for other computers on the same network
+    # so a LAN gateway/probe can enforce FORWARD rules for agentless LAN devices too
+    per_client_blocks: dict[str, list[str]] = {}
+    for r in agent_rules:
+        if (
+            is_device_scoped_rule(r)
+            and r.rule_type in ("domain", "category")
+            and r.action == "block"
+            and r.target_device_ip
+        ):
+            ip_key = r.target_device_ip.strip()
+            if ip_key in all_ips:
+                continue  # Already enforced locally in block_domains for this host
+            r_blk, _ = _expand_rule_domains([r], include_web_policy=False)
+            if r_blk:
+                per_client_blocks.setdefault(ip_key, [])
+                for dom in r_blk:
+                    if dom not in per_client_blocks[ip_key]:
+                        per_client_blocks[ip_key].append(dom)
+
+    applicable_rules = global_rules + device_rules
     serialized_rules = [
         {
             "id": r.id,
@@ -636,13 +874,14 @@ def build_agent_firewall_bundle(db: Session) -> dict[str, Any]:
             "action": r.action,
             "priority": r.priority,
         }
-        for r in agent_rules
+        for r in applicable_rules
         if r.rule_type in ("ip", "port", "device")
     ]
 
     canonical_payload = {
         "block_domains": block_domains,
         "allow_domains": allow_domains,
+        "per_client_blocks": per_client_blocks,
         "rules": serialized_rules,
     }
     version_hash = hashlib.sha256(
@@ -652,7 +891,7 @@ def build_agent_firewall_bundle(db: Session) -> dict[str, Any]:
     return {
         "version": version_hash,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "rule_count": len(agent_rules),
+        "rule_count": len(applicable_rules),
         **canonical_payload,
     }
 
@@ -820,17 +1059,56 @@ def apply_firewall_rules_locally(db: Session) -> dict[str, Any]:
         ).all()
 
         gateway_rules = [r for r in all_rules if r.scope in ("all", "gateway")]
-        block_domains, _ = _expand_rule_domains(gateway_rules, include_web_policy=True, db=db)
+        local_ips, local_macs, local_hostnames = get_local_host_identities()
+
+        global_gw_rules = [r for r in gateway_rules if not is_device_scoped_rule(r)]
+        local_dev_rules = [
+            r for r in gateway_rules
+            if is_device_scoped_rule(r)
+            and _rule_matches_local_host(r, local_ips, local_macs, local_hostnames)
+        ]
+        remote_dev_rules = [
+            r for r in gateway_rules
+            if is_device_scoped_rule(r)
+            and not _rule_matches_local_host(r, local_ips, local_macs, local_hostnames)
+        ]
+
+        global_block, _ = _expand_rule_domains(global_gw_rules, include_web_policy=True, db=db)
+        local_dev_block, local_dev_allow = _expand_rule_domains(local_dev_rules, include_web_policy=False)
+        local_dev_allow_set = set(local_dev_allow)
+        block_domains = sorted(
+            b for b in (set(global_block) | set(local_dev_block))
+            if not domain_matches_any_root(b, local_dev_allow_set)
+        )
+
+        # Build per-client FORWARD block map for remote LAN computers
+        per_client_domains: dict[str, list[str]] = {}
+        for r in remote_dev_rules:
+            if r.rule_type in ("domain", "category") and r.action == "block" and r.target_device_ip:
+                r_blk, _ = _expand_rule_domains([r], include_web_policy=False)
+                if r_blk:
+                    ip_key = r.target_device_ip.strip()
+                    per_client_domains.setdefault(ip_key, [])
+                    for dom in r_blk:
+                        if dom not in per_client_domains[ip_key]:
+                            per_client_domains[ip_key].append(dom)
 
         details: list[str] = []
 
-        # 1. Domain & Category enforcement
+        # 1. Domain & Category enforcement (local host + per-client FORWARD rules)
         invalidate_firewall_dns_cache()
         site_result: dict[str, Any] = {"status": "skipped"}
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
-                site_result = apply_blocked_domains(block_domains, force=True)
-                details.append(f"Domains/Categories: {len(block_domains)} blocked ({site_result.get('hosts', 'ok')})")
+                site_result = apply_blocked_domains(
+                    block_domains,
+                    per_client_domains=per_client_domains,
+                    force=True,
+                )
+                details.append(
+                    f"Domains/Categories: {len(block_domains)} local, "
+                    f"{len(per_client_domains)} remote-device scope(s) ({site_result.get('hosts_detail', 'ok')})"
+                )
             except Exception as exc:
                 details.append(f"Domain enforcement note: {exc}")
 

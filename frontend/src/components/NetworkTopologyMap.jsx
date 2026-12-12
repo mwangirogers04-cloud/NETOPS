@@ -183,9 +183,9 @@ export default function NetworkTopologyMap({
       <div className="page-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "12px", marginBottom: "16px" }}>
         <div>
           <div className="page-title" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-            <Map size={22} color="#2563eb" />
+            <Map size={22} color="var(--accent)" />
             <span>Interactive Network Topology Map</span>
-            <span style={{ fontSize: "11px", background: "#eff6ff", color: "#1d4ed8", border: "1px solid #93c5fd", padding: "3px 8px", borderRadius: "12px", fontWeight: "700" }}>
+            <span style={{ fontSize: "11px", background: "var(--accent-soft)", color: "var(--accent-text)", border: "1px solid var(--accent-border)", padding: "3px 9px", borderRadius: "999px", fontWeight: "700" }}>
               Live 802.1Q VLAN Hierarchy
             </span>
           </div>
@@ -196,8 +196,8 @@ export default function NetworkTopologyMap({
 
         <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
           {isAdmin && (
-            <div style={{ display: "flex", alignItems: "center", gap: "4px", background: "#f8fafc", padding: "3px", borderRadius: "8px", border: "1px solid #cbd5e1" }}>
-              <span style={{ fontSize: "11px", fontWeight: "700", color: "#64748b", paddingLeft: "4px", paddingRight: "2px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "4px", background: "var(--bg-subtle)", padding: "3px", borderRadius: "8px", border: "1px solid var(--border-strong)" }}>
+              <span style={{ fontSize: "11px", fontWeight: "700", color: "var(--text-muted)", paddingLeft: "4px", paddingRight: "2px" }}>
                 Switch:
               </span>
               <button
@@ -211,9 +211,9 @@ export default function NetworkTopologyMap({
                   borderRadius: "5px",
                   border: "none",
                   cursor: "pointer",
-                  background: !is48PortSwitch ? "#2563eb" : "transparent",
-                  color: !is48PortSwitch ? "#ffffff" : "#475569",
-                  boxShadow: !is48PortSwitch ? "0 1px 2px rgba(0,0,0,0.1)" : "none",
+                  background: !is48PortSwitch ? "var(--brand-gradient)" : "transparent",
+                  color: !is48PortSwitch ? "#ffffff" : "var(--text-secondary)",
+                  boxShadow: !is48PortSwitch ? "0 1px 4px var(--accent-glow)" : "none",
                 }}
               >
                 24-Port
@@ -229,9 +229,9 @@ export default function NetworkTopologyMap({
                   borderRadius: "5px",
                   border: "none",
                   cursor: "pointer",
-                  background: is48PortSwitch ? "#2563eb" : "transparent",
-                  color: is48PortSwitch ? "#ffffff" : "#475569",
-                  boxShadow: is48PortSwitch ? "0 1px 2px rgba(0,0,0,0.1)" : "none",
+                  background: is48PortSwitch ? "var(--brand-gradient)" : "transparent",
+                  color: is48PortSwitch ? "#ffffff" : "var(--text-secondary)",
+                  boxShadow: is48PortSwitch ? "0 1px 4px var(--accent-glow)" : "none",
                 }}
               >
                 48-Port (+ SFP+)
@@ -338,9 +338,9 @@ export default function NetworkTopologyMap({
                 fontSize: "11px",
                 padding: "3px 8px",
                 borderRadius: "12px",
-                border: vlanFilter === pill.id ? "1.5px solid #2563eb" : "1px solid #cbd5e1",
-                background: vlanFilter === pill.id ? "#eff6ff" : "#ffffff",
-                color: vlanFilter === pill.id ? "#1d4ed8" : "#475569",
+                border: vlanFilter === pill.id ? "1.5px solid var(--accent)" : "1px solid var(--border-strong)",
+                background: vlanFilter === pill.id ? "var(--accent-soft)" : "var(--bg-surface)",
+                color: vlanFilter === pill.id ? "var(--accent-text)" : "var(--text-secondary)",
                 fontWeight: vlanFilter === pill.id ? "800" : "500",
                 cursor: "pointer",
                 display: "inline-flex",
@@ -367,9 +367,9 @@ export default function NetworkTopologyMap({
                 fontSize: "11px",
                 padding: "3px 8px",
                 borderRadius: "12px",
-                border: statusFilter === spill.id ? "1.5px solid #2563eb" : "1px solid #cbd5e1",
-                background: statusFilter === spill.id ? "#eff6ff" : "#ffffff",
-                color: statusFilter === spill.id ? "#1d4ed8" : "#475569",
+                border: statusFilter === spill.id ? "1.5px solid var(--accent)" : "1px solid var(--border-strong)",
+                background: statusFilter === spill.id ? "var(--accent-soft)" : "var(--bg-surface)",
+                color: statusFilter === spill.id ? "var(--accent-text)" : "var(--text-secondary)",
                 fontWeight: statusFilter === spill.id ? "800" : "500",
                 cursor: "pointer",
               }}
@@ -383,7 +383,7 @@ export default function NetworkTopologyMap({
       {/* MAIN TOPOLOGY VIEWPORT & SIDE DRAWER */}
       <div style={{ display: "grid", gridTemplateColumns: selectedNode ? "1fr 340px" : "1fr", gap: "16px", alignItems: "start" }}>
         {/* VIEWPORT */}
-        <div className="panel" style={{ padding: "20px", background: "#f8fafc", minHeight: "650px", overflowX: "auto" }}>
+        <div className="panel" style={{ padding: "20px", background: "var(--bg-subtle)", minHeight: "650px", overflowX: "auto" }}>
           {viewMode === "diagram" ? (
             /* LAYERED VISUAL DIAGRAM */
             <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "24px", minWidth: "750px" }}>
@@ -391,11 +391,11 @@ export default function NetworkTopologyMap({
               <div
                 onClick={() => setSelectedNode({ type: "gateway", data: activeFirewall })}
                 style={{
-                  background: "#ffffff",
-                  border: "2px solid #3b82f6",
-                  borderRadius: "12px",
+                  background: "var(--bg-surface)",
+                  border: "2px solid var(--accent)",
+                  borderRadius: "14px",
                   padding: "14px 24px",
-                  boxShadow: "0 4px 6px -1px rgba(0,0,0,0.08)",
+                  boxShadow: "var(--shadow-md)",
                   textAlign: "center",
                   cursor: "pointer",
                   width: "320px",
@@ -403,12 +403,12 @@ export default function NetworkTopologyMap({
                 }}
               >
                 <div style={{ display: "flex", justifyContent: "center", marginBottom: "6px" }}>
-                  <Shield size={32} color="#2563eb" />
+                  <Shield size={32} color="var(--accent)" />
                 </div>
-                <div style={{ fontSize: "14px", fontWeight: "800", color: "#0f172a" }}>
+                <div style={{ fontFamily: "var(--font-display)", fontSize: "14.5px", fontWeight: "800", color: "var(--text-primary)" }}>
                   {activeFirewall?.vendor_title || "Sophos XG/XGS Firewall Gateway"}
                 </div>
-                <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
                   Default Gateway • Zero-Trust NAC Enforcement Engine
                 </div>
                 <div style={{ marginTop: "6px", display: "inline-flex", alignItems: "center", gap: "5px", background: "#f0fdf4", color: "#166534", fontSize: "10px", padding: "2px 8px", borderRadius: "10px", fontWeight: "700" }}>
@@ -457,11 +457,11 @@ export default function NetworkTopologyMap({
                   },
                 })}
                 style={{
-                  background: "#ffffff",
-                  border: `2px solid ${is48PortSwitch ? "#7c3aed" : "#6366f1"}`,
-                  borderRadius: "12px",
+                  background: "var(--bg-surface)",
+                  border: `2px solid ${is48PortSwitch ? "#7c3aed" : "var(--accent)"}`,
+                  borderRadius: "14px",
                   padding: "16px 24px",
-                  boxShadow: is48PortSwitch ? "0 6px 16px rgba(124, 58, 237, 0.18)" : "0 4px 6px -1px rgba(0,0,0,0.08)",
+                  boxShadow: is48PortSwitch ? "0 6px 18px rgba(124, 58, 237, 0.22)" : "var(--shadow-md)",
                   textAlign: "center",
                   cursor: "pointer",
                   width: "440px",
@@ -469,25 +469,25 @@ export default function NetworkTopologyMap({
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: "8px", marginBottom: "6px" }}>
-                  <Network size={26} color={is48PortSwitch ? "#7c3aed" : "#4f46e5"} />
+                  <Network size={26} color={is48PortSwitch ? "#7c3aed" : "var(--accent)"} />
                   <span
                     style={{
                       fontSize: "10px",
                       fontWeight: "800",
                       padding: "2px 8px",
                       borderRadius: "10px",
-                      background: is48PortSwitch ? "#ede9fe" : "#eff6ff",
-                      color: is48PortSwitch ? "#6d28d9" : "#1d4ed8",
-                      border: `1px solid ${is48PortSwitch ? "#c4b5fd" : "#bfdbfe"}`,
+                      background: is48PortSwitch ? "rgba(139, 92, 246, 0.15)" : "var(--accent-soft)",
+                      color: is48PortSwitch ? "#8b5cf6" : "var(--accent-text)",
+                      border: `1px solid ${is48PortSwitch ? "rgba(139, 92, 246, 0.4)" : "var(--accent-border)"}`,
                     }}
                   >
                     {is48PortSwitch ? "48-PORT ENTERPRISE + 4x 10G SFP+" : "24-PORT STANDARD SWITCH"}
                   </span>
                 </div>
-                <div style={{ fontSize: "15px", fontWeight: "800", color: "#0f172a" }}>
+                <div style={{ fontFamily: "var(--font-display)", fontSize: "15.5px", fontWeight: "800", color: "var(--text-primary)" }}>
                   {activeSwitch.name}
                 </div>
-                <div style={{ fontSize: "11px", color: "#64748b", marginTop: "2px" }}>
+                <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
                   Management IP: <code>{activeSwitch.management_ip || "192.168.0.2"}</code> • Model: <strong>{activeSwitch.model || (is48PortSwitch ? "Catalyst 2960X-48TS-L" : "Catalyst 2960-X")}</strong>
                 </div>
                 <div style={{ display: "flex", justifyContent: "center", gap: "6px", marginTop: "8px", flexWrap: "wrap" }}>
@@ -506,8 +506,8 @@ export default function NetworkTopologyMap({
               </div>
 
               {/* BRANCHING CONNECTOR */}
-              <div style={{ width: "100%", maxWidth: "900px", height: "2px", background: "#cbd5e1", position: "relative", margin: "10px 0" }}>
-                <div style={{ position: "absolute", left: "50%", top: "-10px", transform: "translateX(-50%)", background: "#f8fafc", padding: "0 8px", fontSize: "10px", fontWeight: "700", color: "#64748b" }}>
+              <div style={{ width: "100%", maxWidth: "900px", height: "2px", background: "var(--border-strong)", position: "relative", margin: "10px 0" }}>
+                <div style={{ position: "absolute", left: "50%", top: "-10px", transform: "translateX(-50%)", background: "var(--bg-subtle)", padding: "0 10px", fontFamily: "var(--font-mono)", fontSize: "10px", fontWeight: "700", color: "var(--text-muted)" }}>
                   DISTRIBUTED ACCESS PORTS &amp; VLAN SEGMENTS
                 </div>
               </div>
@@ -561,12 +561,12 @@ export default function NetworkTopologyMap({
                                 key={d.id}
                                 onClick={() => setSelectedNode({ type: "device", data: d })}
                                 style={{
-                                  background: "#ffffff",
-                                  border: isSelected ? "2px solid #2563eb" : `1px solid ${isQuarantine ? "#fca5a5" : "#e2e8f0"}`,
-                                  borderRadius: "8px",
+                                  background: "var(--bg-surface)",
+                                  border: isSelected ? "2px solid var(--accent)" : `1px solid ${isQuarantine ? "#fca5a5" : "var(--border)"}`,
+                                  borderRadius: "9px",
                                   padding: "8px 10px",
                                   cursor: "pointer",
-                                  boxShadow: isSelected ? "0 0 0 2px rgba(37,99,235,0.2)" : "0 1px 2px rgba(0,0,0,0.04)",
+                                  boxShadow: isSelected ? "0 0 0 3px var(--accent-soft)" : "var(--shadow-sm)",
                                   display: "flex",
                                   alignItems: "center",
                                   gap: "8px",
@@ -575,10 +575,10 @@ export default function NetworkTopologyMap({
                               >
                                 <div style={{ fontSize: "18px" }}>{getDeviceIcon(d.device_type)}</div>
                                 <div style={{ flex: 1, minWidth: 0 }}>
-                                  <div style={{ fontSize: "11px", fontWeight: "700", color: "#0f172a", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                                  <div style={{ fontSize: "11.5px", fontWeight: "700", color: "var(--text-primary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                                     {d.hostname || d.ip_address || "LAN Device"}
                                   </div>
-                                  <div style={{ fontSize: "10px", color: "#64748b", fontFamily: "monospace", marginBottom: "3px" }}>
+                                  <div style={{ fontSize: "10px", color: "var(--text-muted)", fontFamily: "var(--font-mono)", marginBottom: "3px" }}>
                                     {d.ip_address || "No IP"}
                                   </div>
                                   <DeviceInterfaceBadge device={d} compact={true} />
@@ -652,7 +652,7 @@ export default function NetworkTopologyMap({
                             <span>{getDeviceIcon(d.device_type)}</span>
                             <div>
                               <div style={{ fontWeight: "700", color: "#0f172a" }}>{d.hostname || "Device"}</div>
-                              <div style={{ fontSize: "10px", color: "#64748b", fontFamily: "monospace" }}>{d.ip_address}</div>
+                              <div style={{ fontSize: "10px", color: "#64748b", fontFamily: "var(--font-mono)" }}>{d.ip_address}</div>
                             </div>
                           </div>
                           <span style={{ fontSize: "10px", fontWeight: "800", color: d.status === "online" ? "#166534" : "#94a3b8" }}>
@@ -693,7 +693,7 @@ export default function NetworkTopologyMap({
               <div style={{ display: "flex", flexDirection: "column", gap: "10px", fontSize: "12px" }}>
                 <div style={{ background: "#f8fafc", padding: "8px 10px", borderRadius: "6px" }}>
                   <div style={{ color: "#64748b", fontSize: "10px" }}>MAC ADDRESS</div>
-                  <div style={{ fontWeight: "700", fontFamily: "monospace" }}>{selectedNode.data.mac_address}</div>
+                  <div style={{ fontWeight: "700", fontFamily: "var(--font-mono)" }}>{selectedNode.data.mac_address}</div>
                 </div>
 
                 <div style={{ background: "#f8fafc", padding: "8px 10px", borderRadius: "6px" }}>
@@ -781,7 +781,7 @@ export default function NetworkTopologyMap({
 
                 <div style={{ background: "#f8fafc", padding: "8px 10px", borderRadius: "6px" }}>
                   <div style={{ color: "#64748b", fontSize: "10px" }}>MANAGEMENT IP</div>
-                  <div style={{ fontWeight: "700", fontFamily: "monospace" }}>{selectedNode.data.management_ip || "192.168.0.2"}</div>
+                  <div style={{ fontWeight: "700", fontFamily: "var(--font-mono)" }}>{selectedNode.data.management_ip || "192.168.0.2"}</div>
                 </div>
 
                 <div style={{ background: "#f8fafc", padding: "8px 10px", borderRadius: "6px" }}>

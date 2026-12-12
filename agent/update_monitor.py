@@ -340,10 +340,10 @@ def execute_patch_job(job_id, action, server_url=None):
         env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
         # Step 0: Auto-heal interrupted dpkg before upgrade
         subprocess.run(cmd_prefix + ["dpkg", "--configure", "-a"], capture_output=True, text=True, check=False, timeout=300, env=env)
-        subprocess.run(cmd_prefix + ["apt-get", "-f", "-y", "install"], capture_output=True, text=True, check=False, timeout=300, env=env)
+        subprocess.run(cmd_prefix + ["apt-get", "-o", "DPkg::Lock::Timeout=300", "-f", "-y", "install"], capture_output=True, text=True, check=False, timeout=420, env=env)
 
         # Step 1: apt-get update
-        subprocess.run(cmd_prefix + ["apt-get", "update"], capture_output=True, text=True, check=False, timeout=180, env=env)
+        subprocess.run(cmd_prefix + ["apt-get", "-o", "DPkg::Lock::Timeout=300", "update"], capture_output=True, text=True, check=False, timeout=420, env=env)
 
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         report_job_status(
@@ -356,7 +356,13 @@ def execute_patch_job(job_id, action, server_url=None):
 
         # Step 2: apt-get -y upgrade
         res = subprocess.run(
-            cmd_prefix + ["apt-get", "-y", "--with-new-pkgs", "upgrade"],
+            cmd_prefix + [
+                "apt-get",
+                "-o", "DPkg::Lock::Timeout=300",
+                "-o", "Dpkg::Options::=--force-confdef",
+                "-o", "Dpkg::Options::=--force-confold",
+                "-y", "--with-new-pkgs", "upgrade",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -550,6 +556,16 @@ if __name__ == "__main__":
                     if host_firewall.is_host_quarantined():
                         print("\n[🔓 RESTORE] Central console granted internet access. Releasing host firewall...")
                         host_firewall.release_host()
+
+                fw_bundle = resp_json.get("firewall_rules")
+                if isinstance(fw_bundle, dict) and hasattr(host_firewall, "apply_firewall_rules"):
+                    fw_res = host_firewall.apply_firewall_rules(fw_bundle, server_url=target_url)
+                    if fw_res.get("status") in ("enforced", "degraded", "error"):
+                        print(
+                            f"\n[🛡️ FIREWALL SYNC] Applied rules v{fw_res.get('version', '')}: "
+                            f"{fw_res.get('domains_count', 0)} domains, "
+                            f"{fw_res.get('network_rules_applied', 0)} IP/port rules ({fw_res.get('status')})"
+                        )
 
                 if resp_json.get("pending_command"):
                     cmd = resp_json["pending_command"]

@@ -329,6 +329,16 @@ def report_endpoint_update(
             or vlan_id == 90
         )
 
+    from ..services.firewall_engine import build_agent_firewall_bundle
+
+    fw_bundle = build_agent_firewall_bundle(
+        db,
+        client_ip=(matched_device.ip_address if matched_device else None) or report.ip_address,
+        client_mac=(matched_device.mac_address if matched_device else None) or getattr(report, "mac_address", None),
+        client_hostname=(matched_device.hostname if matched_device else None) or report.hostname,
+        owner_id=matched_device.owner_id if matched_device else None,
+    )
+
     return {
         "message": "Endpoint update status recorded",
         "id": endpoint_update.id,
@@ -351,6 +361,7 @@ def report_endpoint_update(
         "quarantined": is_quarantined,
         "internet_access_authorized": is_authorized,
         "enforcement_status": enforcement_status,
+        "firewall_rules": fw_bundle,
     }
 
 
@@ -1282,9 +1293,9 @@ curl -s -X POST "https://api.netops.co.ke/endpoint-updates/jobs/{job_id}/status"
         "fi\n\n"
         "if command -v apt-get >/dev/null 2>&1; then\n"
         "    echo '[*] Refreshing APT package index...'\n"
-        "    $SUDO apt-get update\n"
+        "    $SUDO apt-get -o DPkg::Lock::Timeout=300 update\n"
         "    echo '[*] Downloading and installing real security packages...'\n"
-        "    $SUDO DEBIAN_FRONTEND=noninteractive apt-get -y --with-new-pkgs upgrade\n"
+        "    $SUDO DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -y --with-new-pkgs upgrade\n"
         "elif command -v dnf >/dev/null 2>&1; then\n"
         "    echo '[*] Checking DNF updates...'\n"
         "    $SUDO dnf check-update || true\n"

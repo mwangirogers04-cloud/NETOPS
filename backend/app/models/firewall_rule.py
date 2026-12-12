@@ -88,6 +88,24 @@ class FirewallRule(Base):
         nullable=False,
     )
 
+    # Optional per-computer scoping (when all three are NULL, rule applies network-wide)
+    target_device_ip: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        index=True,
+    )
+
+    target_device_mac: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        index=True,
+    )
+
+    target_device_hostname: Mapped[str | None] = mapped_column(
+        String(120),
+        nullable=True,
+    )
+
     notes: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,

@@ -3321,7 +3321,7 @@ export default function SwitchVlanPage({ API_URL, currentUser, getAuthHeaders, d
             </div>
 
             <div style={{ flex: 1, overflowY: "auto", padding: "16px", background: "#0f172a" }}>
-              <pre style={{ margin: 0, color: "#f8fafc", fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace", fontSize: "12px", lineHeight: "1.6" }}>
+              <pre style={{ margin: 0, color: "#f8fafc", fontFamily: "var(--font-mono)", fontSize: "12px", lineHeight: "1.6" }}>
                 {viewingBackup.config_text}
               </pre>
             </div>
@@ -3446,7 +3446,7 @@ export default function SwitchVlanPage({ API_URL, currentUser, getAuthHeaders, d
                   Error calculating diff: {diffResult.error}
                 </div>
               ) : diffResult?.diff_items ? (
-                <div style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace", fontSize: "12px", lineHeight: "1.5" }}>
+                <div style={{ fontFamily: "var(--font-mono)", fontSize: "12px", lineHeight: "1.5" }}>
                   {diffResult.diff_items.map((item, idx) => {
                     const isAdded = item.type === "added";
                     const isRemoved = item.type === "removed";

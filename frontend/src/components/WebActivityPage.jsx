@@ -83,6 +83,40 @@ const domainMatchesList = (domain, list) => {
   return list.some((entry) => d === entry || d.endsWith(`.${entry}`));
 };
 
+const ruleMatchesDeviceCard = (rule, device) => {
+  if (!rule || !device) return false;
+  const rIp = (rule.target_ip || "").trim();
+  const rMac = (rule.target_mac || "").trim().replace(/-/g, ":").toUpperCase();
+  const rHost = (rule.target_hostname || "").trim().toLowerCase();
+
+  const dIp = (device.ip_address || "").trim();
+  const dMac = (device.mac_address || "").trim().replace(/-/g, ":").toUpperCase();
+  const dHost = (device.hostname || "").trim().toLowerCase();
+
+  if (rIp && dIp && rIp === dIp) return true;
+  if (rMac && dMac && rMac === dMac) return true;
+  if (rHost && dHost && rHost === dHost) return true;
+  return false;
+};
+
+const getDeviceBlockStatus = (domain, device, customBlockedList, deviceBlocks) => {
+  const clean = (domain || "").trim().toLowerCase();
+  if (!clean) return { blocked: false, scope: null };
+  const matchingRules = (deviceBlocks || []).filter(
+    (r) => ruleMatchesDeviceCard(r, device) && domainMatchesList(clean, [(r.domain || "").toLowerCase()])
+  );
+  if (matchingRules.some((r) => r.action === "allow")) {
+    return { blocked: false, scope: "device_allow" };
+  }
+  if (matchingRules.some((r) => r.action === "block")) {
+    return { blocked: true, scope: "device" };
+  }
+  if (domainMatchesList(clean, customBlockedList)) {
+    return { blocked: true, scope: "global" };
+  }
+  return { blocked: false, scope: null };
+};
+
 export default function WebActivityPage({
   API_URL,
   currentUser,
@@ -110,6 +144,7 @@ export default function WebActivityPage({
   const [clearingHistory, setClearingHistory] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [discoveredSites, setDiscoveredSites] = useState([]);
+  const [deviceBlocks, setDeviceBlocks] = useState([]);
   const [scanMeta, setScanMeta] = useState(null);
   const [siteFilterStatus, setSiteFilterStatus] = useState("all"); // 'all' | 'allowed' | 'blocked'
   const [siteSearch, setSiteSearch] = useState("");
@@ -120,6 +155,7 @@ export default function WebActivityPage({
   const pollInFlightRef = useRef(false);
   const isAdmin =
     currentUser?.role === "admin" || currentUser?.role === "super_admin";
+  const canManageBlocks = Boolean(currentUser);
 
   const customBlockedList = useMemo(
     () => parseDomainList(policy?.custom_blocked_domains),
@@ -195,6 +231,21 @@ export default function WebActivityPage({
     }
   };
 
+  // Fetch active per-computer domain block/allow rules
+  const fetchDeviceBlocks = async () => {
+    try {
+      const res = await fetch(`${API_URL}/web-activity/device-blocks`, {
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setDeviceBlocks(Array.isArray(data.device_blocks) ? data.device_blocks : []);
+      }
+    } catch (err) {
+      console.error("Error fetching per-device domain blocks:", err);
+    }
+  };
+
   // Fetch policy
   const fetchPolicy = async () => {
     try {
@@ -219,6 +270,7 @@ export default function WebActivityPage({
         fetchPolicy(),
         fetchDnsStatus(),
         fetchDiscoveredSites(),
+        fetchDeviceBlocks(),
       ]);
       setLastRefreshedAt(new Date());
     } catch (err) {
@@ -244,6 +296,7 @@ export default function WebActivityPage({
           fetchActiveSessions(activeMinutes),
           fetchAnalytics(),
           fetchDnsStatus(),
+          fetchDeviceBlocks(),
         ]);
         setLastRefreshedAt(new Date());
       } finally {
@@ -289,19 +342,28 @@ export default function WebActivityPage({
     }
   };
 
-  // Quick 1-click block or unblock a domain (available to all connected users)
-  const handleToggleBlockDomain = async (domain, currentlyBlocked) => {
+  // Quick 1-click block or unblock a domain (network-wide or scoped to a particular computer)
+  const handleToggleBlockDomain = async (domain, currentlyBlocked, targetDevice = null) => {
     const clean = (domain || "").trim().toLowerCase();
     if (!clean) return;
-    setBlockingDomain(clean);
+    const busyKey = targetDevice
+      ? `${targetDevice.ip_address || targetDevice.hostname || "dev"}:${clean}`
+      : clean;
+    setBlockingDomain(busyKey);
     try {
       const endpoint = currentlyBlocked
         ? `${API_URL}/web-activity/unblock-domain`
         : `${API_URL}/web-activity/block-domain`;
+      const payload = { domain: clean };
+      if (targetDevice) {
+        if (targetDevice.ip_address) payload.target_ip = targetDevice.ip_address;
+        if (targetDevice.mac_address) payload.target_mac = targetDevice.mac_address;
+        if (targetDevice.hostname) payload.target_hostname = targetDevice.hostname;
+      }
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
-        body: JSON.stringify({ domain: clean }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
@@ -314,25 +376,46 @@ export default function WebActivityPage({
               }
             : prev
         );
-        setDiscoveredSites((prev) =>
-          prev.map((s) =>
-            s.domain === clean || clean.endsWith(`.${s.domain}`)
-              ? { ...s, is_blocked: !currentlyBlocked, is_violation: !currentlyBlocked }
-              : s
-          )
-        );
+        if (Array.isArray(data.device_blocks)) {
+          setDeviceBlocks(data.device_blocks);
+        }
+        if (!targetDevice) {
+          setDiscoveredSites((prev) =>
+            prev.map((s) =>
+              s.domain === clean || clean.endsWith(`.${s.domain}`)
+                ? { ...s, is_blocked: !currentlyBlocked, is_violation: !currentlyBlocked }
+                : s
+            )
+          );
+        }
         setQuickBlockInput("");
-        showBanner(
-          data.message ||
-            (currentlyBlocked
-              ? `Unblocked ${clean} — removed from Firewall Engine, DNS, hosts file & connected agents.`
-              : `Blocked ${clean} — site is now unreachable (enforced via Firewall Engine, DNS, hosts file & connected agents).`),
-          "success"
-        );
+        const devLabel = targetDevice
+          ? targetDevice.hostname || targetDevice.ip_address || "this computer"
+          : null;
+        const enfWarn = data.enforcement?.warning;
+        if (enfWarn && !currentlyBlocked) {
+          showBanner(
+            `${data.message || `Blocked ${clean}.`} Note: ${enfWarn}`,
+            "error"
+          );
+        } else {
+          showBanner(
+            data.message ||
+              (currentlyBlocked
+                ? devLabel
+                  ? `Unblocked ${clean} on ${devLabel} — internet access restored.`
+                  : `Unblocked ${clean} — removed from Firewall Engine, DNS, hosts file & connected agents.`
+                : devLabel
+                ? `Blocked ${clean} on ${devLabel} — internet access to this site is now denied on that computer.`
+                : `Blocked ${clean} — site is now unreachable (enforced via Firewall Engine, DNS, hosts file & connected agents).`),
+            "success"
+          );
+        }
         fetchDnsStatus();
         fetchActiveSessions();
         fetchAnalytics();
         fetchDiscoveredSites();
+        fetchDeviceBlocks();
       } else {
         showBanner(data.detail || "Failed to update domain block rule.", "error");
       }
@@ -645,7 +728,7 @@ export default function WebActivityPage({
             <Settings size={13} /> Policy & Blocklist
           </button>
 
-          {isAdmin && (
+          {canManageBlocks && (
             <button
               type="button"
               className="secondary-button"
@@ -781,8 +864,8 @@ export default function WebActivityPage({
         >
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-              <Globe size={17} color="#0284c7" />
-              <h3 style={{ margin: 0, fontSize: "15px", fontWeight: 700, color: "#0f172a" }}>
+              <Globe size={17} color="var(--accent)" />
+              <h3 style={{ margin: 0, fontFamily: "var(--font-display)", fontSize: "15.5px", fontWeight: 800, color: "var(--text-primary)" }}>
                 Sites Browsed by Network Devices ({discoveredSites.length})
               </h3>
               {scanMeta && (
@@ -790,17 +873,18 @@ export default function WebActivityPage({
                   style={{
                     fontSize: "11px",
                     fontWeight: 700,
-                    padding: "2px 8px",
+                    padding: "2px 9px",
                     borderRadius: "999px",
-                    background: "#e0f2fe",
-                    color: "#0369a1",
+                    background: "var(--accent-soft)",
+                    color: "var(--accent-text)",
+                    border: "1px solid var(--accent-border)",
                   }}
                 >
                   Last Scan: {scanMeta.devices_monitored} device(s) · {scanMeta.discovered_sites_count} site(s)
                 </span>
               )}
             </div>
-            <div style={{ fontSize: "12px", color: "#64748b", marginTop: "3px" }}>
+            <div style={{ fontSize: "12px", color: "var(--text-muted)", marginTop: "3px" }}>
               Click <strong>Scan Network</strong> to harvest active sites across all devices, then click{" "}
               <strong>Block</strong> or <strong>Unblock</strong> on any site — synced instantly with the Firewall Console &amp; connected agents.
             </div>
@@ -822,9 +906,9 @@ export default function WebActivityPage({
                   fontSize: "11.5px",
                   fontWeight: 600,
                   cursor: "pointer",
-                  border: siteFilterStatus === val ? "1px solid #0284c7" : "1px solid #cbd5e1",
-                  background: siteFilterStatus === val ? "#0284c7" : "#ffffff",
-                  color: siteFilterStatus === val ? "#ffffff" : "#475569",
+                  border: siteFilterStatus === val ? "1px solid transparent" : "1px solid var(--border-strong)",
+                  background: siteFilterStatus === val ? "var(--brand-gradient)" : "var(--bg-subtle)",
+                  color: siteFilterStatus === val ? "#ffffff" : "var(--text-secondary)",
                 }}
               >
                 {label}
@@ -918,7 +1002,7 @@ export default function WebActivityPage({
                     const isBlocked = Boolean(site.is_blocked || domainMatchesList(site.domain, customBlockedList));
                     return (
                       <tr key={site.domain} style={{ borderBottom: "1px solid #f1f5f9" }}>
-                        <td style={{ padding: "9px 8px", fontWeight: 700, color: "#0f172a", fontFamily: "monospace" }}>
+                        <td style={{ padding: "9px 8px", fontWeight: 700, color: "#0f172a", fontFamily: "var(--font-mono)" }}>
                           {site.domain}
                           {site.protocols?.length > 0 && (
                             <div style={{ fontSize: "10.5px", fontWeight: 500, color: "#94a3b8", fontFamily: "sans-serif" }}>
@@ -975,7 +1059,7 @@ export default function WebActivityPage({
                             <span style={{ fontSize: "11.5px", color: "#94a3b8" }}>Firewall Policy</span>
                           )}
                         </td>
-                        <td style={{ padding: "9px 8px", fontFamily: "monospace", fontWeight: 700, color: "#334155" }}>
+                        <td style={{ padding: "9px 8px", fontFamily: "var(--font-mono)", fontWeight: 700, color: "#334155" }}>
                           {site.hit_count || 0}
                         </td>
                         <td style={{ padding: "9px 8px" }}>
@@ -1152,7 +1236,7 @@ export default function WebActivityPage({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            {isAdmin && (
+            {canManageBlocks && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -1813,7 +1897,7 @@ export default function WebActivityPage({
                   }}
                 >
                   To capture websites from every phone and PC on your Wi-Fi/LAN without installing software on them, set your router&apos;s DHCP Primary DNS to{" "}
-                  <strong style={{ color: "var(--text-primary)", fontFamily: "monospace" }}>
+                  <strong style={{ color: "var(--text-primary)", fontFamily: "var(--font-mono)" }}>
                     {displayDnsIp}
                   </strong>{" "}
                   (see <strong>Zero-Agent Router Setup</strong> above).
@@ -1875,7 +1959,7 @@ export default function WebActivityPage({
                             style={{
                               fontSize: "11px",
                               color: "var(--text-muted)",
-                              fontFamily: "monospace",
+                              fontFamily: "var(--font-mono)",
                             }}
                           >
                             {dev.ip_address}
@@ -1985,11 +2069,18 @@ export default function WebActivityPage({
                       ) : (
                         dev.sites.map((site, sIdx) => {
                           const badge = getCategoryBadge(site.category);
-                          const isCustomBlocked = domainMatchesList(
+                          const blockState = getDeviceBlockStatus(
                             site.domain,
-                            customBlockedList
+                            dev,
+                            customBlockedList,
+                            deviceBlocks
                           );
-                          const isBlocked = site.action === "blocked" || isCustomBlocked;
+                          const isCustomBlocked = blockState.blocked;
+                          const isBlocked =
+                            isCustomBlocked ||
+                            (site.action === "blocked" && blockState.scope !== "device_allow");
+                          const siteBusyKey = `${dev.ip_address || dev.hostname || "dev"}:${site.domain.toLowerCase()}`;
+                          const devLabel = dev.hostname || dev.ip_address || "this computer";
                           return (
                             <div
                               key={`site-${site.domain}-${sIdx}`}
@@ -2025,7 +2116,7 @@ export default function WebActivityPage({
                                   style={{
                                     fontWeight: "600",
                                     color: isBlocked ? "#dc2626" : "var(--accent-text)",
-                                    fontFamily: "monospace",
+                                    fontFamily: "var(--font-mono)",
                                     fontSize: "12px",
                                     textOverflow: "ellipsis",
                                     overflow: "hidden",
@@ -2062,7 +2153,7 @@ export default function WebActivityPage({
                                       flexShrink: 0,
                                     }}
                                   >
-                                    BLOCKED
+                                    {blockState.scope === "device" ? "BLOCKED ON PC" : "BLOCKED"}
                                   </span>
                                 )}
                                 {!isBlocked && site.is_violation && (
@@ -2100,17 +2191,17 @@ export default function WebActivityPage({
                                     ? `${site.seconds_ago}s`
                                     : `${Math.floor(site.seconds_ago / 60)}m`}
                                 </span>
-                                {isAdmin && (
+                                {canManageBlocks && (
                                   <button
                                     type="button"
-                                    disabled={blockingDomain === site.domain.toLowerCase()}
+                                    disabled={blockingDomain === siteBusyKey}
                                     onClick={() =>
-                                      handleToggleBlockDomain(site.domain, isCustomBlocked)
+                                      handleToggleBlockDomain(site.domain, isCustomBlocked, dev)
                                     }
                                     title={
                                       isCustomBlocked
-                                        ? `Unblock ${site.domain} (restore access)`
-                                        : `Block ${site.domain} (make unreachable via DNS, hosts & firewall)`
+                                        ? `Unblock ${site.domain} on ${devLabel} (restore internet access)`
+                                        : `Block ${site.domain} on ${devLabel} (deny internet access to this site on this computer)`
                                     }
                                     style={{
                                       display: "inline-flex",
@@ -2156,8 +2247,17 @@ export default function WebActivityPage({
               >
                 {visibleSessions.map((s, idx) => {
                   const badge = getCategoryBadge(s.category);
-                  const isCustomBlocked = domainMatchesList(s.domain, customBlockedList);
-                  const isBlocked = s.action === "blocked" || isCustomBlocked;
+                  const blockState = getDeviceBlockStatus(
+                    s.domain,
+                    s,
+                    customBlockedList,
+                    deviceBlocks
+                  );
+                  const isCustomBlocked = blockState.blocked;
+                  const isBlocked =
+                    isCustomBlocked ||
+                    (s.action === "blocked" && blockState.scope !== "device_allow");
+                  const flatBusyKey = `${s.ip_address || s.hostname || "dev"}:${s.domain.toLowerCase()}`;
                   return (
                     <div
                       key={`active-session-${idx}`}
@@ -2199,7 +2299,7 @@ export default function WebActivityPage({
                       </div>
 
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "12px" }}>
-                        <span style={{ fontFamily: "monospace", color: "var(--text-muted)" }}>
+                        <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
                           {s.ip_address}
                         </span>
                         <span
@@ -2242,7 +2342,7 @@ export default function WebActivityPage({
                               fontSize: "13px",
                               fontWeight: "700",
                               color: isBlocked ? "#dc2626" : "var(--accent-text)",
-                              fontFamily: "monospace",
+                              fontFamily: "var(--font-mono)",
                               wordBreak: "break-all",
                             }}
                           >
@@ -2264,10 +2364,16 @@ export default function WebActivityPage({
                             </span>
                           )}
                         </div>
-                        {isAdmin && (
+                        {canManageBlocks && (
                           <button
                             type="button"
-                            onClick={() => handleToggleBlockDomain(s.domain, isCustomBlocked)}
+                            disabled={blockingDomain === flatBusyKey}
+                            onClick={() => handleToggleBlockDomain(s.domain, isCustomBlocked, s)}
+                            title={
+                              isCustomBlocked
+                                ? `Unblock ${s.domain} on ${s.hostname || s.ip_address}`
+                                : `Block ${s.domain} on ${s.hostname || s.ip_address}`
+                            }
                             style={{
                               fontSize: "10px",
                               fontWeight: "700",
@@ -2816,7 +2922,7 @@ export default function WebActivityPage({
                   style={{
                     width: "100%",
                     fontSize: "12px",
-                    fontFamily: "monospace",
+                    fontFamily: "var(--font-mono)",
                     padding: "8px 10px",
                     borderRadius: "6px",
                     border: "1px solid var(--border-strong)",
@@ -2850,7 +2956,7 @@ export default function WebActivityPage({
                   style={{
                     width: "100%",
                     fontSize: "12px",
-                    fontFamily: "monospace",
+                    fontFamily: "var(--font-mono)",
                     padding: "8px 10px",
                     borderRadius: "6px",
                     border: "1px solid var(--border-strong)",
