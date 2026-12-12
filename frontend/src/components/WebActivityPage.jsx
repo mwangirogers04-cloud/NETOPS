@@ -1811,7 +1811,7 @@ export default function WebActivityPage({
                           const isBlocked =
                             isCustomBlocked ||
                             (site.action === "blocked" && blockState.scope !== "device_allow");
-                          const siteBusyKey = `${dev.ip_address || dev.hostname || "dev"}:${site.domain.toLowerCase()}`;
+                          const siteBusyKey = site.domain.toLowerCase();
                           const devLabel = dev.hostname || dev.ip_address || "this computer";
                           return (
                             <div
@@ -1928,12 +1928,12 @@ export default function WebActivityPage({
                                     type="button"
                                     disabled={blockingDomain === siteBusyKey}
                                     onClick={() =>
-                                      handleToggleBlockDomain(site.domain, isCustomBlocked, dev)
+                                      handleToggleBlockDomain(site.domain, isCustomBlocked)
                                     }
                                     title={
                                       isCustomBlocked
-                                        ? `Unblock ${site.domain} on ${devLabel} (restore internet access)`
-                                        : `Block ${site.domain} on ${devLabel} (deny internet access to this site on this computer)`
+                                        ? `Unblock ${site.domain} and all related domains network-wide`
+                                        : `Block ${site.domain} and all related domains network-wide`
                                     }
                                     style={{
                                       display: "inline-flex",
@@ -1989,7 +1989,7 @@ export default function WebActivityPage({
                   const isBlocked =
                     isCustomBlocked ||
                     (s.action === "blocked" && blockState.scope !== "device_allow");
-                  const flatBusyKey = `${s.ip_address || s.hostname || "dev"}:${s.domain.toLowerCase()}`;
+                  const flatBusyKey = s.domain.toLowerCase();
                   return (
                     <div
                       key={`active-session-${idx}`}
@@ -2100,11 +2100,11 @@ export default function WebActivityPage({
                           <button
                             type="button"
                             disabled={blockingDomain === flatBusyKey}
-                            onClick={() => handleToggleBlockDomain(s.domain, isCustomBlocked, s)}
+                            onClick={() => handleToggleBlockDomain(s.domain, isCustomBlocked)}
                             title={
                               isCustomBlocked
-                                ? `Unblock ${s.domain} on ${s.hostname || s.ip_address}`
-                                : `Block ${s.domain} on ${s.hostname || s.ip_address}`
+                                ? `Unblock ${s.domain} and all related domains network-wide`
+                                : `Block ${s.domain} and all related domains network-wide`
                             }
                             style={{
                               fontSize: "10px",
