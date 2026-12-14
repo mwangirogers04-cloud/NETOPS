@@ -1873,18 +1873,38 @@ const loadEvents = async () => {
         `${API_URL}/access-schedules/device/${deviceId}/reset`,
         {
           method: "POST",
+          headers: getAuthHeaders(),
         }
       );
 
+      let resetOk = response.ok;
+      let errDetail = "";
       if (!response.ok) {
-        for (const schedule of schedules) {
-          await fetch(
-            `${API_URL}/access-schedules/${schedule.id}`,
-            {
-              method: "DELETE",
-            }
-          );
+        try {
+          const errJson = await response.json();
+          errDetail = errJson?.detail || "";
+        } catch {}
+        // Only fall back to individual DELETE if the endpoint itself is missing (404/405)
+        if (response.status === 404 || response.status === 405) {
+          let allDeleted = true;
+          for (const schedule of schedules) {
+            const delRes = await fetch(
+              `${API_URL}/access-schedules/${schedule.id}`,
+              {
+                method: "DELETE",
+                headers: getAuthHeaders(),
+              }
+            );
+            if (!delRes.ok) allDeleted = false;
+          }
+          resetOk = allDeleted;
         }
+      }
+
+      if (!resetOk) {
+        window.alert(
+          errDetail || "Could not reset access schedule. Make sure you are signed in as a Super Admin / Developer."
+        );
       }
 
       await loadAccessSchedules();
