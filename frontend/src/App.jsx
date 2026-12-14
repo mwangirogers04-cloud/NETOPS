@@ -1805,9 +1805,9 @@ const loadEvents = async () => {
           : `${API_URL}/access-schedules/`,
         {
           method: isEditing ? "PUT" : "POST",
-          headers: {
+          headers: getAuthHeaders({
             "Content-Type": "application/json",
-          },
+          }),
           body: JSON.stringify({
             device_id: scheduleForm.device_id,
             start_time: scheduleForm.start_time,
