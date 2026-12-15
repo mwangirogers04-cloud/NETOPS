@@ -12877,14 +12877,14 @@ const Dashboard = () => {
                               )}
                               {isolated
                                 ? "ISOLATED"
-                                : quarantined
-                                ? "QUARANTINED"
-                                : showOnline
-                                ? "ONLINE"
                                 : device.approval_status === "rejected"
                                 ? "BLOCKED"
                                 : device.approval_status === "pending"
                                 ? "NEW (Pending Approval)"
+                                : quarantined
+                                ? "QUARANTINED"
+                                : showOnline
+                                ? "ONLINE"
                                 : "OFFLINE"}
                             </span>
                           );
