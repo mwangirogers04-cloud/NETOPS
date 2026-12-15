@@ -627,6 +627,18 @@ def run_discovery_scan(
                     else f"Network ({agent_net})"
                 )
 
+            is_admin_user = bool(
+                current_user
+                and (
+                    getattr(current_user, "role", None) in ("admin", "super_admin")
+                    or getattr(current_user, "username", "").lower() in ("developer", "admin")
+                )
+            )
+            # Release any open read transaction before blocking on remote agent scan
+            # so PostgreSQL's idle_in_transaction_session_timeout does not drop the connection.
+            if db.in_transaction():
+                db.rollback()
+
             cmd = queue_scan_command(
                 agent_id=matched_agent["agent_id"],
                 network=agent_net,
@@ -646,13 +658,7 @@ def run_discovery_scan(
                 net_obj = None
 
             dev_query = select(Device).order_by(Device.id)
-            if owner_id is not None and not (
-                current_user
-                and (
-                    getattr(current_user, "role", None) in ("admin", "super_admin")
-                    or getattr(current_user, "username", "").lower() in ("developer", "admin")
-                )
-            ):
+            if owner_id is not None and not is_admin_user:
                 dev_query = dev_query.where(or_(Device.owner_id == owner_id, Device.owner_id.is_(None)))
 
             all_candidates = list(db.scalars(dev_query).all())
@@ -710,6 +716,11 @@ def run_discovery_scan(
                 "ip_conflicts_count": 0,
                 "probe_command": "python3 agent/netops_probe.py --watch",
             }
+
+        # Release any open read transaction before running slow local network discovery
+        # so PostgreSQL's idle_in_transaction_session_timeout (20s) does not terminate the session.
+        if db.in_transaction():
+            db.rollback()
 
         if clean_iface:
             discovered_devices = discover_devices(
@@ -1336,9 +1347,16 @@ def download_windows_launcher(
     net_flag = f' --network-name "{network_name.strip()}"' if network_name and network_name.strip() else ' --network-name "Remote Network"'
     bat_content = (
         "@echo off\r\n"
-        "title NETOPS Wi-Fi Scanner\r\n"
+        "title NETOPS Wi-Fi Scanner & Enforcer\r\n"
+        "net session >nul 2>&1\r\n"
+        "if %errorlevel% neq 0 (\r\n"
+        "    echo [*] Requesting Administrator privileges for LAN quarantine & firewall enforcement...\r\n"
+        "    powershell -NoProfile -ExecutionPolicy Bypass -Command \"Start-Process -FilePath '%~f0' -Verb RunAs\"\r\n"
+        "    exit /b\r\n"
+        ")\r\n"
+        "cd /d \"%~dp0\"\r\n"
         "echo ========================================================\r\n"
-        "echo   NETOPS Remote Physical Wi-Fi / LAN Scanner\r\n"
+        "echo   NETOPS Remote Physical Wi-Fi / LAN Scanner & Enforcer\r\n"
         "echo ========================================================\r\n"
         "echo.\r\n"
         "echo [*] Checking Python installation...\r\n"
@@ -1349,6 +1367,17 @@ def download_windows_launcher(
         "    echo [!] NOTE: Be sure to check 'Add Python to PATH' during installation.\r\n"
         "    pause\r\n"
         "    exit /b 1\r\n"
+        ")\r\n\r\n"
+        "echo [*] Checking Windows L2 quarantine dependencies (Scapy & Npcap)...\r\n"
+        "python -c \"import scapy\" >nul 2>&1\r\n"
+        "if %errorlevel% neq 0 (\r\n"
+        "    echo [*] Installing scapy for Windows LAN quarantine enforcement...\r\n"
+        "    python -m pip install --quiet scapy >nul 2>&1\r\n"
+        ")\r\n"
+        "if not exist \"%SystemRoot%\\System32\\Npcap\\wpcap.dll\" (\r\n"
+        "    echo [!] Npcap not detected. To block phones and other devices on this Wi-Fi from Windows,\r\n"
+        "    echo [!] install Npcap from: https://npcap.com/ ^(check 'WinPcap API-compatible Mode'^).\r\n"
+        "    echo.\r\n"
         ")\r\n\r\n"
         "echo [*] Fetching latest network probe and firewall module from NETOPS Cloud...\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://api.netops.co.ke/discovery/probe-script', 'netops_probe.py')\" >nul 2>&1\r\n"

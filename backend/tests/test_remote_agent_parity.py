@@ -465,3 +465,61 @@ def test_smart_hostname_identification_from_vendor_mac_and_type():
         )
         == "Tecno-Phone-192-168-0-106"
     )
+
+
+def test_windows_probe_enforces_and_restores_lan_quarantine_via_npcap(monkeypatch):
+    monkeypatch.setattr(netops_probe.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(netops_probe, "_windows_l2_capable", lambda: (True, None))
+    monkeypatch.setattr(
+        netops_probe,
+        "get_arp_table",
+        lambda: {"192.168.50.1": "AA:AA:AA:AA:AA:01", "192.168.50.25": "BB:BB:BB:BB:BB:25"},
+    )
+    sent_calls = []
+    monkeypatch.setattr(
+        netops_probe,
+        "_send_arp_frames_windows",
+        lambda iface, frames, iface_ip=None, iface_mac=None: sent_calls.append((iface, iface_ip, len(frames))) or True,
+    )
+    # Prevent background thread from spinning in test
+    monkeypatch.setattr(netops_probe.threading, "Thread", lambda *a, **kw: type("T", (), {"start": lambda self: None, "is_alive": lambda self: True})())
+
+    netops_probe._lan_q_targets.clear()
+    netops_probe._lan_q_notice_printed = False
+
+    net_info = {
+        "default_gateway": "192.168.50.1",
+        "interfaces": [
+            {"interface": "Wi-Fi", "ip": "192.168.50.10", "mac": "CC:CC:CC:CC:CC:10", "is_default": True, "is_virtual": False}
+        ],
+    }
+    res_body = {
+        "quarantined_devices": [
+            {"ip_address": "192.168.50.25", "mac_address": "BB:BB:BB:BB:BB:25"},
+            {"ip_address": "192.168.99.44", "mac_address": "DD:DD:DD:DD:DD:44"},  # different subnet -> must be skipped
+            {"ip_address": "192.168.50.1", "mac_address": "AA:AA:AA:AA:AA:01"},   # gateway -> must be skipped
+        ],
+        "allowed_devices": [],
+    }
+
+    netops_probe._sync_remote_lan_quarantine(res_body, net_info)
+    assert list(netops_probe._lan_q_targets.keys()) == ["192.168.50.25"]
+    assert len(sent_calls) >= 1
+    assert sent_calls[0][0] == "Wi-Fi"
+    assert sent_calls[0][1] == "192.168.50.10"
+
+    # Graceful restore on exit
+    sent_calls.clear()
+    netops_probe._restore_all_remote_lan_quarantines()
+    assert netops_probe._lan_q_targets == {}
+    assert len(sent_calls) == 3
+
+
+def test_windows_launcher_includes_uac_scapy_and_npcap_check():
+    from backend.app.api.discovery import download_windows_launcher
+    resp = download_windows_launcher(token="tok123", network_name="Branch Wi-Fi")
+    body = resp.body.decode("utf-8")
+    assert "-Verb RunAs" in body
+    assert "import scapy" in body
+    assert "Npcap" in body
+    assert "--watch" in body

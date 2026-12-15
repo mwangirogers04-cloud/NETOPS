@@ -139,6 +139,7 @@ PROTECTED_IPS = STATIC_PROTECTED_IPS
 IPTABLES_CHAIN = "NETOPS_L2_QUARANTINE"
 _iptables_initialized = False
 _currently_blocked_ips: set[str] = set()
+_currently_blocked_macs: set[str] = set()
 
 # Continuous ARP poisoning registry and worker
 _active_quarantine_targets: dict[str, dict] = {}
@@ -445,34 +446,35 @@ def _select_gateways_for_target(
     req_iface: str | None = None,
 ) -> list[dict]:
     """
-    Pick active gateway(s) for L2 quarantine without silently skipping devices
-    whose stored interface name (e.g. 'Wi-Fi', 'eth0', stale NIC) doesn't match
-    the currently active Linux carrier interface.
+    Pick active gateway(s) for L2 quarantine strictly on the same subnet as target_ip.
+    Prevents cross-network/stale-subnet ARP poisoning when the host moves to another network,
+    while still tolerating stored interface name mismatches (e.g. 'Wi-Fi' vs 'wlan0').
     """
-    if not gateways:
+    if not gateways or not target_ip:
         return []
     active_gws = [g for g in gateways if _is_carrier_up(g["interface"])]
     if not active_gws:
         active_gws = list(gateways)
 
+    # Strictly require the target IP to be on the same /24 subnet as an active local gateway
+    parts = target_ip.strip().split(".")
+    if len(parts) != 4:
+        return []
+    prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
+    same_subnet = [
+        g for g in active_gws
+        if str(g.get("iface_ip") or "").startswith(prefix)
+        or str(g.get("gw_ip") or "").startswith(prefix)
+    ]
+    if not same_subnet:
+        return []
+
     if req_iface and req_iface != "all":
-        exact = [g for g in active_gws if g["interface"] == req_iface]
+        exact = [g for g in same_subnet if g["interface"] == req_iface]
         if exact:
             return exact
 
-    # Fallback: prefer active gateways on the same /24 subnet as target_ip
-    parts = target_ip.strip().split(".")
-    if len(parts) == 4:
-        prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
-        same_subnet = [
-            g for g in active_gws
-            if str(g.get("iface_ip") or "").startswith(prefix)
-            or str(g.get("gw_ip") or "").startswith(prefix)
-        ]
-        if same_subnet:
-            return same_subnet
-
-    return active_gws
+    return same_subnet
 
 
 def ensure_iptables_quarantine_chain() -> None:
@@ -543,17 +545,19 @@ def add_iptables_quarantine_ip(ip_address: str, mac_address: str | None = None) 
 
     if mac_address and not is_protected(None, mac_address):
         clean_mac = mac_address.strip().upper()
-        if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
-            _run_iptables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
-        if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"]):
-            _run_iptables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"])
-        if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
-            _run_iptables(["-I", IPTABLES_CHAIN, "3", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
-        # Also block IPv6 traffic by hardware MAC so dual-stack phones cannot bypass quarantine over IPv6
-        if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
-            _run_ip6tables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
-        if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
-            _run_ip6tables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
+        if clean_mac not in _currently_blocked_macs:
+            if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+                _run_iptables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+            if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"]):
+                _run_iptables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"])
+            if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
+                _run_iptables(["-I", IPTABLES_CHAIN, "3", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
+            # Also block IPv6 traffic by hardware MAC so dual-stack phones cannot bypass quarantine over IPv6
+            if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+                _run_ip6tables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+            if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
+                _run_ip6tables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
+            _currently_blocked_macs.add(clean_mac)
 
 
 def remove_iptables_quarantine_ip(ip_address: str, mac_address: str | None = None) -> None:
@@ -626,6 +630,8 @@ def remove_iptables_quarantine_ip(ip_address: str, mac_address: str | None = Non
                 continue
 
     _currently_blocked_ips.discard(ip_address)
+    if clean_mac:
+        _currently_blocked_macs.discard(clean_mac)
 
 
 def _send_arp_frames(iface: str, frames: list[bytes]) -> None:
@@ -843,6 +849,13 @@ def quarantine_device_l2(
         logger.info(f"[IMMUNE] Skipping L2 quarantine for protected/external device: {clean_ip} ({clean_mac})")
         return False
 
+    # 0. Verify target belongs to an active local subnet before touching iptables or ARP
+    gateways = _get_active_gateways()
+    matched_gateways = _select_gateways_for_target(gateways, clean_ip, interface)
+    if not matched_gateways:
+        logger.debug(f"[L2 Quarantine] Skipping {clean_ip} ({clean_mac}): not on any active local subnet")
+        return False
+
     # 1. Kernel iptables rule
     add_iptables_quarantine_ip(clean_ip, clean_mac)
 
@@ -884,8 +897,7 @@ def quarantine_device_l2(
         pass
 
     # 5. Immediate rapid burst for instantaneous (< 20ms) severance
-    gateways = _get_active_gateways()
-    for gw in _select_gateways_for_target(gateways, clean_ip, interface):
+    for gw in matched_gateways:
         iface = gw["interface"]
         if clean_ip == gw["iface_ip"] or clean_mac == gw["iface_mac"]:
             continue
@@ -1014,7 +1026,7 @@ def is_target_quarantined(ip_address: str | None, mac_address: str | None = None
 def clear_all_l2_quarantines() -> None:
     """Restore all quarantined targets and clear active registry."""
     with _quarantine_lock:
-        if not _active_quarantine_targets and not _currently_blocked_ips:
+        if not _active_quarantine_targets and not _currently_blocked_ips and not _currently_blocked_macs:
             return
         targets = dict(_active_quarantine_targets)
         _active_quarantine_targets.clear()
@@ -1024,7 +1036,9 @@ def clear_all_l2_quarantines() -> None:
         except Exception:
             pass
     _run_iptables(["-F", IPTABLES_CHAIN])
+    _run_ip6tables(["-F", IPTABLES_CHAIN])
     _currently_blocked_ips.clear()
+    _currently_blocked_macs.clear()
 
 
 def sync_quarantined_targets_from_db(db=None) -> int:

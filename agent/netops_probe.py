@@ -25,6 +25,7 @@ Usage:
 """
 
 import argparse
+import atexit
 import concurrent.futures
 import hashlib
 import ipaddress
@@ -1255,9 +1256,10 @@ def _apply_host_enforcement(server_url, res_body, net_info, token=None, agent_id
 
 
 _lan_q_lock = threading.Lock()
-_lan_q_targets = {}  # ip -> {"mac": str, "iface": str, "gw_ip": str, "gw_mac": str, "iface_mac": str}
+_lan_q_targets = {}  # ip -> {"mac": str, "iface": str, "iface_ip": str, "gw_ip": str, "gw_mac": str, "iface_mac": str}
 _lan_q_worker_thread = None
 _lan_q_notice_printed = False
+_win_scapy_iface_cache = {}  # (iface_hint, iface_ip, iface_mac) -> scapy iface object/name
 
 
 def _mac_to_bytes_probe(mac_str):
@@ -1276,6 +1278,70 @@ def _build_arp_frame_probe(eth_src, eth_dst, op, sha, spa, tha, tpa):
     return eth_hdr + arp_body
 
 
+def _windows_l2_capable():
+    """Return (True, None) if Windows has Scapy + Npcap available for raw L2 ARP framing."""
+    if platform.system() != "Windows":
+        return False, "Not Windows"
+    try:
+        from scapy.all import conf  # type: ignore
+        if not getattr(conf, "use_pcap", False):
+            return False, "Npcap is not installed (install from https://npcap.com/ with WinPcap API-compatible mode)"
+        return True, None
+    except ImportError:
+        return False, "Python package 'scapy' is not installed (run: pip install scapy)"
+    except Exception as exc:
+        return False, f"Npcap/Scapy L2 unavailable: {exc}"
+
+
+def _resolve_windows_scapy_iface(iface_hint=None, iface_ip=None, iface_mac=None):
+    """Map a Windows adapter name/IP/MAC to the corresponding Scapy/Npcap interface."""
+    cache_key = (iface_hint or "", iface_ip or "", (iface_mac or "").upper())
+    if cache_key in _win_scapy_iface_cache:
+        return _win_scapy_iface_cache[cache_key]
+    try:
+        from scapy.all import get_working_ifaces, conf  # type: ignore
+        target_mac = _normalize_mac(iface_mac) if iface_mac else None
+        target_ip = (iface_ip or "").strip()
+        target_name = (iface_hint or "").strip().lower()
+        chosen = None
+        for sc_if in get_working_ifaces():
+            sc_ip = (getattr(sc_if, "ip", None) or "").strip()
+            sc_mac = _normalize_mac(getattr(sc_if, "mac", None) or "")
+            sc_name = (getattr(sc_if, "name", None) or "").strip().lower()
+            sc_desc = (getattr(sc_if, "description", None) or "").strip().lower()
+            if target_ip and sc_ip == target_ip:
+                chosen = sc_if
+                break
+            if target_mac and sc_mac and sc_mac == target_mac:
+                chosen = sc_if
+                break
+            if target_name and (target_name == sc_name or target_name in sc_desc):
+                chosen = sc_if
+        if chosen is None:
+            chosen = getattr(conf, "iface", None)
+        if chosen is not None:
+            _win_scapy_iface_cache[cache_key] = chosen
+        return chosen
+    except Exception:
+        return None
+
+
+def _send_arp_frames_windows(iface_hint, frames, iface_ip=None, iface_mac=None):
+    """Transmit raw 42-byte Ethernet+ARP frames on Windows via Npcap + Scapy."""
+    if not frames:
+        return False
+    try:
+        from scapy.all import Ether, sendp  # type: ignore
+        scapy_iface = _resolve_windows_scapy_iface(iface_hint, iface_ip, iface_mac)
+        if not scapy_iface:
+            return False
+        pkts = [Ether(raw) for raw in frames]
+        sendp(pkts, iface=scapy_iface, verbose=False)
+        return True
+    except Exception:
+        return False
+
+
 def _send_arp_frames_probe(iface, frames):
     if not frames or not hasattr(socket, "AF_PACKET"):
         return False
@@ -1290,6 +1356,14 @@ def _send_arp_frames_probe(iface, frames):
         return True
     except Exception:
         return False
+
+
+def _dispatch_arp_frames_probe(iface, frames, iface_ip=None, iface_mac=None):
+    if not frames:
+        return False
+    if platform.system() == "Windows":
+        return _send_arp_frames_windows(iface, frames, iface_ip=iface_ip, iface_mac=iface_mac)
+    return _send_arp_frames_probe(iface, frames)
 
 
 def _probe_iptables_quarantine(action, ip_addr, mac_addr=None):
@@ -1345,7 +1419,7 @@ def _probe_iptables_quarantine(action, ip_addr, mac_addr=None):
 
 
 def _lan_l2_quarantine_worker():
-    """Background loop continuously maintaining L2 ARP quarantine for remote LAN targets on Linux."""
+    """Background loop continuously maintaining L2 ARP quarantine for remote LAN targets (Linux & Windows/Npcap)."""
     while True:
         with _lan_q_lock:
             targets = list(_lan_q_targets.items())
@@ -1355,6 +1429,7 @@ def _lan_l2_quarantine_worker():
         for t_ip, info in targets:
             try:
                 iface = info["iface"]
+                iface_ip = info.get("iface_ip")
                 t_mac = info["mac"]
                 gw_ip = info["gw_ip"]
                 gw_mac = info["gw_mac"]
@@ -1366,10 +1441,41 @@ def _lan_l2_quarantine_worker():
                     _build_arp_frame_probe(my_mac, t_mac, 1, my_mac, gw_ip, t_mac, t_ip),
                     _build_arp_frame_probe(my_mac, gw_mac, 2, my_mac, t_ip, gw_mac, gw_ip),
                 ]
-                _send_arp_frames_probe(iface, frames)
+                _dispatch_arp_frames_probe(iface, frames, iface_ip=iface_ip, iface_mac=my_mac)
             except Exception:
                 pass
         time.sleep(0.35)
+
+
+def _restore_all_remote_lan_quarantines():
+    """Restore all actively L2-quarantined LAN targets when the probe exits."""
+    with _lan_q_lock:
+        if not _lan_q_targets:
+            return
+        targets = list(_lan_q_targets.items())
+        _lan_q_targets.clear()
+    for r_ip, r_info in targets:
+        try:
+            r_mac = r_info.get("mac")
+            gw_ip = r_info.get("gw_ip")
+            gw_mac = r_info.get("gw_mac")
+            iface = r_info.get("iface")
+            iface_ip = r_info.get("iface_ip")
+            my_mac = r_info.get("iface_mac")
+            _probe_iptables_quarantine("remove", r_ip, r_mac)
+            if iface and r_mac and gw_ip and gw_mac:
+                restore_frames = [
+                    _build_arp_frame_probe(gw_mac, r_mac, 2, gw_mac, gw_ip, r_mac, r_ip),
+                    _build_arp_frame_probe(r_mac, gw_mac, 2, r_mac, r_ip, gw_mac, gw_ip),
+                    _build_arp_frame_probe(gw_mac, "FF:FF:FF:FF:FF:FF", 2, gw_mac, gw_ip, "00:00:00:00:00:00", gw_ip),
+                ]
+                for _ in range(3):
+                    _dispatch_arp_frames_probe(iface, restore_frames, iface_ip=iface_ip, iface_mac=my_mac)
+        except Exception:
+            pass
+
+
+atexit.register(_restore_all_remote_lan_quarantines)
 
 
 def _sync_remote_lan_quarantine(res_body, net_info):
@@ -1385,43 +1491,67 @@ def _sync_remote_lan_quarantine(res_body, net_info):
     local_macs = {_normalize_mac(i.get("mac")) for i in net_info.get("interfaces", []) if i.get("mac")}
     gw_ip = (net_info.get("default_gateway") or "").strip()
 
-    # Filter to OTHER private LAN devices (exclude this machine and default gateway)
+    primary_if = next((i for i in net_info.get("interfaces", []) if i.get("is_default") and not i.get("is_virtual")), None)
+    if not primary_if:
+        primary_if = next((i for i in net_info.get("interfaces", []) if not i.get("is_virtual")), None)
+
+    primary_ip = (primary_if.get("ip") or "").strip() if primary_if else ""
+    subnet_prefix = None
+    ref_ip = primary_ip or gw_ip
+    if ref_ip and len(ref_ip.split(".")) == 4:
+        p = ref_ip.split(".")
+        subnet_prefix = f"{p[0]}.{p[1]}.{p[2]}."
+
+    # Filter to OTHER private LAN devices on the SAME local subnet (exclude this machine & gateway)
     other_q = {}
     for d in q_devs:
         ip = (d.get("ip_address") or "").strip()
         mac = _normalize_mac(d.get("mac_address"))
-        if not ip or not is_private_lan_ip(ip) or ip in local_ips or ip == gw_ip or ip.endswith(".1"):
+        if not ip or not is_private_lan_ip(ip) or ip in local_ips or ip == gw_ip or ip.endswith(".1") or ip.endswith(".254"):
+            continue
+        if subnet_prefix and not ip.startswith(subnet_prefix):
             continue
         if mac and mac in local_macs:
             continue
         other_q[ip] = mac
 
-    if platform.system() != "Linux" or (hasattr(os, "geteuid") and os.geteuid() != 0):
-        if other_q and not _lan_q_notice_printed:
-            _lan_q_notice_printed = True
-            if platform.system() != "Linux":
-                print(
-                    f"[i] {len(other_q)} other LAN device(s) are in NETOPS Quarantine. "
-                    "To cut off phones/other devices on this Wi-Fi, run the probe with sudo on Linux or link a router/Sophos/MikroTik gateway."
-                )
-            else:
+    sys_name = platform.system()
+    if sys_name == "Linux":
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            if other_q and not _lan_q_notice_printed:
+                _lan_q_notice_printed = True
                 print(
                     f"[!] {len(other_q)} other LAN device(s) are in NETOPS Quarantine, but probe is not running as root. "
                     "Restart with 'sudo python3 netops_probe.py --watch' to enforce L2 quarantine on phones/devices."
                 )
+            return
+    elif sys_name == "Windows":
+        win_ok, win_reason = _windows_l2_capable()
+        if not win_ok:
+            if other_q and not _lan_q_notice_printed:
+                _lan_q_notice_printed = True
+                print(
+                    f"[i] {len(other_q)} other LAN device(s) are in NETOPS Quarantine, but Windows L2 enforcement is unavailable: {win_reason}. "
+                    "Install Npcap (https://npcap.com/ with WinPcap API-compatible mode) + 'pip install scapy' and run as Administrator."
+                )
+            return
+    else:
+        if other_q and not _lan_q_notice_printed:
+            _lan_q_notice_printed = True
+            print(
+                f"[i] {len(other_q)} other LAN device(s) are in NETOPS Quarantine. "
+                "To cut off phones/other devices on this Wi-Fi, run the probe as root on Linux, Administrator+Npcap on Windows, or link a router/gateway."
+            )
         return
 
     arp_table = get_arp_table()
     gw_mac = _normalize_mac(arp_table.get(gw_ip)) if gw_ip else None
-    primary_if = next((i for i in net_info.get("interfaces", []) if i.get("is_default") and not i.get("is_virtual")), None)
-    if not primary_if:
-        primary_if = next((i for i in net_info.get("interfaces", []) if not i.get("is_virtual")), None)
     if not primary_if or not gw_ip or not gw_mac:
         return
 
     iface = primary_if.get("interface")
     my_mac = _normalize_mac(primary_if.get("mac"))
-    if not my_mac and iface:
+    if not my_mac and iface and sys_name == "Linux":
         try:
             with open(f"/sys/class/net/{iface}/address", "r", encoding="utf-8") as fh:
                 my_mac = _normalize_mac(fh.read().strip())
@@ -1446,7 +1576,7 @@ def _sync_remote_lan_quarantine(res_body, net_info):
                 _build_arp_frame_probe(gw_mac, "FF:FF:FF:FF:FF:FF", 2, gw_mac, gw_ip, "00:00:00:00:00:00", gw_ip),
             ]
             for _ in range(3):
-                _send_arp_frames_probe(iface, restore_frames)
+                _dispatch_arp_frames_probe(iface, restore_frames, iface_ip=primary_ip, iface_mac=my_mac)
         print(f"[🔓 LAN RESTORE] Restored internet access for {r_ip} ({r_mac or 'unknown MAC'}) on {iface}.")
 
     # 2. Enroll newly quarantined LAN devices
@@ -1460,6 +1590,7 @@ def _sync_remote_lan_quarantine(res_body, net_info):
                 _lan_q_targets[q_ip] = {
                     "mac": eff_mac,
                     "iface": iface,
+                    "iface_ip": primary_ip,
                     "gw_ip": gw_ip,
                     "gw_mac": gw_mac,
                     "iface_mac": my_mac,
@@ -1477,8 +1608,8 @@ def _sync_remote_lan_quarantine(res_body, net_info):
             _build_arp_frame_probe(my_mac, gw_mac, 2, my_mac, q_ip, gw_mac, gw_ip),
         ]
         for _ in range(3):
-            _send_arp_frames_probe(iface, burst_frames)
-        print(f"[🔒 LAN QUARANTINE] Enforcing L2 quarantine on {q_ip} ({q_mac}) via {iface}.")
+            _dispatch_arp_frames_probe(iface, burst_frames, iface_ip=primary_ip, iface_mac=my_mac)
+        print(f"[🔒 LAN QUARANTINE] Enforcing L2 quarantine on {q_ip} ({q_mac}) via {iface} ({sys_name}).")
 
 
 _handled_reboot_job_ids = set()
