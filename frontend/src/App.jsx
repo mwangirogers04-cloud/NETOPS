@@ -12862,23 +12862,33 @@ const Dashboard = () => {
                       </td>
 
                       <td>
-                        <span
-                          className={`status-badge ${isOnline && !isDeviceInQuarantine(device) ? "allowed" : "blocked"}`}
-                          style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}
-                        >
-                          <span className={`status-dot ${isOnline ? "online" : "offline"}`} />
-                          {isOnline
-                            ? (isDeviceInQuarantine(device) ? "ONLINE (Quarantined)" : "ONLINE")
-                            : device.enforcement_status === "isolated"
-                            ? "ISOLATED"
-                            : device.approval_status === "rejected"
-                            ? "BLOCKED"
-                            : device.approval_status === "pending"
-                            ? "NEW (Pending Approval)"
-                            : !device.internet_access_authorized || device.enforcement_status === "quarantined"
-                            ? "BLOCKED (Quarantined)"
-                            : "OFFLINE"}
-                        </span>
+                        {(() => {
+                          const quarantined = isDeviceInQuarantine(device);
+                          const isolated = device.enforcement_status === "isolated";
+                          const showOnline = isOnline && !quarantined && !isolated;
+                          return (
+                            <span
+                              className={`status-badge ${showOnline ? "allowed" : "blocked"}`}
+                              style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}
+                            >
+                              {showOnline && <span className="status-dot online" />}
+                              {!showOnline && !quarantined && !isolated && (
+                                <span className="status-dot offline" />
+                              )}
+                              {isolated
+                                ? "ISOLATED"
+                                : quarantined
+                                ? "QUARANTINED"
+                                : showOnline
+                                ? "ONLINE"
+                                : device.approval_status === "rejected"
+                                ? "BLOCKED"
+                                : device.approval_status === "pending"
+                                ? "NEW (Pending Approval)"
+                                : "OFFLINE"}
+                            </span>
+                          );
+                        })()}
                       </td>
 
                       <td>
