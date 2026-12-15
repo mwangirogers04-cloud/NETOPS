@@ -266,6 +266,7 @@ export const isTypeAndVlanMatching = (device) => {
  */
 export const isDeviceActuallyOnline = (device) => {
   if (!device) return false;
+  if (isDeviceInQuarantine(device)) return false;
   const s = String(device.status || "").trim().toLowerCase();
   if (s === "offline" || s === "disconnected") return false;
   return Boolean(s === "online" || device.is_online === true);
