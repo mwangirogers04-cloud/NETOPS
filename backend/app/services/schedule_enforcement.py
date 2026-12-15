@@ -7,9 +7,7 @@ from ..database import SessionLocal
 from ..models.device import Device
 from .firewall.manager import get_active_firewall_driver
 from .l2_quarantine import (
-    quarantine_device_l2,
-    clear_all_l2_quarantines,
-    is_target_quarantined,
+    reconcile_l2_quarantine_targets,
     _is_cloud_host,
 )
 from .network_enforcement import enforce_device_access
@@ -84,16 +82,8 @@ def _run_schedule_enforcement_sync() -> list[tuple[str, str, str | None]]:
 
 
 def _sync_l2_targets_sync(quarantined_targets: list[tuple[str, str, str | None]]) -> None:
-    """Ensure quarantined targets are enrolled in the background L2 worker without blocking the event loop."""
-    if not quarantined_targets:
-        clear_all_l2_quarantines()
-        return
-    for ip_addr, mac_addr, clean_iface in quarantined_targets:
-        if not is_target_quarantined(ip_addr, mac_addr):
-            try:
-                quarantine_device_l2(ip_addr, mac_addr, burst=2, interface=clean_iface)
-            except Exception:
-                pass
+    """Reconcile live L2/iptables quarantine state with DB truth without blocking the event loop."""
+    reconcile_l2_quarantine_targets(quarantined_targets)
 
 
 async def schedule_enforcement_loop():

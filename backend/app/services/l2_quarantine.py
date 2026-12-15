@@ -138,6 +138,7 @@ PROTECTED_IPS = STATIC_PROTECTED_IPS
 
 IPTABLES_CHAIN = "NETOPS_L2_QUARANTINE"
 _iptables_initialized = False
+_iptables_lock = threading.Lock()
 _currently_blocked_ips: set[str] = set()
 _currently_blocked_macs: set[str] = set()
 
@@ -528,82 +529,47 @@ def ensure_iptables_quarantine_chain() -> None:
 def add_iptables_quarantine_ip(ip_address: str, mac_address: str | None = None) -> None:
     if _is_test_env() or not ip_address or is_protected(ip_address, mac_address):
         return
-    ensure_iptables_quarantine_chain()
-    if ip_address not in _currently_blocked_ips:
-        # 1. Immediate TCP RST rejection for instant TCP connection drop
-        if not _run_iptables(["-C", IPTABLES_CHAIN, "-s", ip_address, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
-            _run_iptables(["-I", IPTABLES_CHAIN, "1", "-s", ip_address, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
-        # 2. Immediate ICMP host-prohibited rejection for UDP (DNS 53, QUIC 443) and ICMP
-        if not _run_iptables(["-C", IPTABLES_CHAIN, "-s", ip_address, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"]):
-            _run_iptables(["-I", IPTABLES_CHAIN, "2", "-s", ip_address, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"])
-        # 3. Fallback drop for outbound & inbound
-        if not _run_iptables(["-C", IPTABLES_CHAIN, "-s", ip_address, "-j", "DROP"]):
-            _run_iptables(["-I", IPTABLES_CHAIN, "3", "-s", ip_address, "-j", "DROP"])
-        if not _run_iptables(["-C", IPTABLES_CHAIN, "-d", ip_address, "-j", "DROP"]):
-            _run_iptables(["-I", IPTABLES_CHAIN, "4", "-d", ip_address, "-j", "DROP"])
-        _currently_blocked_ips.add(ip_address)
+    with _iptables_lock:
+        ensure_iptables_quarantine_chain()
+        if ip_address not in _currently_blocked_ips:
+            # 1. Immediate TCP RST rejection for instant TCP connection drop
+            if not _run_iptables(["-C", IPTABLES_CHAIN, "-s", ip_address, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+                _run_iptables(["-I", IPTABLES_CHAIN, "1", "-s", ip_address, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+            # 2. Immediate ICMP host-prohibited rejection for UDP (DNS 53, QUIC 443) and ICMP
+            if not _run_iptables(["-C", IPTABLES_CHAIN, "-s", ip_address, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"]):
+                _run_iptables(["-I", IPTABLES_CHAIN, "2", "-s", ip_address, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"])
+            # 3. Fallback drop for outbound & inbound
+            if not _run_iptables(["-C", IPTABLES_CHAIN, "-s", ip_address, "-j", "DROP"]):
+                _run_iptables(["-I", IPTABLES_CHAIN, "3", "-s", ip_address, "-j", "DROP"])
+            if not _run_iptables(["-C", IPTABLES_CHAIN, "-d", ip_address, "-j", "DROP"]):
+                _run_iptables(["-I", IPTABLES_CHAIN, "4", "-d", ip_address, "-j", "DROP"])
+            _currently_blocked_ips.add(ip_address)
 
-    if mac_address and not is_protected(None, mac_address):
-        clean_mac = mac_address.strip().upper()
-        if clean_mac not in _currently_blocked_macs:
-            if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
-                _run_iptables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
-            if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"]):
-                _run_iptables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"])
-            if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
-                _run_iptables(["-I", IPTABLES_CHAIN, "3", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
-            # Also block IPv6 traffic by hardware MAC so dual-stack phones cannot bypass quarantine over IPv6
-            if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
-                _run_ip6tables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
-            if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
-                _run_ip6tables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
-            _currently_blocked_macs.add(clean_mac)
+        if mac_address and not is_protected(None, mac_address):
+            clean_mac = mac_address.strip().upper()
+            if clean_mac not in _currently_blocked_macs:
+                if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+                    _run_iptables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+                if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"]):
+                    _run_iptables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"])
+                if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
+                    _run_iptables(["-I", IPTABLES_CHAIN, "3", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
+                # Also block IPv6 traffic by hardware MAC so dual-stack phones cannot bypass quarantine over IPv6
+                if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+                    _run_ip6tables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+                if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
+                    _run_ip6tables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
+                _currently_blocked_macs.add(clean_mac)
 
 
 def remove_iptables_quarantine_ip(ip_address: str, mac_address: str | None = None) -> None:
     if _is_test_env() or not ip_address:
         return
-    ensure_iptables_quarantine_chain()
-    clean_mac = mac_address.strip().upper() if mac_address else None
+    with _iptables_lock:
+        ensure_iptables_quarantine_chain()
+        clean_mac = mac_address.strip().upper() if mac_address else None
 
-    for prefix in (["sudo", "-n", "/usr/sbin/iptables"], ["/usr/sbin/iptables"]):
-        try:
-            res = subprocess.run(
-                prefix + ["-L", IPTABLES_CHAIN, "-n", "--line-numbers"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=2,
-            )
-            if res.returncode == 0:
-                matching_lines = []
-                for line in res.stdout.splitlines():
-                    tokens = line.split()
-                    if tokens and tokens[0].isdigit():
-                        line_num = int(tokens[0])
-                        # Rule line format: <num> <target> <prot> <opt> <source> <destination> ...
-                        if (
-                            ip_address in tokens
-                            or (len(tokens) > 3 and tokens[3].startswith(ip_address))
-                            or (len(tokens) > 4 and tokens[4].startswith(ip_address))
-                            or (clean_mac and clean_mac in line.upper())
-                        ):
-                            matching_lines.append(line_num)
-
-                # Delete matching rules in descending order so line numbers remain valid
-                for num in reversed(matching_lines):
-                    subprocess.run(
-                        prefix + ["-D", IPTABLES_CHAIN, str(num)],
-                        capture_output=True,
-                        check=False,
-                        timeout=2,
-                    )
-                break
-        except Exception:
-            continue
-
-    if clean_mac:
-        for prefix in (["sudo", "-n", "/usr/sbin/ip6tables"], ["/usr/sbin/ip6tables"]):
+        for prefix in (["sudo", "-n", "/usr/sbin/iptables"], ["/usr/sbin/iptables"]):
             try:
                 res = subprocess.run(
                     prefix + ["-L", IPTABLES_CHAIN, "-n", "--line-numbers"],
@@ -613,12 +579,22 @@ def remove_iptables_quarantine_ip(ip_address: str, mac_address: str | None = Non
                     timeout=2,
                 )
                 if res.returncode == 0:
-                    matching_v6 = [
-                        int(line.split()[0])
-                        for line in res.stdout.splitlines()
-                        if line.split() and line.split()[0].isdigit() and clean_mac in line.upper()
-                    ]
-                    for num in reversed(matching_v6):
+                    matching_lines = []
+                    for line in res.stdout.splitlines():
+                        tokens = line.split()
+                        if tokens and tokens[0].isdigit():
+                            line_num = int(tokens[0])
+                            # Rule line format: <num> <target> <prot> <opt> <source> <destination> ...
+                            if (
+                                ip_address in tokens
+                                or (len(tokens) > 3 and tokens[3].startswith(ip_address))
+                                or (len(tokens) > 4 and tokens[4].startswith(ip_address))
+                                or (clean_mac and clean_mac in line.upper())
+                            ):
+                                matching_lines.append(line_num)
+
+                    # Delete matching rules in descending order so line numbers remain valid
+                    for num in reversed(matching_lines):
                         subprocess.run(
                             prefix + ["-D", IPTABLES_CHAIN, str(num)],
                             capture_output=True,
@@ -629,9 +605,36 @@ def remove_iptables_quarantine_ip(ip_address: str, mac_address: str | None = Non
             except Exception:
                 continue
 
-    _currently_blocked_ips.discard(ip_address)
-    if clean_mac:
-        _currently_blocked_macs.discard(clean_mac)
+        if clean_mac:
+            for prefix in (["sudo", "-n", "/usr/sbin/ip6tables"], ["/usr/sbin/ip6tables"]):
+                try:
+                    res = subprocess.run(
+                        prefix + ["-L", IPTABLES_CHAIN, "-n", "--line-numbers"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=2,
+                    )
+                    if res.returncode == 0:
+                        matching_v6 = [
+                            int(line.split()[0])
+                            for line in res.stdout.splitlines()
+                            if line.split() and line.split()[0].isdigit() and clean_mac in line.upper()
+                        ]
+                        for num in reversed(matching_v6):
+                            subprocess.run(
+                                prefix + ["-D", IPTABLES_CHAIN, str(num)],
+                                capture_output=True,
+                                check=False,
+                                timeout=2,
+                            )
+                        break
+                except Exception:
+                    continue
+
+        _currently_blocked_ips.discard(ip_address)
+        if clean_mac:
+            _currently_blocked_macs.discard(clean_mac)
 
 
 def _send_arp_frames(iface: str, frames: list[bytes]) -> None:
@@ -1035,10 +1038,58 @@ def clear_all_l2_quarantines() -> None:
             restore_device_l2(ip, info["mac"], interface=info.get("interface"))
         except Exception:
             pass
-    _run_iptables(["-F", IPTABLES_CHAIN])
-    _run_ip6tables(["-F", IPTABLES_CHAIN])
-    _currently_blocked_ips.clear()
-    _currently_blocked_macs.clear()
+    with _iptables_lock:
+        _run_iptables(["-F", IPTABLES_CHAIN])
+        _run_ip6tables(["-F", IPTABLES_CHAIN])
+        _currently_blocked_ips.clear()
+        _currently_blocked_macs.clear()
+
+
+def reconcile_l2_quarantine_targets(
+    expected_targets: list[tuple[str, str, str | None]],
+) -> None:
+    """
+    Reconcile live L2 ARP + iptables quarantine state with the database truth:
+    1. Immediately restore any previously quarantined IP/MAC no longer in expected_targets
+       (fixes allow-vs-schedule race conditions where an approved/allowed device stayed blocked).
+    2. Enroll any expected target not yet active in the background L2 worker.
+    """
+    if _is_test_env() or _is_cloud_host():
+        return
+    if not expected_targets:
+        clear_all_l2_quarantines()
+        return
+
+    expected_ips = {ip.strip() for ip, _, _ in expected_targets if ip}
+    with _quarantine_lock:
+        stale_active = [
+            (ip, info.get("mac"), info.get("interface"))
+            for ip, info in list(_active_quarantine_targets.items())
+            if ip not in expected_ips
+        ]
+    for stale_ip, stale_mac, stale_iface in stale_active:
+        try:
+            if stale_mac:
+                restore_device_l2(stale_ip, stale_mac, burst=3, interface=stale_iface)
+            else:
+                remove_iptables_quarantine_ip(stale_ip, None)
+        except Exception:
+            pass
+
+    # Also strip any orphaned IP rules left in _currently_blocked_ips
+    for orphan_ip in list(_currently_blocked_ips):
+        if orphan_ip not in expected_ips:
+            try:
+                remove_iptables_quarantine_ip(orphan_ip, None)
+            except Exception:
+                pass
+
+    for ip_addr, mac_addr, clean_iface in expected_targets:
+        if not is_target_quarantined(ip_addr, mac_addr):
+            try:
+                quarantine_device_l2(ip_addr, mac_addr, burst=2, interface=clean_iface)
+            except Exception:
+                pass
 
 
 def sync_quarantined_targets_from_db(db=None) -> int:
