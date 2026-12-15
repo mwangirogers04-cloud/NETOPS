@@ -267,6 +267,7 @@ def attach_update_information(devices: list[Device], db: Session):
             vendor=device.vendor,
             mac_address=device.mac_address,
             fallback_id=device.id,
+            default_when_empty=bool(device.vendor or device.device_type),
         )
         if reconciled_h:
             device.hostname = reconciled_h
