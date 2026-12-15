@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models.user import User
-from ..services.auth_service import require_developer
+from ..services.auth_service import require_developer, require_super_admin
 from ..services.user_monitoring_service import (
     get_user_monitoring_summary,
     get_live_active_sessions,
@@ -11,6 +11,8 @@ from ..services.user_monitoring_service import (
     get_sessions_history,
     terminate_session,
     terminate_all_user_sessions,
+    delete_session_record,
+    delete_session_records,
 )
 
 router = APIRouter(prefix="/user-monitoring", tags=["User Monitoring & Live Activity"])
@@ -102,3 +104,40 @@ def terminate_all_sessions_for_user_endpoint(
     """
     count = terminate_all_user_sessions(db, user_id)
     return {"status": "ok", "message": f"Terminated {count} active session(s) for user ID {user_id}."}
+
+
+@router.delete("/sessions/{session_id}")
+def delete_user_session_endpoint(
+    session_id: int,
+    current_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    """
+    Permanently delete a single session entry from the Access Sessions Audit Trail.
+    Strictly restricted to Super Admins / Developers (blocked for standard users and admins).
+    """
+    deleted = delete_session_record(db, session_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Session record not found.",
+        )
+    return {"status": "ok", "message": f"Session #{session_id} deleted from audit trail."}
+
+
+@router.delete("/sessions")
+def clear_user_sessions_endpoint(
+    ended_only: bool = Query(True, description="If true, delete only ended sessions and preserve active sessions"),
+    current_user: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    """
+    Bulk-delete session records from the Access Sessions Audit Trail.
+    Strictly restricted to Super Admins / Developers (blocked for standard users and admins).
+    """
+    count = delete_session_records(db, ended_only=ended_only)
+    return {
+        "status": "ok",
+        "deleted_count": count,
+        "message": f"Deleted {count} {'ended ' if ended_only else ''}session record(s) from audit trail.",
+    }

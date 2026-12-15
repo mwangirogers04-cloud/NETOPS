@@ -213,3 +213,77 @@ def test_heartbeat_updates_current_page_and_ip(client, db_session):
     db_session.refresh(session)
     assert session.current_page == "lan-scanner"
     assert session.ip_address == "41.89.20.15"
+
+
+def test_delete_audit_sessions_super_admin_only(client, db_session):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    super_admin = User(
+        username="sa_audit",
+        email="sa@example.com",
+        hashed_password=hash_password("SuperPass123!"),
+        role="super_admin",
+        is_verified=True,
+        is_active=True,
+    )
+    regular_admin = User(
+        username="admin_audit",
+        email="admin@example.com",
+        hashed_password=hash_password("AdminPass123!"),
+        role="admin",
+        is_verified=True,
+        is_active=True,
+    )
+    std_user = User(
+        username="std_audit",
+        email="std@example.com",
+        hashed_password=hash_password("UserPass123!"),
+        role="user",
+        is_verified=True,
+        is_active=True,
+    )
+    db_session.add_all([super_admin, regular_admin, std_user])
+    db_session.commit()
+    for u in (super_admin, regular_admin, std_user):
+        db_session.refresh(u)
+
+    s_ended_1 = UserSession(
+        user_id=std_user.id, username=std_user.username, role=std_user.role,
+        ip_address="192.168.0.50", user_agent="Chrome", current_page="dashboard",
+        login_at=now, logout_at=now, last_activity_at=now, duration_seconds=120, is_active=False,
+    )
+    s_ended_2 = UserSession(
+        user_id=regular_admin.id, username=regular_admin.username, role=regular_admin.role,
+        ip_address="192.168.0.51", user_agent="Firefox", current_page="devices",
+        login_at=now, logout_at=now, last_activity_at=now, duration_seconds=60, is_active=False,
+    )
+    s_active = UserSession(
+        user_id=super_admin.id, username=super_admin.username, role=super_admin.role,
+        ip_address="192.168.0.52", user_agent="Edge", current_page="user-monitoring",
+        login_at=now, last_activity_at=now, duration_seconds=10, is_active=True,
+    )
+    db_session.add_all([s_ended_1, s_ended_2, s_active])
+    db_session.commit()
+    for s in (s_ended_1, s_ended_2, s_active):
+        db_session.refresh(s)
+
+    sa_hdr = {"Authorization": f"Bearer {create_access_token({'sub': super_admin.username, 'role': 'super_admin'})}"}
+    adm_hdr = {"Authorization": f"Bearer {create_access_token({'sub': regular_admin.username, 'role': 'admin'})}"}
+    usr_hdr = {"Authorization": f"Bearer {create_access_token({'sub': std_user.username, 'role': 'user'})}"}
+
+    # Standard user and regular admin MUST be blocked (403) from deleting single or bulk sessions
+    assert client.delete(f"/user-monitoring/sessions/{s_ended_1.id}", headers=usr_hdr).status_code == 403
+    assert client.delete(f"/user-monitoring/sessions/{s_ended_1.id}", headers=adm_hdr).status_code == 403
+    assert client.delete("/user-monitoring/sessions?ended_only=true", headers=usr_hdr).status_code == 403
+    assert client.delete("/user-monitoring/sessions?ended_only=true", headers=adm_hdr).status_code == 403
+
+    # Super Admin can delete a single session
+    res_single = client.delete(f"/user-monitoring/sessions/{s_ended_1.id}", headers=sa_hdr)
+    assert res_single.status_code == 200
+    assert db_session.get(UserSession, s_ended_1.id) is None
+
+    # Super Admin can clear remaining ended sessions while keeping active session intact
+    res_bulk = client.delete("/user-monitoring/sessions?ended_only=true", headers=sa_hdr)
+    assert res_bulk.status_code == 200
+    assert res_bulk.json()["deleted_count"] == 1
+    assert db_session.get(UserSession, s_ended_2.id) is None
+    assert db_session.get(UserSession, s_active.id) is not None

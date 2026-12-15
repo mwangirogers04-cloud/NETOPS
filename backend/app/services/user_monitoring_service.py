@@ -547,3 +547,32 @@ def terminate_all_user_sessions(db: Session, user_id: int) -> int:
 
     db.commit()
     return len(active_sessions)
+
+
+def delete_session_record(db: Session, session_id: int) -> bool:
+    """
+    Permanently delete a single recorded session from the Access Sessions Audit Trail.
+    Super Admin / Developer only.
+    """
+    session = db.scalar(select(UserSession).where(UserSession.id == session_id))
+    if not session:
+        return False
+    db.delete(session)
+    db.commit()
+    return True
+
+
+def delete_session_records(db: Session, ended_only: bool = True) -> int:
+    """
+    Permanently delete recorded sessions from the Access Sessions Audit Trail.
+    When ended_only=True, preserves currently active sessions.
+    """
+    q = select(UserSession)
+    if ended_only:
+        q = q.where(UserSession.is_active.is_(False))
+    rows = db.scalars(q).all()
+    count = len(rows)
+    for row in rows:
+        db.delete(row)
+    db.commit()
+    return count

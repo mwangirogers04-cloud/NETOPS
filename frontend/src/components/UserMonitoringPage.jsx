@@ -16,9 +16,14 @@ import {
   Moon,
   FileText,
   Radio,
+  Trash2,
 } from "lucide-react";
 
 export default function UserMonitoringPage({ API_URL, currentUser, getAuthHeaders, setActivePage }) {
+  const isSuperAdmin =
+    (currentUser?.role || "").toLowerCase() === "super_admin" ||
+    (currentUser?.role || "").toLowerCase() === "developer" ||
+    (currentUser?.username || "").toLowerCase() === "developer";
   const [activeTab, setActiveTab] = useState("live"); // "live", "users", "history"
   const [summary, setSummary] = useState(null);
   const [liveSessions, setLiveSessions] = useState([]);
@@ -172,6 +177,53 @@ export default function UserMonitoringPage({ API_URL, currentUser, getAuthHeader
       }
     } catch (e) {
       setErrorNotice("Network error terminating session.");
+    }
+  };
+
+  const handleDeleteSessionRecord = async (sessionId, username) => {
+    if (!isSuperAdmin) return;
+    if (!window.confirm(`Permanently delete session #${sessionId} for '${username}' from the Access Sessions Audit Trail?`)) {
+      return;
+    }
+    try {
+      const res = await fetch(`${API_URL}/user-monitoring/sessions/${sessionId}`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        setActionSuccessNotice(`Session #${sessionId} (${username}) deleted from audit trail.`);
+        setTimeout(() => setActionSuccessNotice(""), 4000);
+        loadAllData(true);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorNotice(err.detail || "Failed to delete session record.");
+      }
+    } catch (e) {
+      setErrorNotice("Network error deleting session record.");
+    }
+  };
+
+  const handleClearEndedSessions = async () => {
+    if (!isSuperAdmin) return;
+    if (!window.confirm("Permanently delete all ended session records from the Access Sessions Audit Trail? Active sessions will be preserved.")) {
+      return;
+    }
+    try {
+      const res = await fetch(`${API_URL}/user-monitoring/sessions?ended_only=true`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setActionSuccessNotice(data.message || "Ended session records cleared.");
+        setTimeout(() => setActionSuccessNotice(""), 4000);
+        loadAllData(true);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        setErrorNotice(err.detail || "Failed to clear ended sessions.");
+      }
+    } catch (e) {
+      setErrorNotice("Network error clearing ended sessions.");
     }
   };
 
@@ -1138,6 +1190,29 @@ export default function UserMonitoringPage({ API_URL, currentUser, getAuthHeader
                 <option value="active">Active Sessions</option>
                 <option value="ended">Logged Out / Ended</option>
               </select>
+
+              {isSuperAdmin && sessionsHistory.total > 0 && (
+                <button
+                  type="button"
+                  onClick={handleClearEndedSessions}
+                  title="Delete all ended session records from the audit trail (Super Admin only)"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "5px",
+                    padding: "6px 10px",
+                    borderRadius: "6px",
+                    border: "1px solid #fecaca",
+                    background: "#fef2f2",
+                    color: "#b91c1c",
+                    fontSize: "12px",
+                    fontWeight: "700",
+                    cursor: "pointer",
+                  }}
+                >
+                  <Trash2 size={13} /> Clear Ended
+                </button>
+              )}
             </div>
           </div>
 
@@ -1270,26 +1345,52 @@ export default function UserMonitoringPage({ API_URL, currentUser, getAuthHeader
 
                       {/* Action */}
                       <td style={{ padding: "12px 16px", textAlign: "right" }}>
-                        {s.is_active ? (
-                          <button
-                            type="button"
-                            onClick={() => handleTerminateSession(s.session_id, s.username)}
-                            style={{
-                              background: "#fee2e2",
-                              border: "1px solid #fecaca",
-                              color: "#b91c1c",
-                              padding: "3px 8px",
-                              borderRadius: "6px",
-                              fontSize: "11px",
-                              fontWeight: "700",
-                              cursor: "pointer",
-                            }}
-                          >
-                            Terminate
-                          </button>
-                        ) : (
-                          <span style={{ color: "#cbd5e1", fontSize: "12px" }}>Closed</span>
-                        )}
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: "6px", justifyContent: "flex-end" }}>
+                          {s.is_active ? (
+                            <button
+                              type="button"
+                              onClick={() => handleTerminateSession(s.session_id, s.username)}
+                              style={{
+                                background: "#fee2e2",
+                                border: "1px solid #fecaca",
+                                color: "#b91c1c",
+                                padding: "3px 8px",
+                                borderRadius: "6px",
+                                fontSize: "11px",
+                                fontWeight: "700",
+                                cursor: "pointer",
+                              }}
+                            >
+                              Terminate
+                            </button>
+                          ) : (
+                            !isSuperAdmin && (
+                              <span style={{ color: "#cbd5e1", fontSize: "12px" }}>Closed</span>
+                            )
+                          )}
+                          {isSuperAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSessionRecord(s.session_id, s.username)}
+                              title={`Permanently delete session #${s.session_id} (Super Admin only)`}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "4px",
+                                background: "#fff1f2",
+                                border: "1px solid #fda4af",
+                                color: "#be123c",
+                                padding: "3px 8px",
+                                borderRadius: "6px",
+                                fontSize: "11px",
+                                fontWeight: "700",
+                                cursor: "pointer",
+                              }}
+                            >
+                              <Trash2 size={11} /> Delete
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
