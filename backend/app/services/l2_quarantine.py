@@ -422,20 +422,78 @@ def _run_iptables(args: list[str]) -> bool:
     return False
 
 
+def _run_ip6tables(args: list[str]) -> bool:
+    for prefix in (["/usr/sbin/ip6tables"], ["sudo", "-n", "/usr/sbin/ip6tables"]):
+        try:
+            res = subprocess.run(
+                prefix + args,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=2,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _select_gateways_for_target(
+    gateways: list[dict],
+    target_ip: str,
+    req_iface: str | None = None,
+) -> list[dict]:
+    """
+    Pick active gateway(s) for L2 quarantine without silently skipping devices
+    whose stored interface name (e.g. 'Wi-Fi', 'eth0', stale NIC) doesn't match
+    the currently active Linux carrier interface.
+    """
+    if not gateways:
+        return []
+    active_gws = [g for g in gateways if _is_carrier_up(g["interface"])]
+    if not active_gws:
+        active_gws = list(gateways)
+
+    if req_iface and req_iface != "all":
+        exact = [g for g in active_gws if g["interface"] == req_iface]
+        if exact:
+            return exact
+
+    # Fallback: prefer active gateways on the same /24 subnet as target_ip
+    parts = target_ip.strip().split(".")
+    if len(parts) == 4:
+        prefix = f"{parts[0]}.{parts[1]}.{parts[2]}."
+        same_subnet = [
+            g for g in active_gws
+            if str(g.get("iface_ip") or "").startswith(prefix)
+            or str(g.get("gw_ip") or "").startswith(prefix)
+        ]
+        if same_subnet:
+            return same_subnet
+
+    return active_gws
+
+
 def ensure_iptables_quarantine_chain() -> None:
     global _iptables_initialized, _currently_blocked_ips
     if _is_test_env() or _iptables_initialized:
         return
 
     try:
-        # Ensure chain exists
+        # Ensure IPv4 chain exists and is hooked at top of FORWARD & INPUT
         _run_iptables(["-N", IPTABLES_CHAIN])
-        # Ensure jump from FORWARD to IPTABLES_CHAIN is at top
         if not _run_iptables(["-C", "FORWARD", "-j", IPTABLES_CHAIN]):
             _run_iptables(["-I", "FORWARD", "1", "-j", IPTABLES_CHAIN])
-        # Ensure jump from INPUT to IPTABLES_CHAIN is at top
         if not _run_iptables(["-C", "INPUT", "-j", IPTABLES_CHAIN]):
             _run_iptables(["-I", "INPUT", "1", "-j", IPTABLES_CHAIN])
+
+        # Also ensure IPv6 chain exists for MAC-based phone quarantine (blocks IPv6 bypass)
+        _run_ip6tables(["-N", IPTABLES_CHAIN])
+        if not _run_ip6tables(["-C", "FORWARD", "-j", IPTABLES_CHAIN]):
+            _run_ip6tables(["-I", "FORWARD", "1", "-j", IPTABLES_CHAIN])
+        if not _run_ip6tables(["-C", "INPUT", "-j", IPTABLES_CHAIN]):
+            _run_ip6tables(["-I", "INPUT", "1", "-j", IPTABLES_CHAIN])
 
         # Discover existing rules
         for prefix in (["/usr/sbin/iptables"], ["sudo", "-n", "/usr/sbin/iptables"]):
@@ -491,6 +549,11 @@ def add_iptables_quarantine_ip(ip_address: str, mac_address: str | None = None) 
             _run_iptables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "REJECT", "--reject-with", "icmp-host-prohibited"])
         if not _run_iptables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
             _run_iptables(["-I", IPTABLES_CHAIN, "3", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
+        # Also block IPv6 traffic by hardware MAC so dual-stack phones cannot bypass quarantine over IPv6
+        if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+            _run_ip6tables(["-I", IPTABLES_CHAIN, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+        if not _run_ip6tables(["-C", IPTABLES_CHAIN, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
+            _run_ip6tables(["-I", IPTABLES_CHAIN, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
 
 
 def remove_iptables_quarantine_ip(ip_address: str, mac_address: str | None = None) -> None:
@@ -534,6 +597,33 @@ def remove_iptables_quarantine_ip(ip_address: str, mac_address: str | None = Non
                 break
         except Exception:
             continue
+
+    if clean_mac:
+        for prefix in (["sudo", "-n", "/usr/sbin/ip6tables"], ["/usr/sbin/ip6tables"]):
+            try:
+                res = subprocess.run(
+                    prefix + ["-L", IPTABLES_CHAIN, "-n", "--line-numbers"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=2,
+                )
+                if res.returncode == 0:
+                    matching_v6 = [
+                        int(line.split()[0])
+                        for line in res.stdout.splitlines()
+                        if line.split() and line.split()[0].isdigit() and clean_mac in line.upper()
+                    ]
+                    for num in reversed(matching_v6):
+                        subprocess.run(
+                            prefix + ["-D", IPTABLES_CHAIN, str(num)],
+                            capture_output=True,
+                            check=False,
+                            timeout=2,
+                        )
+                    break
+            except Exception:
+                continue
 
     _currently_blocked_ips.discard(ip_address)
 
@@ -701,12 +791,8 @@ def _continuous_quarantine_worker() -> None:
 
                 req_iface = info.get("interface") or _get_target_interface(target_ip)
 
-                for gw in cached_gateways:
+                for gw in _select_gateways_for_target(cached_gateways, target_ip, req_iface):
                     iface = gw["interface"]
-                    if not _is_carrier_up(iface):
-                        continue
-                    if req_iface and req_iface != "all" and iface != req_iface:
-                        continue
                     if target_ip == gw["iface_ip"] or clean_mac == gw["iface_mac"]:
                         continue
 
@@ -799,10 +885,8 @@ def quarantine_device_l2(
 
     # 5. Immediate rapid burst for instantaneous (< 20ms) severance
     gateways = _get_active_gateways()
-    for gw in gateways:
+    for gw in _select_gateways_for_target(gateways, clean_ip, interface):
         iface = gw["interface"]
-        if interface and interface != "all" and iface != interface:
-            continue
         if clean_ip == gw["iface_ip"] or clean_mac == gw["iface_mac"]:
             continue
 

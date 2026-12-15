@@ -336,3 +336,73 @@ def test_active_web_sessions_excludes_stale_and_other_network_devices():
     finally:
         clear_agent_registry()
         app.dependency_overrides.clear()
+
+
+def test_l2_quarantine_select_gateways_falls_back_on_mismatched_interface(monkeypatch):
+    from backend.app.services import l2_quarantine
+
+    gateways = [
+        {"interface": "wlan0", "iface_ip": "192.168.0.100", "iface_mac": "D4:6D:6D:E6:A2:67", "gw_ip": "192.168.0.1", "gw_mac": "50:0F:F5:98:F0:10"},
+        {"interface": "eth0", "iface_ip": "192.168.0.111", "iface_mac": "B4:B6:86:8A:69:02", "gw_ip": "192.168.0.1", "gw_mac": "50:0F:F5:98:F0:10"},
+    ]
+    # Only wlan0 has carrier up, while phone was saved with Windows interface name "Wi-Fi" or "eth0"
+    monkeypatch.setattr(l2_quarantine, "_is_carrier_up", lambda iface: iface == "wlan0")
+
+    selected_win = l2_quarantine._select_gateways_for_target(gateways, "192.168.0.106", req_iface="Wi-Fi")
+    assert [g["interface"] for g in selected_win] == ["wlan0"]
+
+    selected_down = l2_quarantine._select_gateways_for_target(gateways, "192.168.0.106", req_iface="eth0")
+    assert [g["interface"] for g in selected_down] == ["wlan0"]
+
+
+def test_remote_probe_enforces_and_releases_lan_quarantine_for_phones(monkeypatch):
+    monkeypatch.setattr(netops_probe.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(netops_probe.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(
+        netops_probe,
+        "get_arp_table",
+        lambda: {"192.168.50.1": "AA:AA:AA:AA:AA:01", "192.168.50.25": "BB:BB:BB:BB:BB:25"},
+    )
+    fw_calls = []
+    arp_calls = []
+    monkeypatch.setattr(netops_probe, "_probe_iptables_quarantine", lambda action, ip, mac=None: fw_calls.append((action, ip, mac)))
+    monkeypatch.setattr(netops_probe, "_send_arp_frames_probe", lambda iface, frames: arp_calls.append((iface, len(frames))) or True)
+    # Prevent real background thread from looping during test
+    monkeypatch.setattr(netops_probe, "_lan_q_worker_thread", type("T", (), {"is_alive": lambda self: True})())
+    netops_probe._lan_q_targets.clear()
+
+    net_info = {
+        "default_gateway": "192.168.50.1",
+        "interfaces": [
+            {"interface": "wlan0", "ip": "192.168.50.10", "mac": "CC:CC:CC:CC:CC:10", "network": "192.168.50.0/24", "is_default": True, "is_virtual": False}
+        ],
+    }
+
+    # 1. Quarantine a phone (192.168.50.25) while ignoring gateway (.1) and probe's own IP (.10)
+    netops_probe._sync_remote_lan_quarantine(
+        {
+            "quarantined_devices": [
+                {"ip_address": "192.168.50.1", "mac_address": "AA:AA:AA:AA:AA:01"},
+                {"ip_address": "192.168.50.10", "mac_address": "CC:CC:CC:CC:CC:10"},
+                {"ip_address": "192.168.50.25", "mac_address": "BB:BB:BB:BB:BB:25"},
+            ],
+            "allowed_devices": [],
+        },
+        net_info,
+    )
+    assert "192.168.50.25" in netops_probe._lan_q_targets
+    assert "192.168.50.1" not in netops_probe._lan_q_targets
+    assert "192.168.50.10" not in netops_probe._lan_q_targets
+    assert ("add", "192.168.50.25", "BB:BB:BB:BB:BB:25") in fw_calls
+    assert len(arp_calls) >= 1
+
+    # 2. Approve/Allow the phone -> must remove from targets and restore
+    netops_probe._sync_remote_lan_quarantine(
+        {
+            "quarantined_devices": [],
+            "allowed_devices": [{"ip_address": "192.168.50.25", "mac_address": "BB:BB:BB:BB:BB:25"}],
+        },
+        net_info,
+    )
+    assert "192.168.50.25" not in netops_probe._lan_q_targets
+    assert ("remove", "192.168.50.25", "BB:BB:BB:BB:BB:25") in fw_calls

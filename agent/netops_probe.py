@@ -34,6 +34,7 @@ import platform
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -1246,8 +1247,238 @@ def _apply_host_enforcement(server_url, res_body, net_info, token=None, agent_id
                 )
                 _send_firewall_ack(server_url, token, agent_id, net_info, fw_res)
 
+    # Enforce L2 LAN quarantine/restore for OTHER quarantined devices (phones, laptops) on this remote LAN
+    _sync_remote_lan_quarantine(res_body, net_info)
+
     # Always report actively browsed sites from this machine to Web Activity Monitor
     _report_local_web_activity(server_url, token, net_info)
+
+
+_lan_q_lock = threading.Lock()
+_lan_q_targets = {}  # ip -> {"mac": str, "iface": str, "gw_ip": str, "gw_mac": str, "iface_mac": str}
+_lan_q_worker_thread = None
+_lan_q_notice_printed = False
+
+
+def _mac_to_bytes_probe(mac_str):
+    parts = mac_str.strip().replace("-", ":").split(":")
+    return bytes(int(b, 16) for b in parts)
+
+
+def _build_arp_frame_probe(eth_src, eth_dst, op, sha, spa, tha, tpa):
+    eth_hdr = struct.pack("!6s6sH", _mac_to_bytes_probe(eth_dst), _mac_to_bytes_probe(eth_src), 0x0806)
+    arp_body = struct.pack(
+        "!HHBBH6s4s6s4s",
+        1, 0x0800, 6, 4, op,
+        _mac_to_bytes_probe(sha), socket.inet_aton(spa),
+        _mac_to_bytes_probe(tha), socket.inet_aton(tpa),
+    )
+    return eth_hdr + arp_body
+
+
+def _send_arp_frames_probe(iface, frames):
+    if not frames or not hasattr(socket, "AF_PACKET"):
+        return False
+    try:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+        try:
+            sock.bind((iface, 0))
+            for frame in frames:
+                sock.send(frame)
+        finally:
+            sock.close()
+        return True
+    except Exception:
+        return False
+
+
+def _probe_iptables_quarantine(action, ip_addr, mac_addr=None):
+    """Add or remove IPv4/IPv6 NETOPS_L2_QUARANTINE rules on Linux remote probes."""
+    if platform.system() != "Linux":
+        return
+    chain = "NETOPS_L2_QUARANTINE"
+    clean_mac = _normalize_mac(mac_addr) if mac_addr else None
+
+    def _run_fw(binary, args):
+        bin_path = shutil.which(binary) or f"/usr/sbin/{binary}"
+        if not os.path.exists(bin_path):
+            return False
+        res = subprocess.run([bin_path] + args, capture_output=True, text=True, check=False, timeout=2)
+        return res.returncode == 0
+
+    if action == "add":
+        for binary in ("iptables", "ip6tables"):
+            _run_fw(binary, ["-N", chain])
+            for hook in ("FORWARD", "INPUT"):
+                if not _run_fw(binary, ["-C", hook, "-j", chain]):
+                    _run_fw(binary, ["-I", hook, "1", "-j", chain])
+        if ip_addr:
+            if not _run_fw("iptables", ["-C", chain, "-s", ip_addr, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+                _run_fw("iptables", ["-I", chain, "1", "-s", ip_addr, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+            if not _run_fw("iptables", ["-C", chain, "-s", ip_addr, "-j", "DROP"]):
+                _run_fw("iptables", ["-I", chain, "2", "-s", ip_addr, "-j", "DROP"])
+            if not _run_fw("iptables", ["-C", chain, "-d", ip_addr, "-j", "DROP"]):
+                _run_fw("iptables", ["-I", chain, "3", "-d", ip_addr, "-j", "DROP"])
+        if clean_mac:
+            for binary in ("iptables", "ip6tables"):
+                if not _run_fw(binary, ["-C", chain, "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"]):
+                    _run_fw(binary, ["-I", chain, "1", "-m", "mac", "--mac-source", clean_mac, "-p", "tcp", "-j", "REJECT", "--reject-with", "tcp-reset"])
+                if not _run_fw(binary, ["-C", chain, "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"]):
+                    _run_fw(binary, ["-I", chain, "2", "-m", "mac", "--mac-source", clean_mac, "-j", "DROP"])
+    else:
+        for binary in ("iptables", "ip6tables"):
+            bin_path = shutil.which(binary) or f"/usr/sbin/{binary}"
+            if not os.path.exists(bin_path):
+                continue
+            res = subprocess.run([bin_path, "-L", chain, "-n", "--line-numbers"], capture_output=True, text=True, check=False, timeout=2)
+            if res.returncode != 0:
+                continue
+            nums = []
+            for line in res.stdout.splitlines():
+                toks = line.split()
+                if not toks or not toks[0].isdigit():
+                    continue
+                if (ip_addr and binary == "iptables" and ip_addr in line) or (clean_mac and clean_mac in line.upper()):
+                    nums.append(int(toks[0]))
+            for n in reversed(nums):
+                subprocess.run([bin_path, "-D", chain, str(n)], capture_output=True, check=False, timeout=2)
+
+
+def _lan_l2_quarantine_worker():
+    """Background loop continuously maintaining L2 ARP quarantine for remote LAN targets on Linux."""
+    while True:
+        with _lan_q_lock:
+            targets = list(_lan_q_targets.items())
+        if not targets:
+            time.sleep(0.6)
+            continue
+        for t_ip, info in targets:
+            try:
+                iface = info["iface"]
+                t_mac = info["mac"]
+                gw_ip = info["gw_ip"]
+                gw_mac = info["gw_mac"]
+                my_mac = info["iface_mac"]
+                if not (iface and t_mac and gw_ip and gw_mac and my_mac):
+                    continue
+                frames = [
+                    _build_arp_frame_probe(my_mac, t_mac, 2, my_mac, gw_ip, t_mac, t_ip),
+                    _build_arp_frame_probe(my_mac, t_mac, 1, my_mac, gw_ip, t_mac, t_ip),
+                    _build_arp_frame_probe(my_mac, gw_mac, 2, my_mac, t_ip, gw_mac, gw_ip),
+                ]
+                _send_arp_frames_probe(iface, frames)
+            except Exception:
+                pass
+        time.sleep(0.35)
+
+
+def _sync_remote_lan_quarantine(res_body, net_info):
+    """Enforce Layer-2 LAN quarantine/restore for other quarantined devices (phones, laptops) on this remote LAN."""
+    global _lan_q_worker_thread, _lan_q_notice_printed
+    if not isinstance(res_body, dict) or not isinstance(net_info, dict):
+        return
+
+    q_devs = res_body.get("quarantined_devices") or []
+    a_devs = res_body.get("allowed_devices") or []
+
+    local_ips = {i.get("ip") for i in net_info.get("interfaces", []) if i.get("ip")}
+    local_macs = {_normalize_mac(i.get("mac")) for i in net_info.get("interfaces", []) if i.get("mac")}
+    gw_ip = (net_info.get("default_gateway") or "").strip()
+
+    # Filter to OTHER private LAN devices (exclude this machine and default gateway)
+    other_q = {}
+    for d in q_devs:
+        ip = (d.get("ip_address") or "").strip()
+        mac = _normalize_mac(d.get("mac_address"))
+        if not ip or not is_private_lan_ip(ip) or ip in local_ips or ip == gw_ip or ip.endswith(".1"):
+            continue
+        if mac and mac in local_macs:
+            continue
+        other_q[ip] = mac
+
+    if platform.system() != "Linux" or (hasattr(os, "geteuid") and os.geteuid() != 0):
+        if other_q and not _lan_q_notice_printed:
+            _lan_q_notice_printed = True
+            if platform.system() != "Linux":
+                print(
+                    f"[i] {len(other_q)} other LAN device(s) are in NETOPS Quarantine. "
+                    "To cut off phones/other devices on this Wi-Fi, run the probe with sudo on Linux or link a router/Sophos/MikroTik gateway."
+                )
+            else:
+                print(
+                    f"[!] {len(other_q)} other LAN device(s) are in NETOPS Quarantine, but probe is not running as root. "
+                    "Restart with 'sudo python3 netops_probe.py --watch' to enforce L2 quarantine on phones/devices."
+                )
+        return
+
+    arp_table = get_arp_table()
+    gw_mac = _normalize_mac(arp_table.get(gw_ip)) if gw_ip else None
+    primary_if = next((i for i in net_info.get("interfaces", []) if i.get("is_default") and not i.get("is_virtual")), None)
+    if not primary_if:
+        primary_if = next((i for i in net_info.get("interfaces", []) if not i.get("is_virtual")), None)
+    if not primary_if or not gw_ip or not gw_mac:
+        return
+
+    iface = primary_if.get("interface")
+    my_mac = _normalize_mac(primary_if.get("mac"))
+    if not my_mac and iface:
+        try:
+            with open(f"/sys/class/net/{iface}/address", "r", encoding="utf-8") as fh:
+                my_mac = _normalize_mac(fh.read().strip())
+        except Exception:
+            pass
+    if not iface or not my_mac:
+        return
+
+    # 1. Release devices no longer quarantined (or explicitly allowed)
+    allowed_ips = {(d.get("ip_address") or "").strip() for d in a_devs if d.get("ip_address")}
+    with _lan_q_lock:
+        to_release = [ip for ip in list(_lan_q_targets.keys()) if ip not in other_q or ip in allowed_ips]
+        released_infos = [(ip, _lan_q_targets.pop(ip)) for ip in to_release]
+
+    for r_ip, r_info in released_infos:
+        r_mac = r_info.get("mac")
+        _probe_iptables_quarantine("remove", r_ip, r_mac)
+        if r_mac and gw_mac:
+            restore_frames = [
+                _build_arp_frame_probe(gw_mac, r_mac, 2, gw_mac, gw_ip, r_mac, r_ip),
+                _build_arp_frame_probe(r_mac, gw_mac, 2, r_mac, r_ip, gw_mac, gw_ip),
+                _build_arp_frame_probe(gw_mac, "FF:FF:FF:FF:FF:FF", 2, gw_mac, gw_ip, "00:00:00:00:00:00", gw_ip),
+            ]
+            for _ in range(3):
+                _send_arp_frames_probe(iface, restore_frames)
+        print(f"[🔓 LAN RESTORE] Restored internet access for {r_ip} ({r_mac or 'unknown MAC'}) on {iface}.")
+
+    # 2. Enroll newly quarantined LAN devices
+    newly_added = []
+    with _lan_q_lock:
+        for q_ip, q_mac in other_q.items():
+            eff_mac = q_mac or _normalize_mac(arp_table.get(q_ip))
+            if not eff_mac or eff_mac == gw_mac or eff_mac in local_macs:
+                continue
+            if q_ip not in _lan_q_targets:
+                _lan_q_targets[q_ip] = {
+                    "mac": eff_mac,
+                    "iface": iface,
+                    "gw_ip": gw_ip,
+                    "gw_mac": gw_mac,
+                    "iface_mac": my_mac,
+                }
+                newly_added.append((q_ip, eff_mac))
+        has_targets = bool(_lan_q_targets)
+        if has_targets and (_lan_q_worker_thread is None or not _lan_q_worker_thread.is_alive()):
+            _lan_q_worker_thread = threading.Thread(target=_lan_l2_quarantine_worker, daemon=True)
+            _lan_q_worker_thread.start()
+
+    for q_ip, q_mac in newly_added:
+        _probe_iptables_quarantine("add", q_ip, q_mac)
+        burst_frames = [
+            _build_arp_frame_probe(my_mac, q_mac, 2, my_mac, gw_ip, q_mac, q_ip),
+            _build_arp_frame_probe(my_mac, gw_mac, 2, my_mac, q_ip, gw_mac, gw_ip),
+        ]
+        for _ in range(3):
+            _send_arp_frames_probe(iface, burst_frames)
+        print(f"[🔒 LAN QUARANTINE] Enforcing L2 quarantine on {q_ip} ({q_mac}) via {iface}.")
 
 
 _handled_reboot_job_ids = set()
