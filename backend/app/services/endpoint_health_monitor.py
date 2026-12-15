@@ -562,17 +562,20 @@ def _run_endpoint_health_cycle_sync():
                                         create_event(
                                             db=db,
                                             event_type="ip_address_changed",
-                                            message=f"Device IP address changed from {old_ip} to {new_ip} ({d.mac_address})",
+                                            message=(
+                                                f"Device {d.hostname or d.mac_address} ({d.mac_address}) changed its IP "
+                                                f"from {old_ip} to {new_ip} — therefore treated as a completely new device"
+                                            ),
                                             device_id=d.id,
                                         )
                                         create_event(
                                             db=db,
                                             event_type="new_device",
                                             message=(
-                                                f"Machine connected with new DHCP IP ({live_info.get('interface') or d.network_interface or 'eth0'}): "
-                                                f"{d.hostname or d.mac_address} ({new_ip} / {d.mac_address}) "
-                                                f"[{d.vendor or 'LAN Device'}] — "
-                                                f"Previous IP was {old_ip}. Treated as new machine: Placed in VLAN 90 Quarantine. Awaiting administrator review & approval."
+                                                f"Device {d.hostname or d.mac_address} ({d.mac_address}) changed its IP "
+                                                f"from {old_ip} to {new_ip} and is therefore treated as a completely new device "
+                                                f"[{d.vendor or 'LAN Device'} on {live_info.get('interface') or d.network_interface or 'eth0'}] — "
+                                                f"Treated as new machine: Placed in VLAN 90 Quarantine. Awaiting administrator review & approval."
                                             ),
                                             device_id=d.id,
                                         )

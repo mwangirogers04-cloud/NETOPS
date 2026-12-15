@@ -1730,12 +1730,13 @@ def save_discovered_devices(
                 if reconciled_name is not None:
                     existing_device.hostname = reconciled_name
 
+                dev_label = existing_device.hostname or existing_device.mac_address or "LAN Device"
                 create_event(
                     db,
                     "ip_address_changed",
                     (
-                        f"Device IP address changed from {old_ip} to {new_ip} "
-                        f"({existing_device.mac_address})"
+                        f"Device {dev_label} ({existing_device.mac_address}) changed its IP "
+                        f"from {old_ip} to {new_ip} — therefore treated as a completely new device"
                     ),
                     existing_device.id,
                 )
@@ -1808,10 +1809,10 @@ def save_discovered_devices(
                             db,
                             "new_device",
                             (
-                                f"Machine connected with new DHCP IP ({existing_device.network_interface or scanned_interface or 'eth0'}): "
-                                f"{existing_device.hostname or 'LAN Device'} ({new_ip} / {existing_device.mac_address}) "
-                                f"[{existing_device.vendor or 'LAN Endpoint'}] — "
-                                f"Previous IP was {old_ip}. Treated as new machine: Placed in VLAN 90 Quarantine. Awaiting administrator review & approval."
+                                f"Device {existing_device.hostname or 'LAN Device'} ({existing_device.mac_address}) "
+                                f"changed its IP from {old_ip} to {new_ip} and is therefore treated as a completely new device "
+                                f"[{existing_device.vendor or 'LAN Endpoint'} on {existing_device.network_interface or scanned_interface or 'eth0'}] — "
+                                f"Treated as new machine: Placed in VLAN 90 Quarantine. Awaiting administrator review & approval."
                             ),
                             existing_device.id,
                         )

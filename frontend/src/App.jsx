@@ -5566,6 +5566,16 @@ const LanScannerPage = () => {
   const offlineDevices = displayedInterfaceDevices.filter((d) => isDeviceOfflineRegistered(d));
   const ipChangedEvents = events.filter((e) => e.event_type === "ip_address_changed");
   const ipChangedDeviceIds = new Set(ipChangedEvents.map((e) => e.device_id));
+  const latestIpChangeByDeviceId = new Map();
+  ipChangedEvents.forEach((ev) => {
+    if (!ev.device_id || latestIpChangeByDeviceId.has(ev.device_id)) return;
+    const match = (ev.message || "").match(/from\s+([0-9.]+)\s+to\s+([0-9.]+)/i);
+    if (match) {
+      latestIpChangeByDeviceId.set(ev.device_id, { oldIp: match[1], newIp: match[2], message: ev.message });
+    } else {
+      latestIpChangeByDeviceId.set(ev.device_id, { oldIp: null, newIp: null, message: ev.message });
+    }
+  });
 
   const wlanDevicesCount = interfaceDevices.filter(isDeviceOnWlan).length;
   const ethDevicesCount = interfaceDevices.filter(isDeviceOnEth0).length;
@@ -6986,21 +6996,33 @@ const LanScannerPage = () => {
                               </span>
                             </div>
                           )}
-                          {hasIpChange && (
-                            <div
-                              style={{
-                                fontSize: "11px",
-                                color: "#f59e0b",
-                                fontWeight: "700",
-                                marginTop: "2px",
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: "4px",
-                              }}
-                            >
-                              <RefreshCw size={12} style={{ marginRight: "4px" }} /> IP Reassigned (Auto-Synced)
-                            </div>
-                          )}
+                          {hasIpChange && (() => {
+                            const ipInfo = latestIpChangeByDeviceId.get(device.id);
+                            const devName = device.hostname || device.mac_address || "Device";
+                            const labelText =
+                              ipInfo?.oldIp && ipInfo?.newIp
+                                ? `Device ${devName} changed its IP from ${ipInfo.oldIp} to ${ipInfo.newIp} — therefore treated as a completely new device`
+                                : "IP changed — treated as a completely new device";
+                            return (
+                              <div
+                                style={{
+                                  fontSize: "11px",
+                                  color: "#d97706",
+                                  fontWeight: "700",
+                                  marginTop: "3px",
+                                  display: "inline-flex",
+                                  alignItems: "flex-start",
+                                  gap: "4px",
+                                  lineHeight: 1.35,
+                                  maxWidth: "290px",
+                                }}
+                                title={ipInfo?.message || labelText}
+                              >
+                                <RefreshCw size={12} style={{ marginTop: "2px", flexShrink: 0 }} />
+                                <span>{labelText}</span>
+                              </div>
+                            );
+                          })()}
                         </div>
                       </td>
 
@@ -19753,7 +19775,9 @@ const EndpointUpdatesPage = () => {
                 <div className="alert-label" style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                   <Bell size={13} color="#2563eb" />
                   <span>
-                    {newDeviceAlert.event_type === "device_online"
+                    {(newDeviceAlert.message || "").toLowerCase().includes("changed its ip from")
+                      ? "DEVICE IP CHANGED — TREATED AS NEW DEVICE"
+                      : newDeviceAlert.event_type === "device_online"
                       ? "MACHINE CONNECTED TO LAN"
                       : "NEW MACHINE DETECTED ON LAN"}
                   </span>
