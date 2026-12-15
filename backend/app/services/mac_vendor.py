@@ -147,7 +147,11 @@ def _ensure_system_oui_loaded() -> None:
         return
     _SYSTEM_OUI_LOADED = True
 
+    bundled_oui = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "data", "oui_brands.txt")
+    )
     candidate_paths = [
+        bundled_oui,
         "/usr/share/nmap/nmap-mac-prefixes",
         "/usr/share/arp-scan/ieee-oui.txt",
         "/usr/share/ieee-data/oui.txt",
