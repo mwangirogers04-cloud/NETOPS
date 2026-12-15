@@ -224,14 +224,14 @@ def test_save_discovered_devices_heals_stale_synthetic_hostname_and_endpoint_upd
     db_session.refresh(ep_411)
 
     assert dev_421.ip_address == "192.168.0.105"
-    assert dev_421.hostname == "HOST-192-168-0-105"
+    assert dev_421.hostname == "Wnc-PC-192-168-0-105"
     assert ep_421.ip_address == "192.168.0.105"
-    assert ep_421.hostname == "HOST-192-168-0-105"
+    assert ep_421.hostname == "Wnc-PC-192-168-0-105"
 
     assert dev_411.ip_address == "192.168.0.109"
-    assert dev_411.hostname == "HOST-192-168-0-109"
+    assert dev_411.hostname == "Intel-PC-192-168-0-109"
     assert ep_411.ip_address == "192.168.0.109"
-    assert ep_411.hostname == "HOST-192-168-0-109"
+    assert ep_411.hostname == "Intel-PC-192-168-0-109"
     assert ep_411.machine_id == "A44E31AD0E28"
 
     # Displaced offline device had its IP cleared and synthetic hostname disambiguated by MAC
@@ -323,14 +323,14 @@ def test_endpoint_health_monitor_syncs_synthetic_hostname_and_endpoint_update(db
         db_session.refresh(ep_421)
 
         assert dev_411.ip_address == "192.168.0.109"
-        assert dev_411.hostname == "HOST-192-168-0-109"
+        assert dev_411.hostname == "Intel-PC-192-168-0-109"
         assert ep_411.ip_address == "192.168.0.109"
-        assert ep_411.hostname == "HOST-192-168-0-109"
+        assert ep_411.hostname == "Intel-PC-192-168-0-109"
 
         assert dev_421.ip_address == "192.168.0.105"
-        assert dev_421.hostname == "HOST-192-168-0-105"
+        assert dev_421.hostname == "Wnc-PC-192-168-0-105"
         assert ep_421.ip_address == "192.168.0.105"
-        assert ep_421.hostname == "HOST-192-168-0-105"
+        assert ep_421.hostname == "Wnc-PC-192-168-0-105"
     finally:
         monkeypatch.setattr(db_session, "close", orig_close)
 

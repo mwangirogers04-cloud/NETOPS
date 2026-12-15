@@ -1663,6 +1663,7 @@ def save_discovered_devices(
                 incoming_hostname=incoming_hostname,
                 ip_address=effective_ip,
                 device_type="phone",
+                vendor=vendor,
                 mac_address=mac_address,
                 fallback_id=existing_device.id if existing_device else None,
                 default_when_empty=True,
@@ -1723,6 +1724,7 @@ def save_discovered_devices(
                     incoming_hostname=hostname,
                     ip_address=new_ip,
                     device_type=detected_type if detected_type != "unknown" else existing_device.device_type,
+                    vendor=vendor or existing_device.vendor,
                     mac_address=existing_device.mac_address,
                     fallback_id=existing_device.id,
                     default_when_empty=False,
@@ -1824,9 +1826,10 @@ def save_discovered_devices(
                 incoming_hostname=hostname,
                 ip_address=existing_device.ip_address,
                 device_type=detected_type if detected_type != "unknown" else existing_device.device_type,
+                vendor=vendor or existing_device.vendor,
                 mac_address=existing_device.mac_address,
                 fallback_id=existing_device.id,
-                default_when_empty=False,
+                default_when_empty=bool(vendor or (detected_type and detected_type != "unknown")),
             )
             if final_hostname is not None:
                 existing_device.hostname = final_hostname
@@ -2019,13 +2022,15 @@ def save_discovered_devices(
             )
 
             new_ip = discovered.get("ip_address")
+            effective_new_type = device_type or ("router" if new_ip and new_ip.endswith(".1") else None)
             hostname = reconcile_hostname_for_ip(
                 current_hostname=None,
                 incoming_hostname=hostname,
                 ip_address=new_ip,
-                device_type=device_type,
+                device_type=effective_new_type,
+                vendor=vendor,
                 mac_address=mac_address,
-                default_when_empty=False,
+                default_when_empty=bool(vendor or effective_new_type),
             )
             clean_mac_u = mac_address.upper() if mac_address else ""
             is_infra_or_host = (

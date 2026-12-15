@@ -456,6 +456,7 @@ def _run_endpoint_health_cycle_sync():
                                             incoming_hostname=None,
                                             ip_address=new_ip,
                                             device_type=d.device_type,
+                                            vendor=d.vendor,
                                             mac_address=d.mac_address,
                                             fallback_id=d.id,
                                         )
@@ -498,6 +499,7 @@ def _run_endpoint_health_cycle_sync():
                                             incoming_hostname=None,
                                             ip_address=new_ip,
                                             device_type=d.device_type,
+                                            vendor=d.vendor,
                                             mac_address=d.mac_address,
                                             fallback_id=d.id,
                                         )
@@ -542,6 +544,7 @@ def _run_endpoint_health_cycle_sync():
                                             incoming_hostname=None,
                                             ip_address=new_ip,
                                             device_type=d.device_type,
+                                            vendor=d.vendor,
                                             mac_address=d.mac_address,
                                             fallback_id=d.id,
                                         )
@@ -593,6 +596,7 @@ def _run_endpoint_health_cycle_sync():
                                     incoming_hostname=None,
                                     ip_address=new_ip,
                                     device_type=d.device_type,
+                                    vendor=d.vendor,
                                     mac_address=d.mac_address,
                                     fallback_id=d.id,
                                 )
@@ -605,6 +609,7 @@ def _run_endpoint_health_cycle_sync():
                                     incoming_hostname=None,
                                     ip_address=d.ip_address,
                                     device_type=d.device_type,
+                                    vendor=d.vendor,
                                     mac_address=d.mac_address,
                                     fallback_id=d.id,
                                 )

@@ -8,24 +8,148 @@ from ..models.endpoint_update import EndpointUpdate
 
 # Matches synthetic hostnames embedding an IPv4 address (with dashes or dots), e.g.:
 #   HOST-192-168-0-101, Host-192-168-0-105, HOST-192.168.0.105,
-#   LAN-HOST-192-168-0-101, Phone-192-168-0-114
+#   LAN-HOST-192-168-0-101, Phone-192-168-0-114,
+#   Samsung-Phone-192-168-0-106, Dell-PC-192-168-0-104, Tenda-Router-192-168-0-1
 _IP_EMBEDDED_SYNTHETIC_RE = re.compile(
-    r"^(?P<prefix>HOST|Host|host|LAN-HOST|lan-host|Phone|phone)-"
+    r"^(?P<prefix>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*){0,2})-"
     r"(?P<octets>\d{1,3}(?:[-.]\d{1,3}){3})$"
 )
 
 # Matches synthetic hostnames generated from numeric IDs or MAC suffixes, e.g.:
-#   HOST-403, DEVICE-403, LAN-DEVICE-403, HOST-B9D1DD, Phone-BEE7AB, Phone-44-DC-E8
+#   HOST-403, DEVICE-403, LAN-DEVICE-403, HOST-B9D1DD, Phone-BEE7AB, Phone-44-DC-E8,
+#   Samsung-Phone-BEE7AB, Dell-PC-B9D1DD
 # Deliberately does NOT match real/custom hostnames like "Host-Laptop", "DEVICE-A", "DESKTOP-8N0NNSL".
 _ID_OR_MAC_SYNTHETIC_RE = re.compile(
-    r"^(?P<prefix>HOST|Host|host|LAN-HOST|lan-host|LAN-DEVICE|lan-device|DEVICE|device|Phone|phone)-"
+    r"^(?P<prefix>HOST|Host|host|LAN-HOST|lan-host|LAN-DEVICE|lan-device|DEVICE|device|Phone|phone|"
+    r"[A-Za-z][A-Za-z0-9]*-(?:Phone|Mobile|PC|Laptop|Server|Printer|CCTV|Router|Switch|Firewall|AP|IPPhone|TV|IoT|Device))-"
     r"(?P<ident>\d+|[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){2,5}|[0-9A-Fa-f]{6,12})$"
 )
 
 _MAC_SUFFIX_SYNTHETIC_RE = re.compile(
-    r"^(?P<prefix>HOST|Host|host|LAN-HOST|lan-host|Phone|phone)-"
+    r"^(?P<prefix>HOST|Host|host|LAN-HOST|lan-host|Phone|phone|"
+    r"[A-Za-z][A-Za-z0-9]*-(?:Phone|Mobile|PC|Laptop|Server|Printer|CCTV|Router|Switch|Firewall|AP|IPPhone|TV|IoT|Device))-"
     r"(?P<ident>[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){2,5}|[0-9A-Fa-f]{6,12})$"
 )
+
+_VENDOR_BRAND_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("apple",), "Apple"),
+    (("samsung",), "Samsung"),
+    (("tecno",), "Tecno"),
+    (("infinix",), "Infinix"),
+    (("itel",), "Itel"),
+    (("transsion",), "Transsion"),
+    (("xiaomi", "redmi", "poco"), "Xiaomi"),
+    (("huawei",), "Huawei"),
+    (("honor",), "Honor"),
+    (("oppo",), "Oppo"),
+    (("realme",), "Realme"),
+    (("oneplus",), "OnePlus"),
+    (("vivo",), "Vivo"),
+    (("google", "pixel"), "Google"),
+    (("nokia", "hmd"), "Nokia"),
+    (("motorola",), "Motorola"),
+    (("sony",), "Sony"),
+    (("lg electronics", "lg innotek", "lge"), "LG"),
+    (("zte",), "ZTE"),
+    (("dell",), "Dell"),
+    (("hewlett", "hp inc", "hp "), "HP"),
+    (("lenovo",), "Lenovo"),
+    (("asus",), "Asus"),
+    (("acer",), "Acer"),
+    (("intel",), "Intel"),
+    (("microsoft",), "Microsoft"),
+    (("toshiba",), "Toshiba"),
+    (("msi", "micro-star"), "MSI"),
+    (("tenda",), "Tenda"),
+    (("tp-link", "tplink"), "TPLink"),
+    (("mikrotik", "routerboard"), "MikroTik"),
+    (("cisco",), "Cisco"),
+    (("sophos",), "Sophos"),
+    (("ubiquiti", "unifi"), "Ubiquiti"),
+    (("netgear",), "Netgear"),
+    (("d-link", "dlink"), "DLink"),
+    (("linksys",), "Linksys"),
+    (("fortinet",), "Fortinet"),
+    (("aruba",), "Aruba"),
+    (("hikvision",), "Hikvision"),
+    (("dahua",), "Dahua"),
+    (("axis",), "Axis"),
+    (("canon",), "Canon"),
+    (("epson", "seiko epson"), "Epson"),
+    (("brother",), "Brother"),
+    (("kyocera",), "Kyocera"),
+    (("xerox",), "Xerox"),
+    (("yealink",), "Yealink"),
+    (("grandstream",), "Grandstream"),
+    (("polycom",), "Polycom"),
+    (("espressif",), "ESP32"),
+    (("raspberry",), "RaspberryPi"),
+)
+
+_GENERIC_VENDOR_TOKENS = {
+    "unknown",
+    "unknown vendor",
+    "lan device",
+    "lan endpoint",
+    "generic",
+    "private",
+    "randomized",
+    "locally administered",
+    "mobile phone (wi-fi private mac)",
+    "none",
+    "n/a",
+}
+
+_DEVICE_TYPE_ROLE_LABELS: dict[str, str] = {
+    "phone": "Phone",
+    "mobile": "Phone",
+    "ip_phone": "IPPhone",
+    "computer": "PC",
+    "workstation": "PC",
+    "laptop": "Laptop",
+    "server": "Server",
+    "printer": "Printer",
+    "cctv": "CCTV",
+    "camera": "CCTV",
+    "router": "Router",
+    "gateway": "Router",
+    "switch": "Switch",
+    "firewall": "Firewall",
+    "access_point": "AP",
+    "tv": "TV",
+    "iot": "IoT",
+}
+
+
+def _is_randomized_mac(mac_address: str | None) -> bool:
+    """Return True if the MAC address has the IEEE locally-administered (randomized Wi-Fi) bit set."""
+    norm = normalize_mac(mac_address)
+    if not norm or len(norm) < 2:
+        return False
+    try:
+        first_octet = int(norm[:2], 16)
+        return bool(first_octet & 0x02) and not bool(first_octet & 0x01)
+    except ValueError:
+        return False
+
+
+def extract_clean_vendor_brand(vendor: str | None) -> str | None:
+    """Normalize a raw IEEE OUI vendor string into a crisp, readable brand token for hostnames."""
+    if not vendor or not isinstance(vendor, str):
+        return None
+    raw = vendor.strip()
+    low = raw.lower()
+    if not raw or low in _GENERIC_VENDOR_TOKENS or "unknown" in low or "private mac" in low or "randomized" in low:
+        return None
+    for keywords, brand in _VENDOR_BRAND_RULES:
+        if any(k in low for k in keywords):
+            return brand
+    # Generic fallback: clean first alphanumeric token
+    first_word = re.split(r"[\s,./()_-]+", raw)[0]
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", first_word)
+    if len(cleaned) >= 2:
+        return cleaned[:14].capitalize() if cleaned.islower() or cleaned.isupper() else cleaned[:14]
+    return None
 
 _HEX12_RE = re.compile(r"^[0-9A-F]{12}$")
 
@@ -83,13 +207,33 @@ def _resolve_synthetic_prefix(
     device_type: str | None = None,
     current_hostname: str | None = None,
     incoming_hostname: str | None = None,
+    vendor: str | None = None,
+    mac_address: str | None = None,
 ) -> str:
     dtype = (device_type or "").strip().lower()
+    brand = extract_clean_vendor_brand(vendor)
+    role = _DEVICE_TYPE_ROLE_LABELS.get(dtype)
+
+    if brand:
+        if brand == "Apple" and role == "Phone":
+            return "iPhone"
+        if brand == "Apple" and role in ("PC", "Laptop"):
+            return "Apple-Mac"
+        if role:
+            return f"{brand}-{role}"
+        return brand
+
     if dtype in ("phone", "mobile"):
         return "Phone"
+    if role and role in ("Router", "Switch", "Firewall", "Printer", "CCTV", "IPPhone", "TV", "IoT", "Server"):
+        return role
+    if role and vendor is not None and role != "PC":
+        return role
     for cand in (incoming_hostname, current_hostname):
         if cand and cand.strip().lower().startswith("phone-"):
             return "Phone"
+    if not dtype and mac_address and _is_randomized_mac(mac_address) and vendor is not None:
+        return "Phone"
     return "HOST"
 
 
@@ -97,21 +241,26 @@ def build_synthetic_hostname(
     ip_address: str | None,
     *,
     device_type: str | None = None,
+    vendor: str | None = None,
     mac_address: str | None = None,
     fallback_id: int | str | None = None,
     current_hostname: str | None = None,
     incoming_hostname: str | None = None,
 ) -> str:
     """
-    Build a collision-free synthetic hostname.
-    - When a valid IPv4 address is present: HOST-192-168-0-105 or Phone-192-168-0-105.
-    - When IP is absent (e.g. cleared after DHCP reassignment): HOST-<MAC6> or Phone-<MAC6>
+    Build a collision-free, human-readable synthetic hostname.
+    - When vendor/device_type are known: e.g. Samsung-Phone-192-168-0-106, Dell-PC-192-168-0-104,
+      Tenda-Router-192-168-0-1, iPhone-192-168-0-108.
+    - Otherwise falls back to HOST-192-168-0-105 or Phone-192-168-0-105.
+    - When IP is absent (e.g. cleared after DHCP reassignment): <Prefix>-<MAC6>
       so offline devices never collide with active IP-derived hostnames.
     """
     prefix = _resolve_synthetic_prefix(
         device_type=device_type,
         current_hostname=current_hostname,
         incoming_hostname=incoming_hostname,
+        vendor=vendor,
+        mac_address=mac_address,
     )
     clean_ip = (ip_address or "").strip()
     if clean_ip and clean_ip not in ("0.0.0.0", "None"):
@@ -133,6 +282,7 @@ def reconcile_hostname_for_ip(
     ip_address: str | None,
     *,
     device_type: str | None = None,
+    vendor: str | None = None,
     mac_address: str | None = None,
     fallback_id: int | str | None = None,
     default_when_empty: bool = False,
@@ -145,7 +295,7 @@ def reconcile_hostname_for_ip(
     2. Otherwise, an existing real (non-synthetic) hostname is preserved (never clobbered by HOST-...).
     3. If both are synthetic (or one is missing and the other is synthetic):
        - When ip_address is present, any IP-embedded or MAC-suffix synthetic name is synced to
-         the current IP (eliminating mismatches like HOST-192-168-0-101 with IP 192.168.0.105).
+         the current IP and upgraded with vendor/role prefix when known (e.g. Samsung-Phone-192-168-0-105).
        - When ip_address is None, any IP-embedded synthetic name is converted to a MAC-based
          fallback (e.g. HOST-B9D1DD) so it never collides with the new owner of that IP.
     4. If neither hostname is set, returns a synthetic hostname only when default_when_empty=True.
@@ -170,6 +320,7 @@ def reconcile_hostname_for_ip(
             return build_synthetic_hostname(
                 clean_ip,
                 device_type=device_type,
+                vendor=vendor,
                 mac_address=mac_address,
                 fallback_id=fallback_id,
             )
@@ -188,6 +339,7 @@ def reconcile_hostname_for_ip(
             return build_synthetic_hostname(
                 clean_ip,
                 device_type=device_type,
+                vendor=vendor,
                 mac_address=mac_address,
                 fallback_id=fallback_id,
                 current_hostname=cur,
@@ -201,6 +353,7 @@ def reconcile_hostname_for_ip(
         return build_synthetic_hostname(
             None,
             device_type=device_type,
+            vendor=vendor,
             mac_address=mac_address,
             fallback_id=fallback_id,
             current_hostname=cur,
@@ -339,6 +492,7 @@ def sync_endpoint_updates_for_device(db: Session, device: Device) -> int:
             incoming_hostname=device.hostname,
             ip_address=device.ip_address,
             device_type=getattr(device, "device_type", None),
+            vendor=getattr(device, "vendor", None),
             mac_address=device.mac_address,
             fallback_id=getattr(device, "id", None),
             default_when_empty=True,

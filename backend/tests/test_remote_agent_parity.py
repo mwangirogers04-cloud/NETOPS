@@ -406,3 +406,62 @@ def test_remote_probe_enforces_and_releases_lan_quarantine_for_phones(monkeypatc
     )
     assert "192.168.50.25" not in netops_probe._lan_q_targets
     assert ("remove", "192.168.50.25", "BB:BB:BB:BB:BB:25") in fw_calls
+
+
+def test_smart_hostname_identification_from_vendor_mac_and_type():
+    from backend.app.services.hostname_utils import (
+        build_synthetic_hostname,
+        is_synthetic_hostname,
+        reconcile_hostname_for_ip,
+    )
+
+    # Vendor + device_type produces crisp human-readable hostnames
+    assert (
+        build_synthetic_hostname("192.168.0.106", device_type="phone", vendor="Samsung Electronics Co.,Ltd")
+        == "Samsung-Phone-192-168-0-106"
+    )
+    assert (
+        build_synthetic_hostname("192.168.0.108", device_type="phone", vendor="Apple, Inc.")
+        == "iPhone-192-168-0-108"
+    )
+    assert (
+        build_synthetic_hostname("192.168.0.104", device_type="computer", vendor="Dell Inc.")
+        == "Dell-PC-192-168-0-104"
+    )
+    assert (
+        build_synthetic_hostname("192.168.0.1", device_type="router", vendor="Tenda Technology Co.,Ltd.")
+        == "Tenda-Router-192-168-0-1"
+    )
+    assert (
+        build_synthetic_hostname("192.168.0.30", device_type="cctv", vendor="Hangzhou Hikvision Digital Technology")
+        == "Hikvision-CCTV-192-168-0-30"
+    )
+    # Randomized Wi-Fi MAC with unknown vendor -> Phone
+    assert (
+        build_synthetic_hostname("192.168.0.119", vendor="Unknown Vendor", mac_address="DA:A1:19:44:55:66")
+        == "Phone-192-168-0-119"
+    )
+
+    # Smart synthetic names are recognized as synthetic so real hostnames always upgrade them
+    assert is_synthetic_hostname("Samsung-Phone-192-168-0-106") is True
+    assert (
+        reconcile_hostname_for_ip(
+            "Samsung-Phone-192-168-0-106",
+            "Rogers-Galaxy-S24",
+            "192.168.0.106",
+            device_type="phone",
+            vendor="Samsung Electronics",
+        )
+        == "Rogers-Galaxy-S24"
+    )
+    # Existing generic HOST-192-168-0-106 upgrades automatically when vendor is known
+    assert (
+        reconcile_hostname_for_ip(
+            "HOST-192-168-0-106",
+            None,
+            "192.168.0.106",
+            device_type="phone",
+            vendor="TECNO MOBILE LIMITED",
+        )
+        == "Tecno-Phone-192-168-0-106"
+    )

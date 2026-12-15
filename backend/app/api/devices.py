@@ -264,6 +264,7 @@ def attach_update_information(devices: list[Device], db: Session):
             incoming_hostname=matched_report.hostname if matched_report else None,
             ip_address=device.ip_address,
             device_type=device.device_type,
+            vendor=device.vendor,
             mac_address=device.mac_address,
             fallback_id=device.id,
         )
