@@ -46,3 +46,25 @@ def test_release_linux_commands(mock_run):
     with patch("platform.system", return_value="Linux"):
         res = host_firewall.release_host()
         assert res["status"] == "restored"
+
+
+def test_is_self_exempt_false_for_remote_home_machine():
+    with patch("platform.system", return_value="Linux"), patch("subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(
+            stdout="3: wlan0    inet 192.168.8.174/24 brd 192.168.8.255 scope global dynamic wlan0"
+        )
+        with patch.object(host_firewall, "_resolve_server_ips", return_value=["104.21.10.20"]):
+            assert host_firewall.is_self_exempt() is False
+
+
+@patch("subprocess.run")
+def test_quarantine_windows_uses_default_blockoutbound_policy(mock_run):
+    mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+    with patch.object(host_firewall, "is_self_exempt", return_value=False):
+        with patch("platform.system", return_value="Windows"):
+            res = host_firewall.quarantine_host("http://104.21.10.20:443")
+            assert res["status"] == "quarantined"
+            cmds = [call.args[0] for call in mock_run.call_args_list]
+            assert any("blockinbound,blockoutbound" in " ".join(c) for c in cmds)
+            assert any("NETOPS_QUARANTINE_ALLOW_MGMT" in " ".join(c) for c in cmds)
+            assert not any("NETOPS_QUARANTINE_BLOCK_OUT" in " ".join(c) and "add" in c for c in cmds)

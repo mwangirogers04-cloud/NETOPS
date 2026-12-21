@@ -73,15 +73,20 @@ def is_self_exempt() -> bool:
         return False
 
     try:
-        local_ips = {"127.0.0.1", "::1", "192.168.0.101"}
-        res = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=False)
-        for l in res.stdout.splitlines():
-            pts = l.split()
-            if len(pts) >= 4 and "/" in pts[3]:
-                local_ips.add(pts[3].split("/")[0])
+        local_ips: set[str] = set()
+        if platform.system() != "Windows":
+            res = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=False)
+            for l in res.stdout.splitlines():
+                pts = l.split()
+                if len(pts) >= 4 and "/" in pts[3]:
+                    local_ips.add(pts[3].split("/")[0])
+        else:
+            for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                if item[4][0]:
+                    local_ips.add(item[4][0])
         if "192.168.0.101" in local_ips:
             return True
-        server_ips = set(_resolve_server_ips())
+        server_ips = {ip for ip in _resolve_server_ips() if ip not in ("127.0.0.1", "::1")}
         if local_ips.intersection(server_ips):
             return True
     except Exception:
@@ -114,41 +119,39 @@ def _run_cmd(cmd: list[str]) -> tuple[bool, str]:
 # ==============================================================================
 
 def _quarantine_windows(server_ips: list[str]) -> bool:
-    """Apply outbound internet block rules via Windows Firewall (netsh)."""
-    # 1. Clean existing quarantine rules first to prevent duplicates
+    """Apply outbound internet block via Windows Firewall default-block policy while whitelisting NETOPS."""
     _release_windows()
+    _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "state", "on"])
 
-    # 2. Allow Loopback
     _run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
               f"name={RULE_PREFIX}_ALLOW_LOOPBACK", "dir=out", "action=allow",
               "remoteip=127.0.0.1,::1"])
 
-    # 3. Allow DHCP (UDP 67/68) so machine doesn't lose IP lease
     _run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
               f"name={RULE_PREFIX}_ALLOW_DHCP", "dir=out", "action=allow",
               "protocol=UDP", "localport=68", "remoteport=67"])
 
-    # 4. Allow DNS (UDP 53) to allow resolving management domain
     _run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
               f"name={RULE_PREFIX}_ALLOW_DNS", "dir=out", "action=allow",
               "protocol=UDP", "remoteport=53"])
+    _run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
+              f"name={RULE_PREFIX}_ALLOW_DNS_TCP", "dir=out", "action=allow",
+              "protocol=TCP", "remoteport=53"])
 
-    # 5. Allow NETOPS Server IPs
     if server_ips:
         ip_list_str = ",".join(server_ips)
         _run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
                   f"name={RULE_PREFIX}_ALLOW_MGMT", "dir=out", "action=allow",
                   f"remoteip={ip_list_str}"])
 
-    # 6. Block all other Outbound traffic
-    ok, _ = _run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
-                      f"name={RULE_PREFIX}_BLOCK_OUT", "dir=out", "action=block"])
+    ok, _ = _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound"])
     return ok
 
 
 def _release_windows() -> bool:
-    """Delete all NETOPS quarantine rules from Windows Firewall."""
-    for rule_suffix in ("BLOCK_OUT", "ALLOW_MGMT", "ALLOW_DNS", "ALLOW_DHCP", "ALLOW_LOOPBACK"):
+    """Restore default outbound Windows Firewall policy and delete all NETOPS quarantine rules."""
+    _run_cmd(["netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound"])
+    for rule_suffix in ("BLOCK_OUT", "ALLOW_MGMT", "ALLOW_DNS", "ALLOW_DNS_TCP", "ALLOW_DHCP", "ALLOW_LOOPBACK"):
         _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule",
                   f"name={RULE_PREFIX}_{rule_suffix}"])
     return True
@@ -258,7 +261,7 @@ def is_host_quarantined() -> bool:
     """Check if the local machine is currently quarantined at the host firewall level."""
     os_type = platform.system()
     if os_type == "Windows":
-        ok, out = _run_cmd(["netsh", "advfirewall", "firewall", "show", "rule", f"name={RULE_PREFIX}_BLOCK_OUT"])
+        ok, out = _run_cmd(["netsh", "advfirewall", "firewall", "show", "rule", f"name={RULE_PREFIX}_ALLOW_LOOPBACK"])
         return ok and "Rule Name:" in out
     elif os_type == "Linux":
         ok, out = _run_cmd([IPTABLES_BIN, "-C", "OUTPUT", "-j", IPTABLES_CHAIN])

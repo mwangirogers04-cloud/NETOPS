@@ -445,9 +445,10 @@ def _detect_windows_private_interfaces():
     ps_script = (
         "$ErrorActionPreference='SilentlyContinue';"
         "$adapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' };"
-        "$routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric;"
-        "$defIdx = if ($routes) { $routes[0].ifIndex } else { -1 };"
-        "$defGw = if ($routes) { $routes[0].NextHop } else { '' };"
+        "$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | Where-Object { $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric });"
+        "$defIdx = if ($routes.Count -gt 0) { $routes[0].ifIndex } else { -1 };"
+        "$defGw = if ($routes.Count -gt 0) { $routes[0].NextHop } else { '' };"
+        "$gwMap = @{}; foreach ($r in $routes) { if (-not $gwMap.ContainsKey($r.ifIndex)) { $gwMap[$r.ifIndex] = $r.NextHop } };"
         "$out = @();"
         "foreach ($a in $adapters) {"
         "  $ips = Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4;"
@@ -455,7 +456,7 @@ def _detect_windows_private_interfaces():
         "    $out += [PSCustomObject]@{"
         "      alias=$a.Name; desc=$a.InterfaceDescription; mac=$a.MacAddress;"
         "      ip=$ip.IPAddress; prefix=$ip.PrefixLength; ifIndex=$a.ifIndex;"
-        "      isDefault=($a.ifIndex -eq $defIdx); gw=if($a.ifIndex -eq $defIdx){$defGw}else{''}"
+        "      isDefault=($a.ifIndex -eq $defIdx); gw=if($gwMap.ContainsKey($a.ifIndex)){$gwMap[$a.ifIndex]}elseif($a.ifIndex -eq $defIdx){$defGw}else{''}"
         "    }"
         "  }"
         "};"
@@ -1399,6 +1400,183 @@ def _build_restore_arp_frames_probe(my_mac, target_mac, target_ip, gw_mac, gw_ip
     return frames
 
 
+def _ipv6_icmp_checksum_probe(src_ip6, dst_ip6, icmp_payload):
+    """Compute RFC 4443 / RFC 8200 ICMPv6 checksum over IPv6 pseudo-header + payload."""
+    pseudo = src_ip6 + dst_ip6 + struct.pack("!I3xB", len(icmp_payload), 58)
+    data = pseudo + icmp_payload
+    if len(data) % 2:
+        data += b"\x00"
+    total = 0
+    for i in range(0, len(data), 2):
+        total += (data[i] << 8) + data[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _mac_to_eui64_link_local_probe(mac_str):
+    if not mac_str:
+        return None
+    try:
+        b = _mac_to_bytes_probe(mac_str)
+        if len(b) != 6:
+            return None
+        eui = bytes([b[0] ^ 0x02, b[1], b[2], 0xFF, 0xFE, b[3], b[4], b[5]])
+        return socket.inet_ntop(socket.AF_INET6, b"\xfe\x80" + b"\x00" * 6 + eui)
+    except Exception:
+        return None
+
+
+def _build_ndp_na_frame_probe(
+    eth_src,
+    eth_dst,
+    src_ipv6,
+    dst_ipv6,
+    target_ipv6,
+    target_link_mac,
+    is_router=True,
+    solicited=False,
+    override=True,
+):
+    """Build raw 86-byte Ethernet (0x86DD) + IPv6 (hop_limit=255) + ICMPv6 Neighbor Advertisement."""
+    eth_hdr = struct.pack("!6s6sH", _mac_to_bytes_probe(eth_dst), _mac_to_bytes_probe(eth_src), 0x86DD)
+    src_b = socket.inet_pton(socket.AF_INET6, src_ipv6.split("%")[0].strip())
+    dst_b = socket.inet_pton(socket.AF_INET6, dst_ipv6.split("%")[0].strip())
+    tgt_b = socket.inet_pton(socket.AF_INET6, target_ipv6.split("%")[0].strip())
+
+    flags = 0
+    if is_router:
+        flags |= 0x80000000
+    if solicited:
+        flags |= 0x40000000
+    if override:
+        flags |= 0x20000000
+
+    tlla_opt = struct.pack("!BB6s", 2, 1, _mac_to_bytes_probe(target_link_mac))
+    icmp_zero = struct.pack("!BBHI16s", 136, 0, 0, flags, tgt_b) + tlla_opt
+    csum = _ipv6_icmp_checksum_probe(src_b, dst_b, icmp_zero)
+    icmp_payload = struct.pack("!BBHI16s", 136, 0, csum, flags, tgt_b) + tlla_opt
+    ip6_hdr = struct.pack("!IHBB16s16s", 0x60000000, len(icmp_payload), 58, 255, src_b, dst_b)
+    return eth_hdr + ip6_hdr + icmp_payload
+
+
+def _get_ipv6_gateways_and_neighbors_probe():
+    """Collect default IPv6 router link-local address(es) and {MAC: [ipv6, ...]} neighbors on Windows/Linux/macOS."""
+    gw_v6s = []
+    v6_by_mac = {}
+    sys_name = platform.system()
+    try:
+        if sys_name == "Windows":
+            ps = (
+                "$ErrorActionPreference='SilentlyContinue';"
+                "$gws = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' | Where-Object { $_.NextHop -and $_.NextHop -ne '::' } | Select-Object -ExpandProperty NextHop);"
+                "$nb = @(Get-NetNeighbor -AddressFamily IPv6 | Where-Object { $_.LinkLayerAddress -and $_.State -notin @('Unreachable','Incomplete') } | ForEach-Object { [PSCustomObject]@{ ip=$_.IPAddress; mac=$_.LinkLayerAddress } });"
+                "[PSCustomObject]@{ gws=$gws; nb=$nb } | ConvertTo-Json -Compress -Depth 3"
+            )
+            raw = subprocess.check_output(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            ).strip()
+            if raw:
+                parsed = json.loads(raw)
+                gws_raw = parsed.get("gws") or []
+                if isinstance(gws_raw, str):
+                    gws_raw = [gws_raw]
+                for g in gws_raw:
+                    clean_g = str(g).split("%")[0].strip()
+                    if clean_g and ":" in clean_g and clean_g not in gw_v6s:
+                        gw_v6s.append(clean_g)
+                nb_raw = parsed.get("nb") or []
+                if isinstance(nb_raw, dict):
+                    nb_raw = [nb_raw]
+                for item in nb_raw:
+                    ip6 = str(item.get("ip") or "").split("%")[0].strip()
+                    mac = _normalize_mac(item.get("mac"))
+                    if ip6 and ":" in ip6 and mac:
+                        bucket = v6_by_mac.setdefault(mac, [])
+                        if ip6 not in bucket:
+                            bucket.append(ip6)
+        elif sys_name == "Linux":
+            rt = subprocess.run(["ip", "-6", "route", "show", "default"], capture_output=True, text=True, check=False, timeout=2)
+            for line in rt.stdout.splitlines():
+                parts = line.split()
+                if "via" in parts:
+                    g = parts[parts.index("via") + 1].split("%")[0].strip()
+                    if g and ":" in g and g not in gw_v6s:
+                        gw_v6s.append(g)
+            nb = subprocess.run(["ip", "-6", "neigh", "show"], capture_output=True, text=True, check=False, timeout=2)
+            for line in nb.stdout.splitlines():
+                if "FAILED" in line or "INCOMPLETE" in line:
+                    continue
+                parts = line.split()
+                if len(parts) >= 5 and "lladdr" in parts:
+                    ip6 = parts[0].split("%")[0].strip()
+                    mac = _normalize_mac(parts[parts.index("lladdr") + 1])
+                    if ip6 and ":" in ip6 and mac:
+                        bucket = v6_by_mac.setdefault(mac, [])
+                        if ip6 not in bucket:
+                            bucket.append(ip6)
+        elif sys_name == "Darwin":
+            rt = subprocess.run(["route", "-n", "get", "-inet6", "default"], capture_output=True, text=True, check=False, timeout=2)
+            for line in rt.stdout.splitlines():
+                s = line.strip()
+                if s.startswith("gateway:"):
+                    g = s.split(":", 1)[1].split("%")[0].strip()
+                    if g and ":" in g and g not in gw_v6s:
+                        gw_v6s.append(g)
+    except Exception:
+        pass
+    return gw_v6s, v6_by_mac
+
+
+def _build_ndp_quarantine_frames_probe(my_mac, target_mac, gw_mac, gw_v6_list, target_v6_list=None):
+    """Build unicast ICMPv6 Neighbor Advertisement frames to block dual-stack IPv6 bypass."""
+    if not (my_mac and target_mac and gw_v6_list):
+        return []
+    frames = []
+    t_v6s = list(target_v6_list or [])
+    for gw_v6 in gw_v6_list[:2]:
+        try:
+            frames.append(
+                _build_ndp_na_frame_probe(my_mac, target_mac, gw_v6, "ff02::1", gw_v6, my_mac, is_router=True, solicited=False, override=True)
+            )
+            for tv6 in t_v6s[:2]:
+                if tv6.lower().startswith("fe80:"):
+                    frames.append(
+                        _build_ndp_na_frame_probe(my_mac, target_mac, gw_v6, tv6, gw_v6, my_mac, is_router=True, solicited=True, override=True)
+                    )
+            if gw_mac and gw_mac != target_mac:
+                for tv6 in t_v6s[:3]:
+                    frames.append(
+                        _build_ndp_na_frame_probe(my_mac, gw_mac, tv6, gw_v6, tv6, my_mac, is_router=False, solicited=True, override=True)
+                    )
+        except Exception:
+            continue
+    return frames
+
+
+def _build_ndp_restore_frames_probe(my_mac, target_mac, gw_mac, gw_v6_list, target_v6_list=None):
+    """Build authentic ICMPv6 Neighbor Advertisement frames restoring IPv6 on allow/exit."""
+    if not (my_mac and target_mac and gw_mac and gw_v6_list):
+        return []
+    frames = []
+    t_v6s = list(target_v6_list or [])
+    for gw_v6 in gw_v6_list[:2]:
+        try:
+            frames.append(
+                _build_ndp_na_frame_probe(my_mac, target_mac, gw_v6, "ff02::1", gw_v6, gw_mac, is_router=True, solicited=False, override=True)
+            )
+            for tv6 in t_v6s[:3]:
+                frames.append(
+                    _build_ndp_na_frame_probe(my_mac, gw_mac, tv6, gw_v6, tv6, target_mac, is_router=False, solicited=True, override=True)
+                )
+        except Exception:
+            continue
+    return frames
+
+
 def _windows_l2_capable():
     """Return (True, None) if Windows has Admin rights + Scapy + Npcap available for raw L2 ARP framing."""
     if platform.system() != "Windows":
@@ -1657,6 +1835,70 @@ def _dispatch_arp_frames_probe(iface, frames, iface_ip=None, iface_mac=None):
     return _send_arp_frames_probe(iface, frames)
 
 
+def _send_ipv6_frames_windows(iface_hint, frames, iface_ip=None, iface_mac=None):
+    """Transmit raw 86-byte Ethernet+IPv6+ICMPv6 NDP frames on Windows via Npcap + Scapy."""
+    if not frames:
+        return False
+    try:
+        _ensure_windows_npcap_dll_path()
+        from scapy.all import Ether, conf, sendp  # type: ignore
+        scapy_iface = _resolve_windows_scapy_iface(iface_hint, iface_ip, iface_mac)
+        if not scapy_iface:
+            return False
+        pkts = [Ether(raw) for raw in frames]
+        sock_key = str(getattr(scapy_iface, "network_name", None) or getattr(scapy_iface, "name", None) or scapy_iface)
+        with _win_l2_sock_lock:
+            sock = _win_l2_sockets.get(sock_key)
+            if sock is None:
+                try:
+                    sock = conf.L2socket(iface=scapy_iface)
+                    _win_l2_sockets[sock_key] = sock
+                except Exception:
+                    sock = None
+            if sock is not None:
+                try:
+                    for pkt in pkts:
+                        sock.send(pkt)
+                    return True
+                except Exception:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+                    _win_l2_sockets.pop(sock_key, None)
+        sendp(pkts, iface=scapy_iface, verbose=False)
+        return True
+    except Exception:
+        return False
+
+
+def _send_ipv6_frames_linux(iface, frames):
+    if not frames or not hasattr(socket, "AF_PACKET"):
+        return False
+    try:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86DD))
+        try:
+            sock.bind((iface, 0))
+            for frame in frames:
+                sock.send(frame)
+        finally:
+            sock.close()
+        return True
+    except Exception:
+        return False
+
+
+def _dispatch_ipv6_frames_probe(iface, frames, iface_ip=None, iface_mac=None):
+    if not frames:
+        return False
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        return _send_ipv6_frames_windows(iface, frames, iface_ip=iface_ip, iface_mac=iface_mac)
+    if sys_name == "Darwin":
+        return _send_arp_frames_macos(iface, frames)
+    return _send_ipv6_frames_linux(iface, frames)
+
+
 def _resolve_ip_mac_probe(ip_addr, arp_table=None, use_cache=False):
     """Resolve the real hardware MAC of a local LAN IP (gateway or endpoint), waking OS ARP cache if needed."""
     if not ip_addr or not is_private_lan_ip(ip_addr):
@@ -1789,6 +2031,11 @@ def _lan_l2_quarantine_worker():
                     continue
                 frames = _build_quarantine_arp_frames_probe(my_mac, t_mac, t_ip, gw_mac, gw_ip)
                 _dispatch_arp_frames_probe(iface, frames, iface_ip=iface_ip, iface_mac=my_mac)
+                gw_v6s = info.get("gw_v6s") or []
+                if gw_v6s:
+                    ndp_frames = _build_ndp_quarantine_frames_probe(my_mac, t_mac, gw_mac, gw_v6s, info.get("target_v6s"))
+                    if ndp_frames:
+                        _dispatch_ipv6_frames_probe(iface, ndp_frames, iface_ip=iface_ip, iface_mac=my_mac)
             except Exception:
                 pass
         time.sleep(0.25)
@@ -1812,8 +2059,11 @@ def _restore_all_remote_lan_quarantines():
             _probe_iptables_quarantine("remove", r_ip, r_mac)
             if iface and r_mac and gw_ip and gw_mac:
                 restore_frames = _build_restore_arp_frames_probe(my_mac, r_mac, r_ip, gw_mac, gw_ip)
+                ndp_restore = _build_ndp_restore_frames_probe(my_mac, r_mac, gw_mac, r_info.get("gw_v6s") or [], r_info.get("target_v6s"))
                 for _ in range(3):
                     _dispatch_arp_frames_probe(iface, restore_frames, iface_ip=iface_ip, iface_mac=my_mac)
+                    if ndp_restore:
+                        _dispatch_ipv6_frames_probe(iface, ndp_restore, iface_ip=iface_ip, iface_mac=my_mac)
         except Exception:
             pass
     with _win_l2_sock_lock:
@@ -1940,6 +2190,7 @@ def _sync_remote_lan_quarantine(res_body, net_info):
         return
 
     arp_table = get_arp_table()
+    gw_v6_global, v6_by_mac = _get_ipv6_gateways_and_neighbors_probe()
 
     # 1. Release devices no longer quarantined (or explicitly allowed)
     allowed_ips = {(d.get("ip_address") or "").strip() for d in a_devs if d.get("ip_address")}
@@ -1957,8 +2208,11 @@ def _sync_remote_lan_quarantine(res_body, net_info):
         _probe_iptables_quarantine("remove", r_ip, r_mac)
         if r_iface and r_mac and r_gw_ip and r_gw_mac:
             restore_frames = _build_restore_arp_frames_probe(r_my_mac, r_mac, r_ip, r_gw_mac, r_gw_ip)
+            ndp_restore = _build_ndp_restore_frames_probe(r_my_mac, r_mac, r_gw_mac, r_info.get("gw_v6s") or [], r_info.get("target_v6s"))
             for _ in range(3):
                 _dispatch_arp_frames_probe(r_iface, restore_frames, iface_ip=r_iface_ip, iface_mac=r_my_mac)
+                if ndp_restore:
+                    _dispatch_ipv6_frames_probe(r_iface, ndp_restore, iface_ip=r_iface_ip, iface_mac=r_my_mac)
         print(f"[🔓 LAN RESTORE] Restored internet access for {r_ip} ({r_mac or 'unknown MAC'}) on {r_iface}.")
 
     if not other_q:
@@ -2015,6 +2269,17 @@ def _sync_remote_lan_quarantine(res_body, net_info):
         if not eff_mac or eff_mac == gw_mac or eff_mac in local_macs:
             continue
 
+        # Resolve IPv6 gateway link-local + target IPv6 addresses to block dual-stack IPv6 bypass
+        gw_v6s = list(gw_v6_global)
+        for cand_v6 in v6_by_mac.get(gw_mac, []):
+            if cand_v6.lower().startswith("fe80:") and cand_v6 not in gw_v6s:
+                gw_v6s.append(cand_v6)
+        if not gw_v6s:
+            eui_gw = _mac_to_eui64_link_local_probe(gw_mac)
+            if eui_gw:
+                gw_v6s.append(eui_gw)
+        target_v6s = list(v6_by_mac.get(eff_mac, []))
+
         new_entry = {
             "mac": eff_mac,
             "iface": iface,
@@ -2022,6 +2287,8 @@ def _sync_remote_lan_quarantine(res_body, net_info):
             "gw_ip": gw_ip,
             "gw_mac": gw_mac,
             "iface_mac": my_mac,
+            "gw_v6s": gw_v6s,
+            "target_v6s": target_v6s,
         }
         with _lan_q_lock:
             existing = _lan_q_targets.get(q_ip)
@@ -2042,12 +2309,16 @@ def _sync_remote_lan_quarantine(res_body, net_info):
         gw_mac = entry["gw_mac"]
         _probe_iptables_quarantine("add", q_ip, q_mac)
         burst_frames = _build_quarantine_arp_frames_probe(my_mac, q_mac, q_ip, gw_mac, gw_ip)
+        ndp_burst = _build_ndp_quarantine_frames_probe(my_mac, q_mac, gw_mac, entry.get("gw_v6s") or [], entry.get("target_v6s"))
         sent_ok = False
         for _ in range(3):
             if _dispatch_arp_frames_probe(iface, burst_frames, iface_ip=iface_ip, iface_mac=my_mac):
                 sent_ok = True
+            if ndp_burst:
+                _dispatch_ipv6_frames_probe(iface, ndp_burst, iface_ip=iface_ip, iface_mac=my_mac)
         if sent_ok:
-            print(f"[🔒 LAN QUARANTINE] Enforcing L2 quarantine on {q_ip} ({q_mac}) via {iface} ({sys_name}).")
+            v6_note = " + IPv6 NDP" if ndp_burst else ""
+            print(f"[🔒 LAN QUARANTINE] Enforcing L2 quarantine (IPv4 ARP{v6_note}) on {q_ip} ({q_mac}) via {iface} ({sys_name}).")
         else:
             print(
                 f"[!] Failed to transmit L2 quarantine ARP frames for {q_ip} ({q_mac}) on {iface}: "

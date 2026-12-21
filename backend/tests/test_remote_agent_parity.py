@@ -655,3 +655,95 @@ def test_agent_heartbeat_exposes_l2_enforcer_telemetry_and_multi_subnet_quaranti
     finally:
         clear_agent_registry()
         app.dependency_overrides.clear()
+
+
+def test_ipv6_ndp_quarantine_frames_rfc4861_and_dual_stack_probe(monkeypatch):
+    import struct
+    from backend.app.services import l2_quarantine
+
+    # 1. Verify RFC 4861 frame layout in both l2_quarantine and netops_probe
+    pkt = l2_quarantine._build_ndp_na_packet(
+        eth_src_mac="CC:CC:CC:CC:CC:10",
+        eth_dst_mac="BB:BB:BB:BB:BB:74",
+        src_ipv6="fe80::1",
+        dst_ipv6="ff02::1",
+        target_ipv6="fe80::1",
+        target_link_mac="CC:CC:CC:CC:CC:10",
+        is_router=True,
+        solicited=False,
+        override=True,
+    )
+    assert len(pkt) == 86
+    eth_type = struct.unpack("!H", pkt[12:14])[0]
+    assert eth_type == 0x86DD
+    next_hdr, hop_limit = struct.unpack("!BB", pkt[20:22])
+    assert next_hdr == 58  # ICMPv6
+    assert hop_limit == 255  # Mandatory RFC 4861 Hop Limit
+    icmp_type, icmp_code = struct.unpack("!BB", pkt[54:56])
+    assert icmp_type == 136  # Neighbor Advertisement
+    assert icmp_code == 0
+
+    # 2. Verify remote probe on 192.168.8.0/24 dispatches BOTH IPv4 ARP and IPv6 NDP for 192.168.8.174
+    monkeypatch.setattr(netops_probe.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(netops_probe, "_windows_l2_capable", lambda: (True, None))
+    monkeypatch.setattr(
+        netops_probe,
+        "get_arp_table",
+        lambda: {"192.168.8.1": "AA:AA:AA:AA:AA:01", "192.168.8.174": "BB:BB:BB:BB:BB:74"},
+    )
+    monkeypatch.setattr(
+        netops_probe,
+        "_get_ipv6_gateways_and_neighbors_probe",
+        lambda: (["fe80::1"], {"BB:BB:BB:BB:BB:74": ["fe80::74", "2c0f:fe38::174"]}),
+    )
+    arp_calls = []
+    v6_calls = []
+    monkeypatch.setattr(
+        netops_probe,
+        "_send_arp_frames_windows",
+        lambda iface, frames, iface_ip=None, iface_mac=None: arp_calls.append((iface, len(frames))) or True,
+    )
+    monkeypatch.setattr(
+        netops_probe,
+        "_send_ipv6_frames_windows",
+        lambda iface, frames, iface_ip=None, iface_mac=None: v6_calls.append((iface, frames)) or True,
+    )
+    monkeypatch.setattr(
+        netops_probe.threading,
+        "Thread",
+        lambda *a, **kw: type("T", (), {"start": lambda self: None, "is_alive": lambda self: True})(),
+    )
+
+    netops_probe._lan_q_targets.clear()
+    netops_probe._lan_gw_mac_cache.clear()
+    net_info = {
+        "default_gateway": "192.168.8.1",
+        "interfaces": [
+            {
+                "interface": "wlan0",
+                "os_interface": "Wi-Fi",
+                "ip": "192.168.8.100",
+                "mac": "CC:CC:CC:CC:CC:10",
+                "network": "192.168.8.0/24",
+                "gateway": "192.168.8.1",
+                "is_default": True,
+                "is_virtual": False,
+            }
+        ],
+    }
+    netops_probe._sync_remote_lan_quarantine(
+        {
+            "quarantined_devices": [{"ip_address": "192.168.8.174", "mac_address": "BB:BB:BB:BB:BB:74", "device_type": "computer"}],
+            "allowed_devices": [],
+        },
+        net_info,
+    )
+    assert "192.168.8.174" in netops_probe._lan_q_targets
+    assert len(arp_calls) == 3
+    assert len(v6_calls) == 3
+    assert all(len(f) == 86 for f in v6_calls[0][1])
+
+    # Restoring must dispatch both ARP and IPv6 NDP restoration frames
+    v6_calls.clear()
+    netops_probe._restore_all_remote_lan_quarantines()
+    assert len(v6_calls) == 3

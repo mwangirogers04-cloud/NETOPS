@@ -211,6 +211,129 @@ def _build_arp_packet(
     return eth_header + arp_payload
 
 
+def _ipv6_icmp_checksum(src_ip6: bytes, dst_ip6: bytes, icmp_payload: bytes) -> int:
+    """Compute RFC 4443 / RFC 8200 ICMPv6 checksum over IPv6 pseudo-header + payload."""
+    pseudo = src_ip6 + dst_ip6 + struct.pack("!I3xB", len(icmp_payload), 58)
+    data = pseudo + icmp_payload
+    if len(data) % 2:
+        data += b"\x00"
+    total = 0
+    for i in range(0, len(data), 2):
+        total += (data[i] << 8) + data[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _mac_to_eui64_link_local(mac_str: str | None) -> str | None:
+    """Derive RFC 4291 EUI-64 IPv6 link-local address (fe80::...) from a MAC address."""
+    if not mac_str:
+        return None
+    try:
+        b = _mac_to_bytes(mac_str)
+        if len(b) != 6:
+            return None
+        eui = bytes([b[0] ^ 0x02, b[1], b[2], 0xFF, 0xFE, b[3], b[4], b[5]])
+        ip6_bytes = b"\xfe\x80" + b"\x00" * 6 + eui
+        return socket.inet_ntop(socket.AF_INET6, ip6_bytes)
+    except Exception:
+        return None
+
+
+def _build_ndp_na_packet(
+    eth_src_mac: str,
+    eth_dst_mac: str,
+    src_ipv6: str,
+    dst_ipv6: str,
+    target_ipv6: str,
+    target_link_mac: str,
+    *,
+    is_router: bool = True,
+    solicited: bool = False,
+    override: bool = True,
+) -> bytes:
+    """
+    Construct a raw 86-byte Ethernet (0x86DD) + IPv6 + ICMPv6 Neighbor Advertisement (Type 136).
+    Hop Limit MUST be 255 per RFC 4861 Section 7.1.2.
+    """
+    eth_hdr = struct.pack("!6s6sH", _mac_to_bytes(eth_dst_mac), _mac_to_bytes(eth_src_mac), 0x86DD)
+    src_b = socket.inet_pton(socket.AF_INET6, src_ipv6.split("%")[0].strip())
+    dst_b = socket.inet_pton(socket.AF_INET6, dst_ipv6.split("%")[0].strip())
+    tgt_b = socket.inet_pton(socket.AF_INET6, target_ipv6.split("%")[0].strip())
+
+    flags = 0
+    if is_router:
+        flags |= 0x80000000
+    if solicited:
+        flags |= 0x40000000
+    if override:
+        flags |= 0x20000000
+
+    # Option 2: Target Link-Layer Address (type=2, length=1 unit of 8 bytes, 6-byte MAC)
+    tlla_opt = struct.pack("!BB6s", 2, 1, _mac_to_bytes(target_link_mac))
+    icmp_zero = struct.pack("!BBHI16s", 136, 0, 0, flags, tgt_b) + tlla_opt
+    csum = _ipv6_icmp_checksum(src_b, dst_b, icmp_zero)
+    icmp_payload = struct.pack("!BBHI16s", 136, 0, csum, flags, tgt_b) + tlla_opt
+
+    # IPv6 header: version=6, tc=0, flow=0, payload_len=32, next_hdr=58 (ICMPv6), hop_limit=255
+    ip6_hdr = struct.pack("!IHBB16s16s", 0x60000000, len(icmp_payload), 58, 255, src_b, dst_b)
+    return eth_hdr + ip6_hdr + icmp_payload
+
+
+def _get_ipv6_default_gateways() -> dict[str, list[str]]:
+    """Return {iface: [gw_ipv6_ll, ...]} from Linux IPv6 default routes."""
+    result: dict[str, list[str]] = {}
+    try:
+        res = subprocess.run(
+            ["ip", "-6", "route", "show", "default"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if "via" in parts and "dev" in parts:
+                gw6 = parts[parts.index("via") + 1].split("%")[0].strip()
+                iface = parts[parts.index("dev") + 1].strip()
+                if gw6 and ":" in gw6:
+                    bucket = result.setdefault(iface, [])
+                    if gw6 not in bucket:
+                        bucket.append(gw6)
+    except Exception:
+        pass
+    return result
+
+
+def _get_ipv6_neighbors_by_mac() -> dict[str, list[str]]:
+    """Return {MAC_UPPER: [ipv6_addr, ...]} from the Linux IPv6 neighbor table."""
+    mapping: dict[str, list[str]] = {}
+    try:
+        res = subprocess.run(
+            ["ip", "-6", "neigh", "show"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2,
+        )
+        for line in res.stdout.splitlines():
+            if "FAILED" in line or "INCOMPLETE" in line:
+                continue
+            parts = line.split()
+            if len(parts) >= 5 and "lladdr" in parts:
+                ip6 = parts[0].split("%")[0].strip()
+                idx = parts.index("lladdr")
+                if idx + 1 < len(parts) and ":" in ip6:
+                    mac_addr = parts[idx + 1].strip().upper()
+                    if len(mac_addr) == 17:
+                        bucket = mapping.setdefault(mac_addr, [])
+                        if ip6 not in bucket:
+                            bucket.append(ip6)
+    except Exception:
+        pass
+    return mapping
+
+
 def _get_interface_mac_and_ip(iface: str) -> tuple[str | None, str | None]:
     mac = None
     ip = None
@@ -351,6 +474,8 @@ def _get_active_gateways() -> list[dict]:
     Only active interfaces with operational link carrier are used.
     """
     neigh_map = _get_neighbor_mac_map()
+    gw6_by_iface = _get_ipv6_default_gateways()
+    v6_by_mac = _get_ipv6_neighbors_by_mac()
     gateways: list[dict] = []
     seen: set[tuple[str, str]] = set()
 
@@ -381,12 +506,22 @@ def _get_active_gateways() -> list[dict]:
                 elif gw_mac and gw_ip not in _cached_gateway_macs:
                     _cached_gateway_macs[gw_ip] = gw_mac
                 if iface_mac and iface_ip:
+                    gw_v6_list: list[str] = list(gw6_by_iface.get(iface, []))
+                    if gw_mac:
+                        for cand_v6 in v6_by_mac.get(gw_mac, []):
+                            if cand_v6.lower().startswith("fe80:") and cand_v6 not in gw_v6_list:
+                                gw_v6_list.append(cand_v6)
+                        if not gw_v6_list:
+                            eui_gw = _mac_to_eui64_link_local(gw_mac)
+                            if eui_gw:
+                                gw_v6_list.append(eui_gw)
                     gateways.append({
                         "interface": iface,
                         "iface_mac": iface_mac,
                         "iface_ip": iface_ip,
                         "gw_ip": gw_ip,
                         "gw_mac": gw_mac,
+                        "gw_ipv6_addrs": gw_v6_list,
                     })
     except Exception:
         pass
@@ -652,6 +787,140 @@ def _send_arp_frames(iface: str, frames: list[bytes]) -> None:
         logger.debug(f"Raw ARP send on {iface} note: {exc}")
 
 
+def _send_ipv6_frames(iface: str, frames: list[bytes]) -> None:
+    if not frames:
+        return
+    try:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x86DD))
+        try:
+            sock.bind((iface, 0))
+            for frame in frames:
+                sock.send(frame)
+        finally:
+            sock.close()
+    except Exception as exc:
+        logger.debug(f"Raw IPv6 NDP send on {iface} note: {exc}")
+
+
+def _build_ndp_quarantine_frames_for_target(
+    clean_mac: str,
+    gw: dict,
+    target_ipv6_addrs: list[str] | None = None,
+) -> list[bytes]:
+    """
+    Build strictly unicast (eth_dst=clean_mac or gw_mac) ICMPv6 Neighbor Advertisement
+    poison frames so dual-stack Windows/Android/iOS devices cannot bypass IPv4 ARP quarantine
+    over IPv6 (e.g. Huawei/Safaricom 4G/5G routers on 192.168.8.0/24).
+    """
+    iface_mac = gw.get("iface_mac")
+    gw_mac = gw.get("gw_mac")
+    gw_v6_list = gw.get("gw_ipv6_addrs") or []
+    if not iface_mac or not clean_mac or not gw_v6_list:
+        return []
+
+    frames: list[bytes] = []
+    t_v6s = list(target_ipv6_addrs or [])
+    for gw_v6 in gw_v6_list[:2]:
+        try:
+            # Unicast L2 to target_mac with ip6_dst=ff02::1 (updates target's gateway cache even without knowing target's IPv6)
+            frames.append(
+                _build_ndp_na_packet(
+                    eth_src_mac=iface_mac,
+                    eth_dst_mac=clean_mac,
+                    src_ipv6=gw_v6,
+                    dst_ipv6="ff02::1",
+                    target_ipv6=gw_v6,
+                    target_link_mac=iface_mac,
+                    is_router=True,
+                    solicited=False,
+                    override=True,
+                )
+            )
+            # Direct unicast to target's known link-local IPv6 if present
+            for tv6 in t_v6s[:2]:
+                if tv6.lower().startswith("fe80:"):
+                    frames.append(
+                        _build_ndp_na_packet(
+                            eth_src_mac=iface_mac,
+                            eth_dst_mac=clean_mac,
+                            src_ipv6=gw_v6,
+                            dst_ipv6=tv6,
+                            target_ipv6=gw_v6,
+                            target_link_mac=iface_mac,
+                            is_router=True,
+                            solicited=True,
+                            override=True,
+                        )
+                    )
+            # Tell gateway router that target's IPv6 address(es) are at our MAC
+            if gw_mac and gw_mac != clean_mac:
+                for tv6 in t_v6s[:3]:
+                    frames.append(
+                        _build_ndp_na_packet(
+                            eth_src_mac=iface_mac,
+                            eth_dst_mac=gw_mac,
+                            src_ipv6=tv6,
+                            dst_ipv6=gw_v6,
+                            target_ipv6=tv6,
+                            target_link_mac=iface_mac,
+                            is_router=False,
+                            solicited=True,
+                            override=True,
+                        )
+                    )
+        except Exception:
+            continue
+    return frames
+
+
+def _build_ndp_restore_frames_for_target(
+    clean_mac: str,
+    gw: dict,
+    target_ipv6_addrs: list[str] | None = None,
+) -> list[bytes]:
+    """Build authentic ICMPv6 Neighbor Advertisement frames restoring IPv6 connectivity."""
+    iface_mac = gw.get("iface_mac")
+    gw_mac = gw.get("gw_mac")
+    gw_v6_list = gw.get("gw_ipv6_addrs") or []
+    if not iface_mac or not gw_mac or not clean_mac or not gw_v6_list:
+        return []
+
+    frames: list[bytes] = []
+    t_v6s = list(target_ipv6_addrs or [])
+    for gw_v6 in gw_v6_list[:2]:
+        try:
+            frames.append(
+                _build_ndp_na_packet(
+                    eth_src_mac=iface_mac,
+                    eth_dst_mac=clean_mac,
+                    src_ipv6=gw_v6,
+                    dst_ipv6="ff02::1",
+                    target_ipv6=gw_v6,
+                    target_link_mac=gw_mac,
+                    is_router=True,
+                    solicited=False,
+                    override=True,
+                )
+            )
+            for tv6 in t_v6s[:3]:
+                frames.append(
+                    _build_ndp_na_packet(
+                        eth_src_mac=iface_mac,
+                        eth_dst_mac=gw_mac,
+                        src_ipv6=tv6,
+                        dst_ipv6=gw_v6,
+                        target_ipv6=tv6,
+                        target_link_mac=clean_mac,
+                        is_router=False,
+                        solicited=True,
+                        override=True,
+                    )
+                )
+        except Exception:
+            continue
+    return frames
+
+
 def _is_carrier_up(iface: str) -> bool:
     """Check if the physical network interface link carrier is active."""
     try:
@@ -772,6 +1041,7 @@ def _continuous_quarantine_worker() -> None:
     logger.info("NETOPS Layer 2 continuous quarantine background worker started.")
     last_gw_refresh = 0.0
     cached_gateways: list[dict] = []
+    cached_v6_neigh: dict[str, list[str]] = {}
 
     while _worker_running:
         try:
@@ -785,6 +1055,7 @@ def _continuous_quarantine_worker() -> None:
             now = time.time()
             if now - last_gw_refresh > 10.0 or not cached_gateways:
                 cached_gateways = _get_active_gateways()
+                cached_v6_neigh = _get_ipv6_neighbors_by_mac()
                 last_gw_refresh = now
 
             if not cached_gateways:
@@ -799,6 +1070,7 @@ def _continuous_quarantine_worker() -> None:
                     continue
 
                 req_iface = info.get("interface") or _get_target_interface(target_ip)
+                target_v6s = cached_v6_neigh.get(clean_mac, [])
 
                 for gw in _select_gateways_for_target(cached_gateways, target_ip, req_iface):
                     iface = gw["interface"]
@@ -807,6 +1079,9 @@ def _continuous_quarantine_worker() -> None:
 
                     frames = _build_quarantine_frames_for_target(target_ip, clean_mac, gw)
                     _send_arp_frames(iface, frames)
+                    ndp_frames = _build_ndp_quarantine_frames_for_target(clean_mac, gw, target_v6s)
+                    if ndp_frames:
+                        _send_ipv6_frames(iface, ndp_frames)
 
         except Exception as exc:
             logger.debug(f"Continuous quarantine worker exception: {exc}")
@@ -899,15 +1174,19 @@ def quarantine_device_l2(
     except Exception:
         pass
 
-    # 5. Immediate rapid burst for instantaneous (< 20ms) severance
+    # 5. Immediate rapid burst for instantaneous (< 20ms) severance (IPv4 ARP + IPv6 NDP)
+    target_v6s = _get_ipv6_neighbors_by_mac().get(clean_mac, [])
     for gw in matched_gateways:
         iface = gw["interface"]
         if clean_ip == gw["iface_ip"] or clean_mac == gw["iface_mac"]:
             continue
 
         frames = _build_quarantine_frames_for_target(clean_ip, clean_mac, gw)
+        ndp_frames = _build_ndp_quarantine_frames_for_target(clean_mac, gw, target_v6s)
         for _ in range(max(1, burst)):
             _send_arp_frames(iface, frames)
+            if ndp_frames:
+                _send_ipv6_frames(iface, ndp_frames)
             if burst > 1:
                 time.sleep(0.01)
 
@@ -964,8 +1243,9 @@ def restore_device_l2(
     except Exception:
         pass
 
-    # 4. Restore true ARP mapping between gateway and target device across all active interfaces
+    # 4. Restore true ARP & IPv6 NDP mapping between gateway and target device across all active interfaces
     gateways = _get_active_gateways()
+    target_v6s = _get_ipv6_neighbors_by_mac().get(clean_mac, [])
     bcast_mac = "FF:FF:FF:FF:FF:FF"
     zero_mac = "00:00:00:00:00:00"
 
@@ -992,9 +1272,12 @@ def restore_device_l2(
             _build_arp_packet(clean_mac, bcast_mac, 2, clean_mac, clean_ip, bcast_mac, clean_ip),
             _build_arp_packet(clean_mac, bcast_mac, 1, clean_mac, clean_ip, zero_mac, clean_ip),
         ]
+        ndp_restore = _build_ndp_restore_frames_for_target(clean_mac, gw, target_v6s)
 
         for _ in range(max(1, burst)):
             _send_arp_frames(iface, frames)
+            if ndp_restore:
+                _send_ipv6_frames(iface, ndp_restore)
             if burst > 1:
                 time.sleep(0.01)
 
