@@ -666,27 +666,14 @@ def sync_to_cloud(
                 if d.get("ip_address") and d.get("mac_address") and d.get("ip_address") not in current_quarantined_ips
             }
 
-            # 0. Universal Host Firewall Enforcement (Router-Agnostic for this machine)
+            # 0. Universal Host Firewall Protection: the machine running NETOPS cloud_sync must NEVER be self-quarantined
             if host_firewall is not None:
-                local_ips = set()
                 try:
-                    res = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, check=False)
-                    for l in res.stdout.splitlines():
-                        pts = l.split()
-                        if len(pts) >= 4 and "/" in pts[3]:
-                            local_ips.add(pts[3].split("/")[0])
+                    if host_firewall.is_host_quarantined():
+                        logger.info("[🛡️ NETOPS HOST PROTECTED] This machine is running NETOPS. Releasing host firewall quarantine...")
+                        host_firewall.release_host()
                 except Exception:
                     pass
-
-                should_quarantine_self = any(lip in current_quarantined_ips for lip in local_ips)
-                if should_quarantine_self:
-                    if not host_firewall.is_host_quarantined():
-                        logger.info("[🔒 HOST QUARANTINE] Central console quarantined this host. Engaging host firewall...")
-                        host_firewall.quarantine_host(server_url)
-                else:
-                    if host_firewall.is_host_quarantined():
-                        logger.info("[🔓 HOST RESTORE] Central console allowed this host. Releasing host firewall...")
-                        host_firewall.release_host()
 
             # Reconcile local DB states so locally allowed devices are never re-quarantined
             local_db_devs = _get_local_db_devices()

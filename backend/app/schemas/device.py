@@ -39,6 +39,7 @@ class DeviceResponse(DeviceCreate):
     internet_access_authorized: bool
 
     access_decision: str | None = None
+    is_netops_host: bool = False
 
     update_status: str | None = None
     pending_updates: int | None = None

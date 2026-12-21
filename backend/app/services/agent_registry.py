@@ -27,6 +27,27 @@ _pending_troubleshoot_commands: dict[str, list[dict[str, Any]]] = {}
 _troubleshoot_waiters: dict[str, dict[str, Any]] = {}
 
 
+def _normalize_mac(mac: str | None) -> str | None:
+    if not mac or not isinstance(mac, str):
+        return None
+    clean = mac.strip().upper().replace("-", ":")
+    parts = clean.split(":")
+    if len(parts) != 6:
+        return None
+    try:
+        norm = ":".join(f"{int(p, 16):02X}" for p in parts)
+    except Exception:
+        return None
+    if norm in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+        return None
+    return norm
+
+
+def _is_synthetic_mac(mac: str | None) -> bool:
+    norm = _normalize_mac(mac)
+    return bool(norm and norm.startswith("02:00:"))
+
+
 def _is_private_ipv4_cidr(cidr: str | None) -> bool:
     if not cidr or "/" not in str(cidr):
         return False
@@ -64,6 +85,7 @@ def _sanitize_interfaces(interfaces: list[dict[str, Any]] | None) -> list[dict[s
         clean.append({
             "interface": iface_name,
             "ip": item.get("ip"),
+            "mac": _normalize_mac(item.get("mac") or item.get("mac_address")),
             "cidr": item.get("cidr") or net,
             "network": net,
             "is_virtual": bool(item.get("is_virtual", False)),
@@ -144,6 +166,25 @@ def register_agent_heartbeat(
         if not gw_resolved:
             gw_resolved = primary.get("gateway")
 
+    host_ips_list: list[str] = []
+    host_macs_list: list[str] = []
+    for raw_if in (interfaces or []):
+        if not isinstance(raw_if, dict):
+            continue
+        if raw_if.get("is_virtual"):
+            continue
+        ip_val = str(raw_if.get("ip") or raw_if.get("ip_address") or "").strip()
+        if ip_val and ip_val not in host_ips_list:
+            try:
+                ip_obj = ipaddress.ip_address(ip_val)
+                if ip_obj.version == 4 and ip_obj.is_private and not ip_obj.is_loopback:
+                    host_ips_list.append(ip_val)
+            except Exception:
+                pass
+        mac_val = _normalize_mac(raw_if.get("mac") or raw_if.get("mac_address"))
+        if mac_val and not _is_synthetic_mac(mac_val) and mac_val not in host_macs_list:
+            host_macs_list.append(mac_val)
+
     now = time.time()
     with _registry_lock:
         existing = _agents.get(clean_agent_id, {})
@@ -168,6 +209,8 @@ def register_agent_heartbeat(
             "default_gateway": gw_resolved or existing.get("default_gateway"),
             "active_ssid": ssid_resolved or existing.get("active_ssid"),
             "interfaces": clean_interfaces or existing.get("interfaces", []),
+            "host_ips": host_ips_list or list(existing.get("host_ips") or []),
+            "host_macs": host_macs_list or list(existing.get("host_macs") or []),
             "client_public_ip": (client_public_ip or "").strip() or existing.get("client_public_ip"),
             "l2_enforcer_ready": resolved_l2_ready,
             "l2_enforcer_method": l2_enforcer_method or existing.get("l2_enforcer_method"),
@@ -496,6 +539,58 @@ def wait_for_troubleshoot_completion(request_id: str, timeout: float = 25.0) -> 
     if completed and final_waiter and final_waiter.get("result"):
         return final_waiter["result"]
     return None
+
+
+def is_connected_netops_host(
+    *,
+    ip_address: str | None = None,
+    mac_address: str | None = None,
+    owner_id: int | None = None,
+) -> bool:
+    """
+    Return True if the given IP/MAC belongs to a machine currently running
+    and connected to NETOPS (e.g. netops_probe.py / remote connector).
+    Matches real hardware MACs uniquely, or private IP scoped to the same owner
+    when the MAC does not conflict with a different physical NIC.
+    """
+    clean_ip = (ip_address or "").strip() or None
+    norm_mac = _normalize_mac(mac_address)
+    real_mac = norm_mac if (norm_mac and not _is_synthetic_mac(norm_mac)) else None
+    if not clean_ip and not real_mac:
+        return False
+
+    now = time.time()
+    with _registry_lock:
+        _prune_stale_unlocked(now)
+        for rec in _agents.values():
+            age = now - float(rec.get("last_seen", 0))
+            if age > AGENT_ONLINE_TTL_SECONDS:
+                continue
+
+            rec_macs = set(rec.get("host_macs") or [])
+            for iface in rec.get("interfaces") or []:
+                m = _normalize_mac(iface.get("mac"))
+                if m and not _is_synthetic_mac(m):
+                    rec_macs.add(m)
+
+            if real_mac and real_mac in rec_macs:
+                return True
+
+            rec_ips = set(rec.get("host_ips") or [])
+            for iface in rec.get("interfaces") or []:
+                if iface.get("ip"):
+                    rec_ips.add(str(iface["ip"]).strip())
+
+            if clean_ip and clean_ip in rec_ips:
+                # If both the device and agent have real hardware MACs and they differ,
+                # this is a different physical machine on another LAN with the same RFC1918 IP.
+                if real_mac and rec_macs and real_mac not in rec_macs:
+                    continue
+                rec_owner = rec.get("owner_id")
+                if owner_id is None or rec_owner is None or rec_owner == owner_id:
+                    return True
+
+    return False
 
 
 def clear_agent_registry() -> None:

@@ -15,6 +15,7 @@ from ..services.agent_registry import (
     complete_scan_command,
     get_best_online_agent,
     get_online_agents,
+    is_connected_netops_host,
     pop_pending_patch_scan_commands,
     pop_pending_scan_commands,
     pop_pending_troubleshoot_commands,
@@ -197,6 +198,8 @@ def get_local_subnets(
                 "l2_active_targets": matched_agent.get("l2_active_targets", 0),
                 "l2_active_ips": matched_agent.get("l2_active_ips", []),
                 "is_elevated": matched_agent.get("is_elevated"),
+                "host_ips": matched_agent.get("host_ips", []),
+                "host_macs": matched_agent.get("host_macs", []),
             },
             "connected_agents_count": len(all_online),
             "interfaces": agent_ifaces or base.get("interfaces", []),
@@ -268,6 +271,8 @@ def list_connected_agents(
                 "l2_active_targets": a.get("l2_active_targets", 0),
                 "l2_active_ips": a.get("l2_active_ips", []),
                 "is_elevated": a.get("is_elevated"),
+                "host_ips": a.get("host_ips", []),
+                "host_macs": a.get("host_macs", []),
             }
             for a in agents
         ],
@@ -364,6 +369,97 @@ def _build_linux_update_commands(db: Session) -> list[dict]:
     ]
 
 
+def _normalize_agent_mac(mac: str | None) -> str | None:
+    if not mac or not isinstance(mac, str):
+        return None
+    clean = mac.strip().upper().replace("-", ":")
+    parts = clean.split(":")
+    if len(parts) != 6:
+        return None
+    try:
+        norm = ":".join(f"{int(p, 16):02X}" for p in parts)
+    except Exception:
+        return None
+    if norm in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+        return None
+    return norm
+
+
+def _extract_agent_host_identities(interfaces: list[dict] | None) -> tuple[set[str], set[str]]:
+    """Extract the calling agent host's own private IPs and real hardware MACs."""
+    ips: set[str] = set()
+    macs: set[str] = set()
+    for iface in (interfaces or []):
+        if not isinstance(iface, dict) or iface.get("is_virtual"):
+            continue
+        ip_val = str(iface.get("ip") or iface.get("ip_address") or "").strip()
+        if ip_val and is_private_lan_ip(ip_val):
+            ips.add(ip_val)
+        mac_val = _normalize_agent_mac(iface.get("mac") or iface.get("mac_address"))
+        if mac_val and not mac_val.startswith("02:00:"):
+            macs.add(mac_val)
+    return ips, macs
+
+
+def _ensure_connected_agent_device_allowed(
+    db: Session,
+    *,
+    owner_id: int | None,
+    agent_ips: set[str],
+    agent_macs: set[str],
+) -> None:
+    """
+    Guarantee that the machine actively running NETOPS (the connected probe host)
+    is never quarantined or denied internet access in the database.
+    """
+    if not agent_ips and not agent_macs:
+        return
+    from ..services.vlan_policy import get_vlan_for_device_type
+
+    match_clauses = []
+    if agent_ips:
+        match_clauses.append(Device.ip_address.in_(list(agent_ips)))
+    if agent_macs:
+        mac_variants = list(agent_macs) + [m.replace(":", "") for m in agent_macs]
+        match_clauses.append(func.upper(Device.mac_address).in_(mac_variants))
+    if not match_clauses:
+        return
+
+    query = select(Device).where(or_(*match_clauses))
+    if owner_id is not None:
+        query = query.where(or_(Device.owner_id == owner_id, Device.owner_id.is_(None)))
+
+    candidates = db.scalars(query).all()
+    changed = False
+    for dev in candidates:
+        dev_mac = _normalize_agent_mac(dev.mac_address)
+        real_dev_mac = dev_mac if (dev_mac and not dev_mac.startswith("02:00:")) else None
+        # Avoid touching a different physical NIC on another site that happens to share a private IP
+        if real_dev_mac and agent_macs and real_dev_mac not in agent_macs:
+            continue
+        expected_type = dev.device_type if (dev.device_type and dev.device_type != "unknown") else "computer"
+        expected_vlan = get_vlan_for_device_type(expected_type)
+        if not expected_vlan or expected_vlan == 90:
+            expected_type = "computer"
+            expected_vlan = 20
+        if (
+            dev.approval_status != "approved"
+            or not dev.internet_access_authorized
+            or dev.enforcement_status != "allowed"
+            or dev.vlan_id != expected_vlan
+            or dev.status != "online"
+        ):
+            dev.approval_status = "approved"
+            dev.internet_access_authorized = True
+            dev.enforcement_status = "allowed"
+            dev.device_type = expected_type
+            dev.vlan_id = expected_vlan
+            dev.status = "online"
+            changed = True
+    if changed:
+        db.commit()
+
+
 def _build_site_enforcement_state(
     db: Session,
     *,
@@ -371,8 +467,16 @@ def _build_site_enforcement_state(
     site_name: str,
     network: str | None,
     interfaces: list[dict] | None = None,
+    exempt_ips: set[str] | None = None,
+    exempt_macs: set[str] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Compute quarantined devices, allowed devices, and pending reboot commands for an agent."""
+    host_exempt_ips = set(exempt_ips or ())
+    host_exempt_macs = {_normalize_agent_mac(m) for m in (exempt_macs or ()) if _normalize_agent_mac(m)}
+    if interfaces:
+        if_ips, if_macs = _extract_agent_host_identities(interfaces)
+        host_exempt_ips.update(if_ips)
+        host_exempt_macs.update(if_macs)
     net_match = [func.lower(Device.network_name) == site_name.lower()]
     if site_name.lower() == "home network":
         net_match.append(Device.network_name.is_(None))
@@ -440,6 +544,15 @@ def _build_site_enforcement_state(
         if not d.ip_address:
             continue
         ip = d.ip_address.strip()
+        dev_mac = _normalize_agent_mac(d.mac_address)
+        real_dev_mac = dev_mac if (dev_mac and not dev_mac.startswith("02:00:")) else None
+        # Never place the machine currently running NETOPS into quarantined_devices
+        if (
+            (real_dev_mac and real_dev_mac in host_exempt_macs)
+            or (ip in host_exempt_ips and not (real_dev_mac and host_exempt_macs and real_dev_mac not in host_exempt_macs))
+            or is_connected_netops_host(ip_address=ip, mac_address=dev_mac, owner_id=owner_id)
+        ):
+            continue
         if ip not in seen_q:
             seen_q[ip] = {
                 "ip_address": ip,
@@ -1103,12 +1216,23 @@ def agent_heartbeat(
     site_name = (request.network_name or "").strip() or reg.get("network_name") or (
         "Home Network" if "192.168.0." in effective_net else "Remote Network"
     )
+
+    hb_exempt_ips, hb_exempt_macs = _extract_agent_host_identities(request.interfaces or reg.get("interfaces"))
+    _ensure_connected_agent_device_allowed(
+        db,
+        owner_id=owner_id,
+        agent_ips=hb_exempt_ips,
+        agent_macs=hb_exempt_macs,
+    )
+
     quarantined_devices, allowed_devices, reboot_commands = _build_site_enforcement_state(
         db,
         owner_id=owner_id,
         site_name=site_name,
         network=effective_net,
         interfaces=reg.get("interfaces") or request.interfaces,
+        exempt_ips=hb_exempt_ips,
+        exempt_macs=hb_exempt_macs,
     )
     scan_commands = pop_pending_scan_commands(reg["agent_id"])
     patch_scan_commands = pop_pending_patch_scan_commands(reg["agent_id"])
@@ -1203,6 +1327,41 @@ def sync_agent_devices(
                 rd["network_name"] = site_name
 
         clean_iface = request.interface.strip() if request.interface and request.interface.strip() else None
+
+        # Register / refresh live agent session BEFORE saving devices so the machine
+        # running NETOPS is recognized immediately and never quarantined on discovery.
+        header_ip = _extract_request_ip(http_request)
+        client_public_ip = header_ip if _is_remote_public_ip(header_ip) else None
+        agent_key = request.agent_id or (
+            f"agent-{owner_id}-{request.hostname}" if request.hostname else None
+        )
+        scan_commands: list[dict] = []
+        reg_interfaces = request.interfaces
+        if agent_key or request.interfaces or request.hostname:
+            reg = register_agent_heartbeat(
+                agent_id=agent_key or f"agent-{owner_id}-{effective_network}",
+                owner_id=owner_id,
+                hostname=request.hostname,
+                os_name=request.os_name,
+                network=effective_network,
+                network_name=site_name,
+                interface=clean_iface,
+                interfaces=request.interfaces,
+                default_gateway=request.default_gateway,
+                active_ssid=request.active_ssid,
+                client_public_ip=client_public_ip,
+                l2_enforcer_ready=request.l2_enforcer_ready,
+                l2_enforcer_method=request.l2_enforcer_method,
+                l2_enforcer_error=request.l2_enforcer_error,
+                l2_active_targets=request.l2_active_targets,
+                l2_active_ips=request.l2_active_ips,
+                is_elevated=request.is_elevated,
+            )
+            scan_commands = pop_pending_scan_commands(reg["agent_id"])
+            reg_interfaces = reg.get("interfaces") or request.interfaces
+
+        sync_exempt_ips, sync_exempt_macs = _extract_agent_host_identities(request.interfaces or reg_interfaces)
+
         saved = save_discovered_devices(
             raw_devices,
             db=db,
@@ -1210,15 +1369,17 @@ def sync_agent_devices(
             owner_id=owner_id,
             network_name=site_name,
             mark_missing_offline=False,
+            exempt_ips=sync_exempt_ips,
+            exempt_macs=sync_exempt_macs,
         )
 
         # Synchronize local authorization/approval states reported by on-prem agent
         for rd in raw_devices:
-            mac_clean = (rd.get("mac_address") or "").replace(":", "").replace("-", "").upper()
-            if not mac_clean:
+            mac_norm = _normalize_agent_mac(rd.get("mac_address"))
+            if not mac_norm:
                 continue
             if rd.get("approval_status") == "approved" and rd.get("internet_access_authorized") is True:
-                dev_obj = db.scalar(select(Device).where(func.upper(Device.mac_address) == mac_clean))
+                dev_obj = db.scalar(select(Device).where(func.upper(Device.mac_address) == mac_norm))
                 if dev_obj:
                     dev_obj.approval_status = "approved"
                     dev_obj.internet_access_authorized = True
@@ -1228,12 +1389,19 @@ def sync_agent_devices(
                         dev_obj.vlan_id = get_vlan_for_device_type(dev_obj.device_type) or 20
                     dev_obj.status = "online"
             elif rd.get("enforcement_status") == "quarantined" and rd.get("internet_access_authorized") is False:
-                dev_obj = db.scalar(select(Device).where(func.upper(Device.mac_address) == mac_clean))
+                dev_obj = db.scalar(select(Device).where(func.upper(Device.mac_address) == mac_norm))
                 if dev_obj and dev_obj.approval_status != "approved":
                     dev_obj.internet_access_authorized = False
                     dev_obj.enforcement_status = "quarantined"
 
         db.commit()
+
+        _ensure_connected_agent_device_allowed(
+            db,
+            owner_id=owner_id,
+            agent_ips=sync_exempt_ips,
+            agent_macs=sync_exempt_macs,
+        )
 
         net_match = [func.lower(Device.network_name) == site_name.lower()]
         if site_name.lower() == "home network":
@@ -1277,35 +1445,6 @@ def sync_agent_devices(
         if status_changed:
             db.commit()
 
-        # Register / refresh live agent session in registry
-        header_ip = _extract_request_ip(http_request)
-        client_public_ip = header_ip if _is_remote_public_ip(header_ip) else None
-        agent_key = request.agent_id or (
-            f"agent-{owner_id}-{request.hostname}" if request.hostname else None
-        )
-        scan_commands: list[dict] = []
-        if agent_key or request.interfaces or request.hostname:
-            reg = register_agent_heartbeat(
-                agent_id=agent_key or f"agent-{owner_id}-{effective_network}",
-                owner_id=owner_id,
-                hostname=request.hostname,
-                os_name=request.os_name,
-                network=effective_network,
-                network_name=site_name,
-                interface=clean_iface,
-                interfaces=request.interfaces,
-                default_gateway=request.default_gateway,
-                active_ssid=request.active_ssid,
-                client_public_ip=client_public_ip,
-                l2_enforcer_ready=request.l2_enforcer_ready,
-                l2_enforcer_method=request.l2_enforcer_method,
-                l2_enforcer_error=request.l2_enforcer_error,
-                l2_active_targets=request.l2_active_targets,
-                l2_active_ips=request.l2_active_ips,
-                is_elevated=request.is_elevated,
-            )
-            scan_commands = pop_pending_scan_commands(reg["agent_id"])
-
         if request.scan_request_id:
             complete_scan_command(
                 scan_request_id=request.scan_request_id,
@@ -1322,6 +1461,8 @@ def sync_agent_devices(
             site_name=site_name,
             network=effective_network,
             interfaces=request.interfaces,
+            exempt_ips=sync_exempt_ips,
+            exempt_macs=sync_exempt_macs,
         )
 
         from .web_activity import get_effective_blocked_domains

@@ -982,7 +982,7 @@ def scan_local_subnet(network_cidr, max_workers=64, interface=None, local_ip=Non
             elif dev_type == "phone" and (not hostname or hostname.lower().startswith(("host-", "lan-host-"))):
                 hostname = f"Phone-{ip.replace('.', '-')}"
 
-        devices.append({
+        dev_entry = {
             "ip_address": ip,
             "mac_address": mac,
             "hostname": hostname,
@@ -990,7 +990,14 @@ def scan_local_subnet(network_cidr, max_workers=64, interface=None, local_ip=Non
             "device_type": dev_type,
             "network_interface": interface,
             "status": "online",
-        })
+        }
+        if is_self:
+            # The machine actively running NETOPS must always remain approved & allowed internet access
+            dev_entry["approval_status"] = "approved"
+            dev_entry["internet_access_authorized"] = True
+            dev_entry["enforcement_status"] = "allowed"
+            dev_entry["vlan_id"] = 20
+        devices.append(dev_entry)
 
     print(f"[✓] Discovered {len(devices)} active LAN/WLAN device(s) on {network_cidr} ({interface}).")
     return devices
@@ -1234,33 +1241,20 @@ def _ensure_host_firewall(server_url):
 
 
 def _apply_host_enforcement(server_url, res_body, net_info, token=None, agent_id=None):
-    """Apply router-agnostic OS host firewall quarantine/restore + unified firewall rules for THIS endpoint."""
+    """Apply unified firewall rules and L2 LAN enforcement while guaranteeing THIS NETOPS host is never denied internet."""
     if not isinstance(res_body, dict):
         return
 
     fw_mod = _ensure_host_firewall(server_url)
     if fw_mod is not None:
-        q_devs = res_body.get("quarantined_devices", [])
-        q_ips = {d.get("ip_address") for d in q_devs if d.get("ip_address")}
-        a_devs = res_body.get("allowed_devices", [])
-        a_ips = {d.get("ip_address") for d in a_devs if d.get("ip_address")}
-
-        local_ips = {i.get("ip") for i in net_info.get("interfaces", []) if i.get("ip")}
+        # The machine actively running NETOPS (netops_probe.py) must NEVER be denied internet access.
+        # If a prior run left host quarantine active on this machine, immediately release it.
         try:
-            for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                if is_private_lan_ip(item[4][0]):
-                    local_ips.add(item[4][0])
+            if fw_mod.is_host_quarantined():
+                print("[🛡️ NETOPS HOST PROTECTED] This machine is running NETOPS. Releasing host quarantine to keep internet access active...")
+                fw_mod.release_host()
         except Exception:
             pass
-
-        if any(lip in q_ips for lip in local_ips):
-            if not fw_mod.is_host_quarantined():
-                print("[🔒 HOST QUARANTINE] This machine was blocked/quarantined in NETOPS. Engaging OS host firewall...")
-                fw_mod.quarantine_host(server_url)
-        elif any(lip in a_ips for lip in local_ips):
-            if fw_mod.is_host_quarantined():
-                print("[🔓 HOST RESTORE] This machine was allowed in NETOPS. Releasing OS host firewall...")
-                fw_mod.release_host()
 
         # Apply unified firewall rules (domains, IPs/CIDRs, ports/protocols)
         fw_bundle = res_body.get("firewall_rules")
@@ -2122,6 +2116,21 @@ def _sync_remote_lan_quarantine(res_body, net_info):
 
     local_ips = {(i.get("ip") or "").strip() for i in active_ifaces if i.get("ip")}
     local_macs = {_normalize_mac(i.get("mac")) for i in active_ifaces if i.get("mac")}
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if is_private_lan_ip(item[4][0]):
+                local_ips.add(item[4][0])
+    except Exception:
+        pass
+    try:
+        import uuid as _uuid
+        raw_node = f"{_uuid.getnode():012X}"
+        node_mac = _normalize_mac(":".join(raw_node[k:k + 2] for k in range(0, 12, 2)))
+        if node_mac:
+            local_macs.add(node_mac)
+    except Exception:
+        pass
+    local_macs.discard(None)
     default_gw = (net_info.get("default_gateway") or "").strip()
     known_gws = {default_gw} if default_gw else set()
     for item in active_ifaces:
@@ -2997,6 +3006,16 @@ def run_watch_loop(server_url, token, network_override=None, network_name_arg=No
     print("=" * 68)
     print("[*] Connected! Keep this window open while scanning or managing devices at https://www.netops.co.ke")
     print("[*] Press Ctrl+C to disconnect.\n")
+
+    # 0. Immediately ensure THIS machine (running NETOPS) is never stuck under host quarantine
+    fw_init = _ensure_host_firewall(server_url)
+    if fw_init is not None:
+        try:
+            if fw_init.is_host_quarantined():
+                print("[🛡️ NETOPS HOST PROTECTED] Releasing pre-existing host firewall quarantine on this NETOPS machine...")
+                fw_init.release_host()
+        except Exception:
+            pass
 
     # 1. Immediate heartbeat so UI lights up "Machine Connected" right away
     send_heartbeat(server_url, token, agent_id, net_info, network_name=site_name)

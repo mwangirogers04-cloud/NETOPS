@@ -20,6 +20,7 @@ from .sophos_enforcement import (
     sophos_block_device,
 )
 from .l2_quarantine import restore_device_l2, quarantine_device_l2, is_protected, get_all_protected_macs, _is_cloud_host
+from .agent_registry import is_connected_netops_host
 from .network_enforcement import enforce_device_access
 
 from .device_classifier import classify_device
@@ -1413,6 +1414,8 @@ def save_discovered_devices(
     network_name: str | None = None,
     mark_missing_offline: bool = True,
     scanned_network: str | None = None,
+    exempt_ips: set[str] | None = None,
+    exempt_macs: set[str] | None = None,
 ):
     """
     Save discovered devices and update their state.
@@ -1957,6 +1960,31 @@ def save_discovered_devices(
                         "normal"
                     )
 
+            # Keep the machine currently running NETOPS approved & allowed internet access
+            norm_ex_mac = (existing_device.mac_address or "").strip().upper().replace("-", ":")
+            ex_ip = (existing_device.ip_address or "").strip()
+            is_existing_netops_host = (
+                (exempt_macs and norm_ex_mac and norm_ex_mac in exempt_macs)
+                or (exempt_ips and ex_ip and ex_ip in exempt_ips)
+                or is_connected_netops_host(
+                    ip_address=ex_ip,
+                    mac_address=norm_ex_mac,
+                    owner_id=owner_id if owner_id is not None else existing_device.owner_id,
+                )
+            )
+            if is_existing_netops_host:
+                existing_device.approval_status = "approved"
+                existing_device.internet_access_authorized = True
+                existing_device.enforcement_status = "allowed"
+                if not existing_device.device_type or existing_device.device_type == "unknown":
+                    existing_device.device_type = "computer"
+                expected_vlan = get_vlan_for_device_type(existing_device.device_type)
+                if not expected_vlan or expected_vlan == 90:
+                    existing_device.device_type = "computer"
+                    expected_vlan = 20
+                existing_device.vlan_id = expected_vlan
+                existing_device.status = "online"
+
             # If the device is disconnected/quarantined from internet, status indicates offline
             if (
                 existing_device.enforcement_status in ("quarantined", "isolated")
@@ -2032,20 +2060,43 @@ def save_discovered_devices(
                 mac_address=mac_address,
                 default_when_empty=bool(vendor or effective_new_type),
             )
-            clean_mac_u = mac_address.upper() if mac_address else ""
+            clean_mac_u = mac_address.upper().replace("-", ":") if mac_address else ""
+            clean_new_ip = (new_ip or "").strip()
+            is_netops_host = (
+                (exempt_macs and clean_mac_u and clean_mac_u in exempt_macs)
+                or (exempt_ips and clean_new_ip and clean_new_ip in exempt_ips)
+                or is_connected_netops_host(
+                    ip_address=clean_new_ip,
+                    mac_address=clean_mac_u,
+                    owner_id=owner_id,
+                )
+            )
             is_infra_or_host = (
-                is_protected(new_ip, clean_mac_u)
+                is_netops_host
+                or is_protected(new_ip, clean_mac_u)
                 or device_type in ("router", "firewall", "switch")
                 or (new_ip and (new_ip.endswith(".1") or new_ip.endswith(".254")))
                 or any(k in (hostname or "").lower() for k in ("router", "gateway", "kali", "sophos", "mikrotik"))
             )
+            resolved_dev_type = device_type or ("router" if new_ip and new_ip.endswith(".1") else ("computer" if is_netops_host else None))
+            if is_netops_host:
+                op_vlan = get_vlan_for_device_type(resolved_dev_type)
+                if not op_vlan or op_vlan == 90:
+                    resolved_dev_type = "computer"
+                    op_vlan = 20
+            elif is_infra_or_host:
+                op_vlan = get_vlan_for_device_type(resolved_dev_type)
+                if not op_vlan or op_vlan == 90:
+                    op_vlan = 10
+            else:
+                op_vlan = 90
 
             new_device = Device(
                 mac_address=mac_address,
                 ip_address=new_ip,
                 hostname=hostname,
                 vendor=vendor,
-                device_type=device_type or ("router" if new_ip and new_ip.endswith(".1") else None),
+                device_type=resolved_dev_type,
                 network_name=clean_network_name or discovered.get("network_name") or "Home Network",
                 network_interface=(
                     discovered.get("network_interface")
@@ -2058,7 +2109,7 @@ def save_discovered_devices(
                 status="online",
                 approval_status="approved" if is_infra_or_host else "pending",
                 ip_assignment="static" if is_infra_or_host else "dhcp",
-                vlan_id=10 if is_infra_or_host else 90,
+                vlan_id=op_vlan,
                 enforcement_status="allowed" if is_infra_or_host else "quarantined",
                 internet_access_authorized=True if is_infra_or_host else False,
             )

@@ -14,6 +14,7 @@ from ..services.agent_registry import (
     complete_troubleshoot_command,
     get_best_online_agent,
     get_online_agents,
+    is_connected_netops_host,
     queue_troubleshoot_command,
     wait_for_troubleshoot_completion,
 )
@@ -79,12 +80,23 @@ router = APIRouter(
 # ACCESS INFORMATION
 # ------------------------------------------------------------
 
+def _is_netops_host_device(device: Device) -> bool:
+    """Return True if this device is the machine currently running and connected to NETOPS."""
+    return is_connected_netops_host(
+        ip_address=getattr(device, "ip_address", None),
+        mac_address=getattr(device, "mac_address", None),
+        owner_id=getattr(device, "owner_id", None),
+    )
+
+
 def add_access_information(device: Device):
     """
     Calculate the logical access decision shown by the API.
 
     Approval and Internet access are separate concepts.
     """
+
+    device.is_netops_host = _is_netops_host_device(device)
 
     if not getattr(device, "ip_assignment", None):
         device.ip_assignment = "dhcp"
@@ -699,6 +711,12 @@ def reject_device(
             detail="Device not found",
         )
 
+    if _is_netops_host_device(device):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot reject or deny internet access to the machine currently running NETOPS.",
+        )
+
     if device.approval_status == "rejected":
         add_access_information(device)
         return device
@@ -865,6 +883,12 @@ def disallow_device(
             detail="Device not found",
         )
 
+    if _is_netops_host_device(device):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot block internet access for the machine currently running NETOPS.",
+        )
+
     # --------------------------------------------------------
     # REMOVE INTERNET ACCESS WITHOUT REJECTING DEVICE
     # Disconnected device automatically moves to Quarantine VLAN 90
@@ -979,6 +1003,12 @@ def set_device_type(
         raise HTTPException(
             status_code=400,
             detail="Device already has this classification",
+        )
+
+    if new_type == "unknown" and _is_netops_host_device(device):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot move the machine currently running NETOPS to unknown/quarantine.",
         )
 
     # --------------------------------------------------------
@@ -1269,6 +1299,12 @@ def set_device_vlan(
             detail="Invalid VLAN ID. Allowed VLANs: 10 (IP Phones), 20 (Computers), 30 (CCTV), 40 (Printers), 50 (Servers), 60 (Access Points), 90 (Quarantine)",
         )
 
+    if new_vlan == 90 and _is_netops_host_device(device):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot move the machine currently running NETOPS to Quarantine VLAN 90.",
+        )
+
     device.vlan_id = new_vlan
 
     # Keep TYPE and VLAN section identical: auto-align device_type to the matching VLAN
@@ -1398,10 +1434,14 @@ def isolate_device(
             detail="Device not found",
         )
 
-    if is_protected(device.ip_address, device.mac_address) or device.device_type in ("router", "firewall", "switch"):
+    if (
+        _is_netops_host_device(device)
+        or is_protected(device.ip_address, device.mac_address)
+        or device.device_type in ("router", "firewall", "switch")
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Cannot isolate critical network infrastructure or NETOPS server.",
+            detail="Cannot isolate critical network infrastructure or the machine currently running NETOPS.",
         )
 
     old_vlan = device.vlan_id
@@ -1551,6 +1591,12 @@ def reset_device_for_experiment(
             detail="Device not found",
         )
 
+    if _is_netops_host_device(device):
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot quarantine or reset the machine currently running NETOPS.",
+        )
+
     device.approval_status = "pending"
     device.classification_status = "normal"
     device.vlan_id = 90
@@ -1595,6 +1641,8 @@ def _quarantine_and_block_device_on_network(device: Device):
     Executes in < 1ms at kernel level; external firewall calls are queued
     asynchronously so HTTP delete returns immediately.
     """
+    if _is_netops_host_device(device) or is_protected(device.ip_address, device.mac_address):
+        return
     ip_address = device.ip_address
     hostname = device.hostname or "Deleted Host"
     mac_address = device.mac_address

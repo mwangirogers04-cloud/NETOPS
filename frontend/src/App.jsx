@@ -1671,6 +1671,28 @@ function App() {
     return devNet === selNet;
   };
 
+  const isConnectedNetopsHostDevice = (device) => {
+    if (!device) return false;
+    if (device.is_netops_host) return true;
+    const info = activeNetworkDetails?.agent_info;
+    if (!activeNetworkDetails?.agent_connected || !info) return false;
+    const normMac = (m) => String(m || "").trim().toUpperCase().replace(/-/g, ":");
+    const devMac = normMac(device.mac_address);
+    const hostMacs = Array.isArray(info.host_macs) ? info.host_macs.map(normMac).filter(Boolean) : [];
+    if (devMac && !devMac.startsWith("02:00:") && hostMacs.includes(devMac)) {
+      return true;
+    }
+    const devIp = String(device.ip_address || "").trim();
+    const hostIps = Array.isArray(info.host_ips) ? info.host_ips.map((x) => String(x || "").trim()).filter(Boolean) : [];
+    if (devIp && hostIps.includes(devIp)) {
+      if (devMac && !devMac.startsWith("02:00:") && hostMacs.length > 0 && !hostMacs.includes(devMac)) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  };
+
   const siteScopedDevices = devices.filter(matchesSelectedNetwork);
 
   const lanScopedCount = siteScopedDevices.filter(isDeviceOnEth0).length;
@@ -2551,10 +2573,16 @@ const loadEvents = async () => {
       await response.text();
 
     if (!response.ok) {
-      throw new Error(
-        responseText ||
-          `HTTP ${response.status}`
-      );
+      let errMsg = responseText || `HTTP ${response.status}`;
+      try {
+        const parsedErr = JSON.parse(responseText);
+        if (parsedErr && parsedErr.detail) {
+          errMsg = String(parsedErr.detail);
+        }
+      } catch {
+        // keep raw text
+      }
+      throw new Error(errMsg);
     }
 
     let result = {};
@@ -4664,8 +4692,27 @@ const DevicesPage = () => {
                         {device.mac_address || "-"}
                       </div>
 
-                      <div style={{ marginTop: "4px" }}>
+                      <div style={{ marginTop: "4px", display: "flex", gap: "4px", flexWrap: "wrap", alignItems: "center" }}>
                         <DeviceInterfaceBadge device={device} compact={true} />
+                        {isConnectedNetopsHostDevice(device) && (
+                          <span
+                            style={{
+                              fontSize: "10px",
+                              padding: "1px 6px",
+                              borderRadius: "4px",
+                              background: "rgba(16, 185, 129, 0.14)",
+                              color: "#047857",
+                              border: "1px solid rgba(16, 185, 129, 0.4)",
+                              fontWeight: "700",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "3px",
+                            }}
+                            title="This machine is actively running NETOPS and is protected from internet denial."
+                          >
+                            <ShieldCheck size={11} /> NETOPS Host (Protected)
+                          </span>
+                        )}
                       </div>
 
                       {(isDeviceScheduledForUpdates(device) || isDeviceScheduledForAccess(device)) && (
@@ -5323,7 +5370,8 @@ const DevicesPage = () => {
                         )}
 
                         {device.approval_status !==
-                          "rejected" && (
+                          "rejected" &&
+                          !isConnectedNetopsHostDevice(device) && (
                           <button
                             type="button"
                             className="secondary-button small"
@@ -5380,6 +5428,23 @@ const DevicesPage = () => {
                           </button>
                         )}
 
+                        {isConnectedNetopsHostDevice(device) ? (
+                          <span
+                            className="status-badge allowed"
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "4px",
+                              fontSize: "11px",
+                              padding: "4px 8px",
+                              fontWeight: "700",
+                            }}
+                            title="This machine is running NETOPS; internet access cannot be denied while connected."
+                          >
+                            <ShieldCheck size={13} /> Protected NETOPS Host
+                          </span>
+                        ) : (
+                          <>
                         {device.approval_status ===
                           "approved" &&
                           device.enforcement_status ===
@@ -5472,6 +5537,8 @@ const DevicesPage = () => {
                               </>
                             )}
                           </button>
+                        )}
+                          </>
                         )}
 
                         {device.status === "offline" && (

@@ -320,21 +320,32 @@ def report_endpoint_update(
         }
 
     # Calculate exact quarantine compliance state for universal host enforcement
-    is_quarantined = True
-    is_authorized = False
-    enforcement_status = "quarantined"
-    if matched_device:
-        is_authorized = bool(getattr(matched_device, "internet_access_authorized", False))
-        enforcement_status = getattr(matched_device, "enforcement_status", "quarantined")
-        approval_status = getattr(matched_device, "approval_status", "pending")
-        vlan_id = getattr(matched_device, "vlan_id", 90)
+    from ..services.agent_registry import is_connected_netops_host
 
-        is_quarantined = (
-            not is_authorized
-            or enforcement_status in ("quarantined", "isolated")
-            or approval_status in ("pending", "rejected")
-            or vlan_id == 90
-        )
+    report_ip = (matched_device.ip_address if matched_device else None) or report.ip_address
+    report_mac = (matched_device.mac_address if matched_device else None) or getattr(report, "mac_address", None)
+    report_owner = getattr(matched_device, "owner_id", None) if matched_device else None
+
+    if is_connected_netops_host(ip_address=report_ip, mac_address=report_mac, owner_id=report_owner):
+        is_quarantined = False
+        is_authorized = True
+        enforcement_status = "allowed"
+    else:
+        is_quarantined = True
+        is_authorized = False
+        enforcement_status = "quarantined"
+        if matched_device:
+            is_authorized = bool(getattr(matched_device, "internet_access_authorized", False))
+            enforcement_status = getattr(matched_device, "enforcement_status", "quarantined")
+            approval_status = getattr(matched_device, "approval_status", "pending")
+            vlan_id = getattr(matched_device, "vlan_id", 90)
+
+            is_quarantined = (
+                not is_authorized
+                or enforcement_status in ("quarantined", "isolated")
+                or approval_status in ("pending", "rejected")
+                or vlan_id == 90
+            )
 
     from ..services.firewall_engine import build_agent_firewall_bundle
 

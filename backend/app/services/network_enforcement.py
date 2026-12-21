@@ -7,6 +7,7 @@ from ..models.event import Event
 from ..models.access_schedule import AccessSchedule
 from .access_policy import get_access_decision, normalize_device_type
 from .access_schedule import is_access_allowed
+from .agent_registry import is_connected_netops_host
 from .device_classifier import classify_device
 from .event_service import create_event
 from .firewall.manager import get_active_firewall_driver
@@ -65,7 +66,25 @@ def enforce_device_access(
     schedule_allows_access = False
     recognized_type = None
 
-    if old_enforcement_status == "isolated":
+    # The machine actively running NETOPS (connected remote/local agent) must NEVER be denied internet access
+    if is_connected_netops_host(
+        ip_address=getattr(device, "ip_address", None),
+        mac_address=getattr(device, "mac_address", None),
+        owner_id=getattr(device, "owner_id", None),
+    ):
+        device.approval_status = "approved"
+        device.internet_access_authorized = True
+        if not device.device_type or device.device_type == "unknown":
+            device.device_type = "computer"
+        target_vlan = get_vlan_for_device_type(device.device_type)
+        if not target_vlan or target_vlan == 90:
+            device.device_type = "computer"
+            target_vlan = 20
+        device.vlan_id = target_vlan
+        device.status = "online"
+        decision = "allowed"
+
+    elif old_enforcement_status == "isolated":
         # Explicitly isolated devices remain isolated in VLAN 90 with no internet access
         device.internet_access_authorized = False
         device.vlan_id = 90
