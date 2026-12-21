@@ -5786,9 +5786,33 @@ const LanScannerPage = () => {
                   : "All Interfaces (Wired LAN + Wi-Fi) Scanner"}
               </span>
               {activeNetworkDetails?.agent_connected ? (
-                <span className="status-badge allowed" style={{ fontSize: "10px", padding: "2px 7px", display: "inline-flex", alignItems: "center", gap: "4px" }}>
-                  <span className="status-dot online" /> MACHINE CONNECTED ({activeNetworkDetails.agent_info?.hostname || "Local Agent"})
-                </span>
+                <>
+                  <span className="status-badge allowed" style={{ fontSize: "10px", padding: "2px 7px", display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                    <span className="status-dot online" /> MACHINE CONNECTED ({activeNetworkDetails.agent_info?.hostname || "Local Agent"})
+                  </span>
+                  {activeNetworkDetails.agent_info?.l2_enforcer_ready === true ? (
+                    <span
+                      className="status-badge allowed"
+                      style={{ fontSize: "10px", padding: "2px 7px", display: "inline-flex", alignItems: "center", gap: "4px", background: "#ecfdf5", color: "#065f46", border: "1px solid #10b981" }}
+                      title={`Active remote LAN quarantine enforcer (${activeNetworkDetails.agent_info?.l2_enforcer_method || "L2 ARP"})`}
+                    >
+                      <ShieldCheck size={11} />
+                      {Number(activeNetworkDetails.agent_info?.l2_active_targets || 0) > 0
+                        ? `L2 BLOCKING (${activeNetworkDetails.agent_info.l2_active_targets})`
+                        : "L2 ENFORCER READY"}
+                    </span>
+                  ) : activeNetworkDetails.agent_info?.l2_enforcer_ready === false ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowProbeModal(true)}
+                      className="status-badge warning"
+                      style={{ fontSize: "10px", padding: "2px 7px", display: "inline-flex", alignItems: "center", gap: "4px", background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b", cursor: "pointer" }}
+                      title={activeNetworkDetails.agent_info?.l2_enforcer_error || "L2 blocking unavailable — click to see setup fix"}
+                    >
+                      <ShieldAlert size={11} /> SCAN-ONLY (L2 BLOCKING OFF — CLICK TO FIX)
+                    </button>
+                  ) : null}
+                </>
               ) : activeNetworkDetails?.detection_source === "remote_unpaired" ? (
                 <span className="status-badge warning" style={{ fontSize: "10px", padding: "2px 7px", background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b" }}>
                   REMOTE BROWSER • CONNECT MACHINE TO SCAN LOCAL LAN
@@ -16663,10 +16687,20 @@ const EndpointUpdatesPage = () => {
     // Never pass public ISP IPs or stale hardcoded subnets — let the connector auto-detect the machine's real private LAN/WLAN!
     const ifaceParam = selectedInterface && selectedInterface !== "all" ? ` --interface "${selectedInterface}"` : "";
     const siteParam = siteName !== "auto" ? ` --network-name "${siteName}"` : "";
-    const curlCmd = `curl -sSL "${API_URL}/discovery/probe-script" | python3 - --watch --server "${API_URL}" --token "${token}"${siteParam}${ifaceParam}`;
+    const curlCmd = `curl -sSL "${API_URL}/discovery/probe-script" | sudo python3 - --watch --server "${API_URL}" --token "${token}"${siteParam}${ifaceParam}`;
     const winCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-RestMethod -Uri '${API_URL}/discovery/probe-script' | python - --watch --server '${API_URL}' --token '${token}'${siteParam}${ifaceParam}"`;
     const isAgentConnected = Boolean(activeNetworkDetails?.agent_connected);
     const agentInfo = activeNetworkDetails?.agent_info || null;
+    const l2Ready = agentInfo?.l2_enforcer_ready;
+    const l2ActiveCount = Number(agentInfo?.l2_active_targets || 0);
+    const l2MethodLabel =
+      agentInfo?.l2_enforcer_method === "windows_npcap_scapy"
+        ? "Windows Npcap + Scapy L2 ARP"
+        : agentInfo?.l2_enforcer_method === "linux_raw_arp_iptables"
+        ? "Linux Raw ARP + iptables"
+        : agentInfo?.l2_enforcer_method === "macos_bpf_scapy"
+        ? "macOS BPF + Scapy L2 ARP"
+        : agentInfo?.l2_enforcer_method || "L2 ARP Enforcer";
 
     return (
       <div
@@ -16749,24 +16783,51 @@ const EndpointUpdatesPage = () => {
               }}
             >
               {isAgentConnected ? (
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
-                  <div>
-                    <div style={{ fontWeight: "700", color: "#34d399", marginBottom: "3px", fontSize: "13px", display: "flex", alignItems: "center", gap: "6px" }}>
-                      <CheckCircle2 size={15} /> Machine Connected Live: {agentInfo?.hostname || "Local Agent"}
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
+                    <div>
+                      <div style={{ fontWeight: "700", color: "#34d399", marginBottom: "3px", fontSize: "13px", display: "flex", alignItems: "center", gap: "6px" }}>
+                        <CheckCircle2 size={15} /> Machine Connected Live: {agentInfo?.hostname || "Local Agent"}
+                      </div>
+                      <div style={{ fontSize: "12px", color: "#d1fae5", lineHeight: "1.45" }}>
+                        Auto-detected private LAN/WLAN: <strong>{agentInfo?.default_network || activeNetworkDetails?.default_network}</strong>
+                        {agentInfo?.active_ssid ? <> (Wi-Fi: <strong>{agentInfo.active_ssid}</strong>)</> : null}. Clicking <strong>Scan</strong> will immediately discover all devices on this network so you can approve, block, reject, schedule, or control internet access.
+                      </div>
                     </div>
-                    <div style={{ fontSize: "12px", color: "#d1fae5", lineHeight: "1.45" }}>
-                      Auto-detected private LAN/WLAN: <strong>{agentInfo?.default_network || activeNetworkDetails?.default_network}</strong>
-                      {agentInfo?.active_ssid ? <> (Wi-Fi: <strong>{agentInfo.active_ssid}</strong>)</> : null}. Clicking <strong>Scan</strong> will immediately discover all devices on this network so you can approve, block, reject, schedule, or control internet access.
-                    </div>
+                    <button
+                      type="button"
+                      className="primary-button small"
+                      style={{ background: "#10b981", borderColor: "#059669", color: "#ffffff", fontWeight: "700", padding: "7px 14px", fontSize: "12px" }}
+                      onClick={() => scanAllLanDevices(agentInfo?.default_network || activeNetworkDetails?.default_network, "all")}
+                    >
+                      <Radar size={13} style={{ marginRight: "5px" }} /> Scan All Devices Now
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="primary-button small"
-                    style={{ background: "#10b981", borderColor: "#059669", color: "#ffffff", fontWeight: "700", padding: "7px 14px", fontSize: "12px" }}
-                    onClick={() => scanAllLanDevices(agentInfo?.default_network || activeNetworkDetails?.default_network, "all")}
-                  >
-                    <Radar size={13} style={{ marginRight: "5px" }} /> Scan All Devices Now
-                  </button>
+                  {l2Ready === true ? (
+                    <div style={{ background: "rgba(16, 185, 129, 0.12)", border: "1px solid rgba(52, 211, 153, 0.45)", borderRadius: "6px", padding: "8px 12px", fontSize: "12px", color: "#a7f3d0", display: "flex", alignItems: "center", gap: "8px" }}>
+                      <ShieldCheck size={15} style={{ flexShrink: 0, color: "#34d399" }} />
+                      <span>
+                        <strong>LAN Quarantine Enforcer Active</strong> ({l2MethodLabel})
+                        {l2ActiveCount > 0 ? <> — actively blocking <strong>{l2ActiveCount}</strong> quarantined device{l2ActiveCount === 1 ? "" : "s"} on this Wi-Fi/LAN.</> : " — ready to cut off any quarantined phones, laptops, or devices on this Wi-Fi/LAN."}
+                      </span>
+                    </div>
+                  ) : l2Ready === false ? (
+                    <div style={{ background: "rgba(245, 158, 11, 0.14)", border: "1px solid rgba(245, 158, 11, 0.55)", borderRadius: "6px", padding: "10px 12px", fontSize: "12px", color: "#fde68a", display: "flex", flexDirection: "column", gap: "6px" }}>
+                      <div style={{ fontWeight: "700", color: "#fbbf24", display: "flex", alignItems: "center", gap: "6px" }}>
+                        <ShieldAlert size={15} /> Scan-Only Mode: Remote LAN Quarantine Blocking Is Disabled
+                      </div>
+                      <div style={{ lineHeight: "1.45" }}>
+                        <strong>Reason:</strong> {agentInfo?.l2_enforcer_error || "L2 packet injection prerequisites are missing on the connected machine."}
+                      </div>
+                      <div style={{ lineHeight: "1.45", color: "#fef3c7" }}>
+                        <strong>How to enable blocking on Windows:</strong> Download &amp; re-run the latest <strong>Windows Connector (.bat)</strong> below (it auto-installs Scapy &amp; launches Npcap setup), or install{" "}
+                        <a href="https://npcap.com/#download" target="_blank" rel="noreferrer" style={{ color: "#38bdf8", textDecoration: "underline", fontWeight: "600" }}>
+                          Npcap (check &ldquo;WinPcap API-compatible Mode&rdquo;)
+                        </a>{" "}
+                        and run as Administrator. On Linux/macOS, run with <code>sudo</code>.
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : (
                 <>
@@ -16858,6 +16919,9 @@ const EndpointUpdatesPage = () => {
                 >
                   <Download size={13} style={{ marginRight: "4px" }} /> Download netops_probe.py
                 </a>
+              </div>
+              <div style={{ fontSize: "11px", color: "#94a3b8", marginTop: "8px", lineHeight: "1.45" }}>
+                <strong>Full Remote Blocking:</strong> The Windows <code>.bat</code> launcher requests Administrator rights and automatically sets up <strong>Scapy + Npcap</strong> so quarantined phones &amp; laptops on your remote Wi-Fi lose internet immediately. The Linux/macOS <code>.sh</code> launcher auto-elevates with <code>sudo</code>. Keep the connector window open while enforcing policies.
               </div>
             </div>
           </div>

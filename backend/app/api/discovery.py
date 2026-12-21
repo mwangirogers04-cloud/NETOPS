@@ -191,6 +191,12 @@ def get_local_subnets(
                 "default_network": matched_agent.get("default_network"),
                 "active_ssid": matched_agent.get("active_ssid"),
                 "seconds_ago": matched_agent.get("seconds_ago", 0),
+                "l2_enforcer_ready": matched_agent.get("l2_enforcer_ready"),
+                "l2_enforcer_method": matched_agent.get("l2_enforcer_method"),
+                "l2_enforcer_error": matched_agent.get("l2_enforcer_error"),
+                "l2_active_targets": matched_agent.get("l2_active_targets", 0),
+                "l2_active_ips": matched_agent.get("l2_active_ips", []),
+                "is_elevated": matched_agent.get("is_elevated"),
             },
             "connected_agents_count": len(all_online),
             "interfaces": agent_ifaces or base.get("interfaces", []),
@@ -256,6 +262,12 @@ def list_connected_agents(
                 "interfaces": a.get("interfaces", []),
                 "same_site": bool(client_public_ip and a.get("client_public_ip") == client_public_ip),
                 "seconds_ago": a.get("seconds_ago", 0),
+                "l2_enforcer_ready": a.get("l2_enforcer_ready"),
+                "l2_enforcer_method": a.get("l2_enforcer_method"),
+                "l2_enforcer_error": a.get("l2_enforcer_error"),
+                "l2_active_targets": a.get("l2_active_targets", 0),
+                "l2_active_ips": a.get("l2_active_ips", []),
+                "is_elevated": a.get("is_elevated"),
             }
             for a in agents
         ],
@@ -303,6 +315,12 @@ class AgentSyncRequest(BaseModel):
     default_gateway: str | None = None
     active_ssid: str | None = None
     scan_request_id: str | None = None
+    l2_enforcer_ready: bool | None = None
+    l2_enforcer_method: str | None = None
+    l2_enforcer_error: str | None = None
+    l2_active_targets: int | None = None
+    l2_active_ips: list[str] | None = None
+    is_elevated: bool | None = None
 
 
 class AgentHeartbeatRequest(BaseModel):
@@ -315,6 +333,12 @@ class AgentHeartbeatRequest(BaseModel):
     interfaces: list[dict] | None = None
     default_gateway: str | None = None
     active_ssid: str | None = None
+    l2_enforcer_ready: bool | None = None
+    l2_enforcer_method: str | None = None
+    l2_enforcer_error: str | None = None
+    l2_active_targets: int | None = None
+    l2_active_ips: list[str] | None = None
+    is_elevated: bool | None = None
 
 
 def _build_linux_update_commands(db: Session) -> list[dict]:
@@ -346,20 +370,50 @@ def _build_site_enforcement_state(
     owner_id: int,
     site_name: str,
     network: str | None,
+    interfaces: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Compute quarantined devices, allowed devices, and pending reboot commands for an agent."""
     net_match = [func.lower(Device.network_name) == site_name.lower()]
     if site_name.lower() == "home network":
         net_match.append(Device.network_name.is_(None))
         net_match.append(Device.ip_address.like("192.168.0.%"))
-    elif network and "/" in network and is_private_lan_network(network):
-        base_net = network.split("/")[0]
-        pts = base_net.split(".")
-        if len(pts) >= 3:
-            subnet_prefix = f"{pts[0]}.{pts[1]}.{pts[2]}."
-            net_match.append(Device.ip_address.like(f"{subnet_prefix}%"))
-    elif network and "192.168.0." in network:
-        net_match.append(Device.ip_address.like("192.168.0.%"))
+
+    candidate_nets: list[str] = []
+    if network:
+        candidate_nets.append(network)
+    for iface in (interfaces or []):
+        if isinstance(iface, dict):
+            inet = (iface.get("network") or iface.get("cidr") or "").strip()
+            if inet:
+                candidate_nets.append(inet)
+
+    seen_prefixes: set[str] = set()
+    for net_str in candidate_nets:
+        if "/" in net_str and is_private_lan_network(net_str):
+            try:
+                net_obj = ipaddress.ip_network(net_str, strict=False)
+                # Expand /22../24 into /24 SQL LIKE prefixes so wider private LANs match cleanly
+                sub_prefixlen = max(net_obj.prefixlen, 24)
+                if net_obj.prefixlen >= 20:
+                    for sub in net_obj.subnets(new_prefix=sub_prefixlen):
+                        pts = str(sub.network_address).split(".")
+                        if len(pts) >= 3:
+                            pfx = f"{pts[0]}.{pts[1]}.{pts[2]}."
+                            if pfx not in seen_prefixes:
+                                seen_prefixes.add(pfx)
+                                net_match.append(Device.ip_address.like(f"{pfx}%"))
+                else:
+                    pts = str(net_obj.network_address).split(".")
+                    if len(pts) >= 2:
+                        pfx = f"{pts[0]}.{pts[1]}."
+                        if pfx not in seen_prefixes:
+                            seen_prefixes.add(pfx)
+                            net_match.append(Device.ip_address.like(f"{pfx}%"))
+            except Exception:
+                pass
+        elif "192.168.0." in net_str and "192.168.0." not in seen_prefixes:
+            seen_prefixes.add("192.168.0.")
+            net_match.append(Device.ip_address.like("192.168.0.%"))
 
     site_scope = and_(
         or_(Device.owner_id == owner_id, Device.owner_id.is_(None)),
@@ -391,6 +445,7 @@ def _build_site_enforcement_state(
                 "ip_address": ip,
                 "mac_address": d.mac_address,
                 "hostname": d.hostname,
+                "device_type": getattr(d, "device_type", None),
                 "network_interface": getattr(d, "network_interface", None),
             }
 
@@ -1036,6 +1091,12 @@ def agent_heartbeat(
         default_gateway=request.default_gateway,
         active_ssid=request.active_ssid,
         client_public_ip=client_public_ip,
+        l2_enforcer_ready=request.l2_enforcer_ready,
+        l2_enforcer_method=request.l2_enforcer_method,
+        l2_enforcer_error=request.l2_enforcer_error,
+        l2_active_targets=request.l2_active_targets,
+        l2_active_ips=request.l2_active_ips,
+        is_elevated=request.is_elevated,
     )
 
     effective_net = reg.get("default_network") or request.network or ""
@@ -1047,6 +1108,7 @@ def agent_heartbeat(
         owner_id=owner_id,
         site_name=site_name,
         network=effective_net,
+        interfaces=reg.get("interfaces") or request.interfaces,
     )
     scan_commands = pop_pending_scan_commands(reg["agent_id"])
     patch_scan_commands = pop_pending_patch_scan_commands(reg["agent_id"])
@@ -1235,6 +1297,12 @@ def sync_agent_devices(
                 default_gateway=request.default_gateway,
                 active_ssid=request.active_ssid,
                 client_public_ip=client_public_ip,
+                l2_enforcer_ready=request.l2_enforcer_ready,
+                l2_enforcer_method=request.l2_enforcer_method,
+                l2_enforcer_error=request.l2_enforcer_error,
+                l2_active_targets=request.l2_active_targets,
+                l2_active_ips=request.l2_active_ips,
+                is_elevated=request.is_elevated,
             )
             scan_commands = pop_pending_scan_commands(reg["agent_id"])
 
@@ -1253,6 +1321,7 @@ def sync_agent_devices(
             owner_id=owner_id,
             site_name=site_name,
             network=effective_network,
+            interfaces=request.interfaces,
         )
 
         from .web_activity import get_effective_blocked_domains
@@ -1341,12 +1410,13 @@ def download_windows_launcher(
     network_name: str | None = Query("Remote Network", description="Target site/network name"),
 ):
     """
-    Serves a 1-click .bat script for Windows users to scan their remote physical Wi-Fi/LAN.
+    Serves a 1-click .bat script for Windows users to scan and enforce quarantine on their remote physical Wi-Fi/LAN.
     """
     token_flag = f' --token "{token.strip()}"' if token and token.strip() else ""
     net_flag = f' --network-name "{network_name.strip()}"' if network_name and network_name.strip() else ' --network-name "Remote Network"'
     bat_content = (
         "@echo off\r\n"
+        "setlocal EnableDelayedExpansion\r\n"
         "title NETOPS Wi-Fi Scanner & Enforcer\r\n"
         "net session >nul 2>&1\r\n"
         "if %errorlevel% neq 0 (\r\n"
@@ -1360,8 +1430,17 @@ def download_windows_launcher(
         "echo ========================================================\r\n"
         "echo.\r\n"
         "echo [*] Checking Python installation...\r\n"
+        "set \"PY_CMD=\"\r\n"
         "python --version >nul 2>&1\r\n"
-        "if %errorlevel% neq 0 (\r\n"
+        "if %errorlevel% equ 0 (\r\n"
+        "    set \"PY_CMD=python\"\r\n"
+        ") else (\r\n"
+        "    py -3 --version >nul 2>&1\r\n"
+        "    if %errorlevel% equ 0 (\r\n"
+        "        set \"PY_CMD=py -3\"\r\n"
+        "    )\r\n"
+        ")\r\n"
+        "if \"%PY_CMD%\"==\"\" (\r\n"
         "    echo [!] Python is not installed or not in your PATH.\r\n"
         "    echo [!] Please download and install Python from: https://www.python.org/downloads/\r\n"
         "    echo [!] NOTE: Be sure to check 'Add Python to PATH' during installation.\r\n"
@@ -1369,23 +1448,53 @@ def download_windows_launcher(
         "    exit /b 1\r\n"
         ")\r\n\r\n"
         "echo [*] Checking Windows L2 quarantine dependencies (Scapy & Npcap)...\r\n"
-        "python -c \"import scapy\" >nul 2>&1\r\n"
+        "%PY_CMD% -c \"import scapy\" >nul 2>&1\r\n"
         "if %errorlevel% neq 0 (\r\n"
         "    echo [*] Installing scapy for Windows LAN quarantine enforcement...\r\n"
-        "    python -m pip install --quiet scapy >nul 2>&1\r\n"
+        "    %PY_CMD% -m pip install --disable-pip-version-check --quiet scapy\r\n"
+        "    %PY_CMD% -c \"import scapy\" >nul 2>&1\r\n"
+        "    if !errorlevel! neq 0 (\r\n"
+        "        echo [!] Warning: Failed to install 'scapy'. Run '%PY_CMD% -m pip install scapy' manually.\r\n"
+        "    )\r\n"
         ")\r\n"
-        "if not exist \"%SystemRoot%\\System32\\Npcap\\wpcap.dll\" (\r\n"
-        "    echo [!] Npcap not detected. To block phones and other devices on this Wi-Fi from Windows,\r\n"
-        "    echo [!] install Npcap from: https://npcap.com/ ^(check 'WinPcap API-compatible Mode'^).\r\n"
+        "set \"NPCAP_OK=0\"\r\n"
+        "if exist \"%SystemRoot%\\System32\\Npcap\\wpcap.dll\" set \"NPCAP_OK=1\"\r\n"
+        "if exist \"%SystemRoot%\\SysWOW64\\Npcap\\wpcap.dll\" set \"NPCAP_OK=1\"\r\n"
+        "if exist \"%SystemRoot%\\System32\\wpcap.dll\" set \"NPCAP_OK=1\"\r\n"
+        "if \"!NPCAP_OK!\"==\"0\" (\r\n"
         "    echo.\r\n"
+        "    echo ========================================================\r\n"
+        "    echo [!] Npcap is REQUIRED on Windows to block quarantined\r\n"
+        "    echo     phones, laptops, and other devices on this Wi-Fi.\r\n"
+        "    echo ========================================================\r\n"
+        "    where winget >nul 2>&1\r\n"
+        "    if !errorlevel! equ 0 (\r\n"
+        "        echo [*] Launching official Npcap installer via winget...\r\n"
+        "        echo [*] In the Npcap setup wizard, keep 'WinPcap API-compatible Mode' checked.\r\n"
+        "        winget install --id Insecure.Npcap -e --accept-source-agreements --accept-package-agreements\r\n"
+        "    )\r\n"
+        "    if exist \"%SystemRoot%\\System32\\Npcap\\wpcap.dll\" set \"NPCAP_OK=1\"\r\n"
+        "    if exist \"%SystemRoot%\\SysWOW64\\Npcap\\wpcap.dll\" set \"NPCAP_OK=1\"\r\n"
+        "    if exist \"%SystemRoot%\\System32\\wpcap.dll\" set \"NPCAP_OK=1\"\r\n"
+        "    if \"!NPCAP_OK!\"==\"0\" (\r\n"
+        "        echo [*] Opening https://npcap.com/#download in your browser...\r\n"
+        "        start \"\" \"https://npcap.com/#download\"\r\n"
+        "        echo [!] Install Npcap ^(check 'WinPcap API-compatible Mode'^), then press any key here to continue.\r\n"
+        "        echo [!] ^(Or press any key now to continue in scan-only mode without blocking other LAN devices.^)\r\n"
+        "        pause\r\n"
+        "    )\r\n"
         ")\r\n\r\n"
         "echo [*] Fetching latest network probe and firewall module from NETOPS Cloud...\r\n"
-        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://api.netops.co.ke/discovery/probe-script', 'netops_probe.py')\" >nul 2>&1\r\n"
-        "if not exist netops_probe.py (\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://api.netops.co.ke/discovery/probe-script', 'netops_probe.py.tmp')\" >nul 2>&1\r\n"
+        "if exist netops_probe.py.tmp (\r\n"
+        "    move /y netops_probe.py.tmp netops_probe.py >nul 2>&1\r\n"
+        ") else (\r\n"
         "    curl -sSL https://api.netops.co.ke/discovery/probe-script -o netops_probe.py\r\n"
         ")\r\n"
-        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://api.netops.co.ke/discovery/host-firewall-script', 'host_firewall.py')\" >nul 2>&1\r\n"
-        "if not exist host_firewall.py (\r\n"
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('https://api.netops.co.ke/discovery/host-firewall-script', 'host_firewall.py.tmp')\" >nul 2>&1\r\n"
+        "if exist host_firewall.py.tmp (\r\n"
+        "    move /y host_firewall.py.tmp host_firewall.py >nul 2>&1\r\n"
+        ") else (\r\n"
         "    curl -sSL https://api.netops.co.ke/discovery/host-firewall-script -o host_firewall.py\r\n"
         ")\r\n\r\n"
         "if not exist netops_probe.py (\r\n"
@@ -1396,7 +1505,7 @@ def download_windows_launcher(
         "echo [*] Connecting this machine to NETOPS Cloud (auto-detecting private LAN/WLAN)...\r\n"
         "echo [*] Keep this window open while scanning or managing devices on https://www.netops.co.ke\r\n"
         "echo.\r\n"
-        f"python netops_probe.py --watch{token_flag}{net_flag}\r\n"
+        f"%PY_CMD% netops_probe.py --watch{token_flag}{net_flag}\r\n"
         "echo.\r\n"
         "echo ========================================================\r\n"
         "echo [✓] NETOPS Connector stopped.\r\n"
@@ -1416,15 +1525,19 @@ def download_linux_mac_launcher(
     network_name: str | None = Query("Remote Network", description="Target site/network name"),
 ):
     """
-    Serves a 1-click shell script for Linux/macOS users to scan their remote physical Wi-Fi/LAN.
+    Serves a 1-click shell script for Linux/macOS users to scan and enforce quarantine on their remote physical Wi-Fi/LAN.
     """
     token_flag = f' --token "{token.strip()}"' if token and token.strip() else ""
     net_flag = f' --network-name "{network_name.strip()}"' if network_name and network_name.strip() else ' --network-name "Remote Network"'
     sh_content = (
         "#!/usr/bin/env bash\n"
         "set -e\n"
+        "if [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1; then\n"
+        "    echo '[*] Requesting root privileges (sudo) for LAN quarantine & firewall enforcement...'\n"
+        "    exec sudo -E bash \"$0\" \"$@\"\n"
+        "fi\n"
         "echo '========================================================'\n"
-        "echo '  NETOPS Remote Physical Wi-Fi / LAN Scanner'\n"
+        "echo '  NETOPS Remote Physical Wi-Fi / LAN Scanner & Enforcer'\n"
         "echo '========================================================'\n"
         "echo ''\n\n"
         "if command -v python3 >/dev/null 2>&1; then\n"
@@ -1434,6 +1547,9 @@ def download_linux_mac_launcher(
         "else\n"
         "    echo '[!] Python is not installed. Please install Python 3.'\n"
         "    exit 1\n"
+        "fi\n\n"
+        "if [ \"$(uname -s)\" = 'Darwin' ]; then\n"
+        "    $PY_CMD -c 'import scapy' >/dev/null 2>&1 || $PY_CMD -m pip install --quiet scapy || true\n"
         "fi\n\n"
         "echo '[*] Fetching latest network probe and firewall module from NETOPS Cloud...'\n"
         "curl -sSL 'https://api.netops.co.ke/discovery/probe-script' -o 'netops_probe.py'\n"

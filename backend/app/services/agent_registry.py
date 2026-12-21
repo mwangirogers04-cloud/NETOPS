@@ -91,6 +91,12 @@ def register_agent_heartbeat(
     default_gateway: str | None = None,
     active_ssid: str | None = None,
     client_public_ip: str | None = None,
+    l2_enforcer_ready: bool | None = None,
+    l2_enforcer_method: str | None = None,
+    l2_enforcer_error: str | None = None,
+    l2_active_targets: int | None = None,
+    l2_active_ips: list[str] | None = None,
+    is_elevated: bool | None = None,
 ) -> dict[str, Any]:
     """Register or refresh an active local/remote NETOPS agent session."""
     clean_agent_id = (agent_id or "").strip() or f"agent-{owner_id or 'default'}-{hostname or 'host'}"
@@ -141,6 +147,16 @@ def register_agent_heartbeat(
     now = time.time()
     with _registry_lock:
         existing = _agents.get(clean_agent_id, {})
+        resolved_l2_ready = (
+            bool(l2_enforcer_ready)
+            if l2_enforcer_ready is not None
+            else existing.get("l2_enforcer_ready")
+        )
+        resolved_l2_error = (
+            l2_enforcer_error
+            if (l2_enforcer_error is not None or l2_enforcer_ready is not None)
+            else existing.get("l2_enforcer_error")
+        )
         record = {
             "agent_id": clean_agent_id,
             "owner_id": owner_id if owner_id is not None else existing.get("owner_id"),
@@ -153,6 +169,24 @@ def register_agent_heartbeat(
             "active_ssid": ssid_resolved or existing.get("active_ssid"),
             "interfaces": clean_interfaces or existing.get("interfaces", []),
             "client_public_ip": (client_public_ip or "").strip() or existing.get("client_public_ip"),
+            "l2_enforcer_ready": resolved_l2_ready,
+            "l2_enforcer_method": l2_enforcer_method or existing.get("l2_enforcer_method"),
+            "l2_enforcer_error": resolved_l2_error,
+            "l2_active_targets": (
+                int(l2_active_targets)
+                if l2_active_targets is not None
+                else int(existing.get("l2_active_targets") or 0)
+            ),
+            "l2_active_ips": (
+                list(l2_active_ips)
+                if l2_active_ips is not None
+                else list(existing.get("l2_active_ips") or [])
+            ),
+            "is_elevated": (
+                bool(is_elevated)
+                if is_elevated is not None
+                else existing.get("is_elevated")
+            ),
             "last_seen": now,
             "connected_at": existing.get("connected_at", now),
         }

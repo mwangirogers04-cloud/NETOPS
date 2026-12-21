@@ -516,10 +516,142 @@ def test_windows_probe_enforces_and_restores_lan_quarantine_via_npcap(monkeypatc
 
 
 def test_windows_launcher_includes_uac_scapy_and_npcap_check():
-    from backend.app.api.discovery import download_windows_launcher
+    from backend.app.api.discovery import download_windows_launcher, download_linux_mac_launcher
     resp = download_windows_launcher(token="tok123", network_name="Branch Wi-Fi")
     body = resp.body.decode("utf-8")
     assert "-Verb RunAs" in body
     assert "import scapy" in body
     assert "Npcap" in body
+    assert "Insecure.Npcap" in body
+    assert "py -3" in body
     assert "--watch" in body
+
+    sh_resp = download_linux_mac_launcher(token="tok123", network_name="Branch Wi-Fi")
+    sh_body = sh_resp.body.decode("utf-8")
+    assert "exec sudo -E bash" in sh_body
+    assert "scapy" in sh_body
+    assert "--watch" in sh_body
+
+
+def test_windows_probe_uses_os_interface_four_arp_frames_and_resolves_synthetic_mac(monkeypatch):
+    monkeypatch.setattr(netops_probe.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(netops_probe, "_windows_l2_capable", lambda: (True, None))
+    # Initial ARP table has real MACs for both gateway and target (even though server sent synthetic 02:00 MAC)
+    monkeypatch.setattr(
+        netops_probe,
+        "get_arp_table",
+        lambda: {"192.168.100.1": "AA:AA:AA:AA:AA:01", "192.168.100.42": "BB:BB:BB:BB:BB:42"},
+    )
+    sent_calls = []
+    monkeypatch.setattr(
+        netops_probe,
+        "_send_arp_frames_windows",
+        lambda iface, frames, iface_ip=None, iface_mac=None: sent_calls.append((iface, iface_ip, frames)) or True,
+    )
+    monkeypatch.setattr(
+        netops_probe.threading,
+        "Thread",
+        lambda *a, **kw: type("T", (), {"start": lambda self: None, "is_alive": lambda self: True})(),
+    )
+
+    netops_probe._lan_q_targets.clear()
+    netops_probe._lan_gw_mac_cache.clear()
+    netops_probe._lan_q_notice_printed = False
+
+    net_info = {
+        "default_gateway": "192.168.100.1",
+        "interfaces": [
+            {
+                "interface": "wlan0",
+                "os_interface": "Wi-Fi",
+                "description": "Intel Wi-Fi 6",
+                "ip": "192.168.100.10",
+                "mac": "CC:CC:CC:CC:CC:10",
+                "network": "192.168.100.0/24",
+                "gateway": "192.168.100.1",
+                "is_default": True,
+                "is_virtual": False,
+            }
+        ],
+    }
+    res_body = {
+        "quarantined_devices": [
+            # Synthetic placeholder MAC should be replaced by real ARP MAC BB:BB:BB:BB:BB:42
+            {"ip_address": "192.168.100.42", "mac_address": "02:00:C0:A8:64:2A", "device_type": "phone"},
+            # Router device type must never be quarantined even if not .1
+            {"ip_address": "192.168.100.2", "mac_address": "DD:DD:DD:DD:DD:02", "device_type": "router"},
+        ],
+        "allowed_devices": [],
+    }
+
+    netops_probe._sync_remote_lan_quarantine(res_body, net_info)
+    assert list(netops_probe._lan_q_targets.keys()) == ["192.168.100.42"]
+    target_info = netops_probe._lan_q_targets["192.168.100.42"]
+    assert target_info["mac"] == "BB:BB:BB:BB:BB:42"
+    assert target_info["iface"] == "Wi-Fi"
+    assert len(sent_calls) == 3
+    # Each burst must transmit all 4 targeted unicast ARP frames (op=1 + op=2 to target and gateway)
+    assert sent_calls[0][0] == "Wi-Fi"
+    assert len(sent_calls[0][2]) == 4
+    netops_probe._lan_q_targets.clear()
+
+
+def test_agent_heartbeat_exposes_l2_enforcer_telemetry_and_multi_subnet_quarantine():
+    clear_agent_registry()
+    client, SessionLocal = _make_test_client()
+    try:
+        with SessionLocal() as db:
+            db.add(
+                Device(
+                    hostname="REMOTE-PHONE",
+                    mac_address="AA:11:22:33:44:55",
+                    ip_address="192.168.60.15",
+                    device_type="phone",
+                    approval_status="pending",
+                    enforcement_status="quarantined",
+                    internet_access_authorized=False,
+                    vlan_id=90,
+                    network_name="Secondary NIC LAN",
+                )
+            )
+            db.commit()
+
+        hb = client.post(
+            "/discovery/agent-heartbeat",
+            json={
+                "agent_id": "remote-win-enforcer",
+                "hostname": "HOME-WIN-LAPTOP",
+                "os_name": "Windows 11",
+                "network": "192.168.50.0/24",
+                "network_name": "Wi-Fi (HomeWifi)",
+                "interface": "wlan0",
+                "interfaces": [
+                    {"interface": "wlan0", "ip": "192.168.50.10", "network": "192.168.50.0/24", "is_default": True},
+                    {"interface": "eth0", "ip": "192.168.60.10", "network": "192.168.60.0/24", "is_default": False},
+                ],
+                "l2_enforcer_ready": True,
+                "l2_enforcer_method": "windows_npcap_scapy",
+                "l2_enforcer_error": None,
+                "l2_active_targets": 1,
+                "l2_active_ips": ["192.168.60.15"],
+                "is_elevated": True,
+            },
+        )
+        assert hb.status_code == 200
+        hb_body = hb.json()
+        # Quarantined phone on secondary NIC subnet must be included with its device_type
+        q_ips = {d["ip_address"]: d for d in hb_body["quarantined_devices"]}
+        assert "192.168.60.15" in q_ips
+        assert q_ips["192.168.60.15"]["device_type"] == "phone"
+
+        subnets = client.get("/discovery/local-subnets")
+        assert subnets.status_code == 200
+        agent_info = subnets.json()["agent_info"]
+        assert agent_info["l2_enforcer_ready"] is True
+        assert agent_info["l2_enforcer_method"] == "windows_npcap_scapy"
+        assert agent_info["l2_active_targets"] == 1
+        assert agent_info["l2_active_ips"] == ["192.168.60.15"]
+        assert agent_info["is_elevated"] is True
+    finally:
+        clear_agent_registry()
+        app.dependency_overrides.clear()
