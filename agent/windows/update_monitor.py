@@ -495,6 +495,8 @@ def send_web_activity(domains, network_info, server_url=None):
 
 _HOSTS_MARKER_START = "# >>> NETOPS-SITE-BLOCKER START"
 _HOSTS_MARKER_END = "# <<< NETOPS-SITE-BLOCKER END"
+_FW_HOSTS_MARKER_START = "# >>> NETOPS-FW-RULES START"
+_FW_HOSTS_MARKER_END = "# <<< NETOPS-FW-RULES END"
 
 
 def sync_windows_blocked_sites(server_url: str):
@@ -541,10 +543,10 @@ def sync_windows_blocked_sites(server_url: str):
         inside = False
         for line in existing.splitlines():
             s = line.strip()
-            if s == _HOSTS_MARKER_START:
+            if s in (_HOSTS_MARKER_START, _FW_HOSTS_MARKER_START):
                 inside = True
                 continue
-            if s == _HOSTS_MARKER_END:
+            if s in (_HOSTS_MARKER_END, _FW_HOSTS_MARKER_END):
                 inside = False
                 continue
             if not inside:

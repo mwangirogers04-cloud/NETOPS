@@ -98,11 +98,11 @@ def is_self_exempt() -> bool:
     return False
 
 
-def _run_cmd(cmd: list[str]) -> tuple[bool, str]:
+def _run_cmd(cmd: list[str], timeout: int = 5) -> tuple[bool, str]:
     """Execute a system command safely with sudo fallback if needed."""
     # Try direct execution
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
         if res.returncode == 0:
             return True, res.stdout.strip()
     except Exception:
@@ -112,7 +112,7 @@ def _run_cmd(cmd: list[str]) -> tuple[bool, str]:
     if platform.system() != "Windows" and os.name != "nt" and os.geteuid() != 0:
         try:
             sudo_cmd = ["sudo", "-n"] + cmd
-            res = subprocess.run(sudo_cmd, capture_output=True, text=True, check=False, timeout=5)
+            res = subprocess.run(sudo_cmd, capture_output=True, text=True, check=False, timeout=timeout)
             return res.returncode == 0, (res.stdout or res.stderr).strip()
         except Exception as exc:
             return False, str(exc)
@@ -307,6 +307,31 @@ FW_RULES_CHAIN = "NETOPS_FW_RULES"
 FW_WIN_PREFIX = "NETOPS_FW_RULE"
 FW_HOSTS_START = "# >>> NETOPS-FW-RULES START"
 FW_HOSTS_END = "# <<< NETOPS-FW-RULES END"
+LEGACY_SITE_BLOCKER_START = "# >>> NETOPS-SITE-BLOCKER START"
+LEGACY_SITE_BLOCKER_END = "# <<< NETOPS-SITE-BLOCKER END"
+
+# Shared multi-tenant CDN ranges that host thousands of unrelated websites on the same IP.
+# Blocking these IPs in OS firewall causes collateral damage to unrelated sites; domain-level
+# hosts/DNS sinkholing handles CDN-fronted domains cleanly without breaking other sites.
+_SHARED_CDN_NETWORKS = (
+    ipaddress.ip_network("104.16.0.0/12"),     # Cloudflare
+    ipaddress.ip_network("172.64.0.0/13"),     # Cloudflare
+    ipaddress.ip_network("162.158.0.0/15"),    # Cloudflare
+    ipaddress.ip_network("188.114.96.0/20"),   # Cloudflare
+    ipaddress.ip_network("198.41.128.0/17"),   # Cloudflare
+    ipaddress.ip_network("2606:4700::/32"),    # Cloudflare IPv6
+    ipaddress.ip_network("151.101.0.0/16"),    # Fastly
+    ipaddress.ip_network("199.232.0.0/16"),    # Fastly
+    ipaddress.ip_network("2a04:4e40::/32"),    # Fastly IPv6
+)
+
+
+def _is_shared_cdn_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        return any(addr in net for net in _SHARED_CDN_NETWORKS if addr.version == net.version)
+    except ValueError:
+        return False
 
 _last_applied_rules_version: str | None = None
 
@@ -351,10 +376,10 @@ def _sync_agent_hosts_file(domains: list[str]) -> tuple[bool, str]:
         inside = False
         for line in existing.splitlines():
             s = line.strip()
-            if s == FW_HOSTS_START:
+            if s in (FW_HOSTS_START, LEGACY_SITE_BLOCKER_START):
                 inside = True
                 continue
-            if s == FW_HOSTS_END:
+            if s in (FW_HOSTS_END, LEGACY_SITE_BLOCKER_END):
                 inside = False
                 continue
             if not inside:
@@ -492,9 +517,26 @@ def _apply_linux_fw_rules(rules: list[dict], server_ips: list[str]) -> tuple[int
 
 def _apply_windows_fw_rules(rules: list[dict]) -> tuple[int, str | None]:
     """Apply IP/CIDR and Port/Protocol rules into Windows Firewall via netsh advfirewall."""
-    # Clean previously managed NETOPS_FW_RULE entries
-    _run_cmd(["powershell", "-NoProfile", "-Command",
-              f"Get-NetFirewallRule -DisplayName '{FW_WIN_PREFIX}_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"])
+    # Clean previously managed NETOPS_FW_RULE entries (use 25s timeout because Get-NetFirewallRule can be slow)
+    clean_ok, clean_out = _run_cmd(
+        [
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+            f"Get-NetFirewallRule -DisplayName '{FW_WIN_PREFIX}_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue",
+        ],
+        timeout=25,
+    )
+    clean_err: str | None = None
+    if not clean_ok:
+        # Fallback: enumerate & delete via netsh if PowerShell failed/timed out
+        ok_show, show_out = _run_cmd(["netsh", "advfirewall", "firewall", "show", "rule", "name=all"], timeout=20)
+        if ok_show and show_out:
+            for line in show_out.splitlines():
+                if "Rule Name:" in line:
+                    rname = line.split(":", 1)[1].strip()
+                    if rname.startswith(f"{FW_WIN_PREFIX}_"):
+                        _run_cmd(["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rname}"], timeout=8)
+        else:
+            clean_err = f"Windows Firewall cleanup failed: {clean_out or 'timed out'}"
 
     applied = 0
     for idx, rule in enumerate(rules):
@@ -514,7 +556,7 @@ def _apply_windows_fw_rules(rules: list[dict]) -> tuple[int, str | None]:
                     "netsh", "advfirewall", "firewall", "add", "rule",
                     f"name={rname}", f"dir={d}", f"action={action}",
                     f"remoteip={target}",
-                ])
+                ], timeout=10)
                 if ok:
                     applied += 1
             elif rtype == "port":
@@ -525,10 +567,10 @@ def _apply_windows_fw_rules(rules: list[dict]) -> tuple[int, str | None]:
                         "netsh", "advfirewall", "firewall", "add", "rule",
                         f"name={rname}_{p}", f"dir={d}", f"action={action}",
                         f"protocol={p}", port_flag,
-                    ])
+                    ], timeout=10)
                     if ok:
                         applied += 1
-    return applied, None
+    return applied, clean_err
 
 
 _NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
@@ -606,7 +648,7 @@ def _resolve_blocked_domain_ips(domains: list[str], server_ips: list[str]) -> li
         v4_ips = _dns_query_upstream(dom, 1, "1.1.1.1", timeout=0.6) or _dns_query_upstream(dom, 1, "8.8.8.8", timeout=0.6)
         v6_ips = _dns_query_upstream(dom, 28, "1.1.1.1", timeout=0.6)
         for ip in v4_ips:
-            if ip in protected:
+            if ip in protected or _is_shared_cdn_ip(ip):
                 continue
             try:
                 obj = ipaddress.ip_address(ip)
@@ -620,7 +662,7 @@ def _resolve_blocked_domain_ips(domains: list[str], server_ips: list[str]) -> li
             except ValueError:
                 continue
         for ip in v6_ips:
-            if ip in protected:
+            if ip in protected or _is_shared_cdn_ip(ip):
                 continue
             try:
                 obj = ipaddress.ip_address(ip)

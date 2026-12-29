@@ -34,7 +34,31 @@ logger = logging.getLogger("netops.site_blocker")
 
 MARKER_START = "# >>> NETOPS-SITE-BLOCKER START"
 MARKER_END = "# <<< NETOPS-SITE-BLOCKER END"
+FW_MARKER_START = "# >>> NETOPS-FW-RULES START"
+FW_MARKER_END = "# <<< NETOPS-FW-RULES END"
 IPTABLES_CHAIN = "NETOPS_SITE_BLOCK"
+
+# Shared multi-tenant CDN IP ranges (Cloudflare / Fastly) that host thousands of unrelated sites.
+# Never block these entire IPs in iptables so unrelated websites remain reachable.
+_SHARED_CDN_RANGES = (
+    ipaddress.ip_network("104.16.0.0/12"),
+    ipaddress.ip_network("172.64.0.0/13"),
+    ipaddress.ip_network("162.158.0.0/15"),
+    ipaddress.ip_network("188.114.96.0/20"),
+    ipaddress.ip_network("198.41.128.0/17"),
+    ipaddress.ip_network("2606:4700::/32"),
+    ipaddress.ip_network("151.101.0.0/16"),
+    ipaddress.ip_network("199.232.0.0/16"),
+    ipaddress.ip_network("2a04:4e40::/32"),
+)
+
+
+def _is_shared_cdn_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+        return any(addr in net for net in _SHARED_CDN_RANGES if addr.version == net.version)
+    except ValueError:
+        return False
 
 _LOCK = threading.Lock()
 _LAST_APPLIED_STATE: tuple[frozenset[str], tuple[tuple[str, tuple[str, ...]], ...]] | None = None
@@ -139,10 +163,10 @@ def build_hosts_content(existing_text: str, domains: Iterable[str]) -> str:
     inside_block = False
     for line in lines:
         stripped = line.strip()
-        if stripped == MARKER_START:
+        if stripped in (MARKER_START, FW_MARKER_START):
             inside_block = True
             continue
-        if stripped == MARKER_END:
+        if stripped in (MARKER_END, FW_MARKER_END):
             inside_block = False
             continue
         if not inside_block:
@@ -314,7 +338,7 @@ def resolve_public_ips_for_domains(domains: Iterable[str]) -> tuple[list[str], l
     with ThreadPoolExecutor(max_workers=min(16, len(targets))) as pool:
         for v4_list, v6_list in pool.map(_lookup, sorted(targets)):
             for ip in v4_list:
-                if _is_safe_public_block_ip(ip):
+                if _is_safe_public_block_ip(ip) and not _is_shared_cdn_ip(ip):
                     v4_set.add(ip)
                     try:
                         packed = socket.inet_aton(ip)
@@ -323,7 +347,7 @@ def resolve_public_ips_for_domains(domains: Iterable[str]) -> tuple[list[str], l
                     except Exception:
                         pass
             for ip in v6_list:
-                if _is_safe_public_block_ip(ip):
+                if _is_safe_public_block_ip(ip) and not _is_shared_cdn_ip(ip):
                     v6_set.add(ip)
 
     return sorted(v4_set), sorted(v6_set)
