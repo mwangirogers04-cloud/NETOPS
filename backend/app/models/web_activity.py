@@ -43,6 +43,7 @@ class WebFilterPolicy(Base):
     custom_blocked_domains: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     custom_allowed_domains: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     sniffer_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    lan_observer_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
         default=lambda: datetime.now(timezone.utc),

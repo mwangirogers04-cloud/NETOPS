@@ -229,26 +229,43 @@ def harvest_live_socket_connections(max_ips: int = 35) -> list[tuple[str, str, s
     except Exception as exc:
         logger.debug(f"[HARVESTER] ss note: {exc}")
 
-    # 2. Gateway conntrack table (captures forwarded traffic of OTHER LAN devices!)
+    # 2. Gateway conntrack table (captures forwarded TCP & UDP/QUIC traffic of OTHER LAN devices!)
+    conntrack_lines: list[str] = []
     conntrack_path = "/proc/net/nf_conntrack"
     if os.path.exists(conntrack_path):
         try:
             with open(conntrack_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if "dport=443 " not in line and "dport=80 " not in line:
-                        continue
-                    src_m = re.search(r"src=([0-9.]+)", line)
-                    dst_m = re.search(r"dst=([0-9.]+)", line)
-                    dport_m = re.search(r"dport=(\d+)", line)
-                    if src_m and dst_m and dport_m:
-                        src_ip = src_m.group(1)
-                        dst_ip = dst_m.group(1)
-                        dport = int(dport_m.group(1))
-                        if dport in _WEB_PORTS and _is_public_ip(dst_ip) and not _is_public_ip(src_ip):
-                            proto = "HTTPS" if dport in (443, 8443) else "HTTP"
-                            raw_pairs.add((src_ip, dst_ip, proto))
+                conntrack_lines = f.readlines()
         except Exception as exc:
-            logger.debug(f"[HARVESTER] conntrack note: {exc}")
+            logger.debug(f"[HARVESTER] conntrack file note: {exc}")
+    if not conntrack_lines:
+        try:
+            ct_res = subprocess.run(
+                ["conntrack", "-L"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=2,
+            )
+            if ct_res.returncode == 0 and ct_res.stdout:
+                conntrack_lines = ct_res.stdout.splitlines()
+        except Exception:
+            pass
+
+    for line in conntrack_lines:
+        if "dport=443 " not in line and "dport=80 " not in line and "dport=8443 " not in line:
+            continue
+        src_m = re.search(r"src=([0-9.]+)", line)
+        dst_m = re.search(r"dst=([0-9.]+)", line)
+        dport_m = re.search(r"dport=(\d+)", line)
+        if src_m and dst_m and dport_m:
+            src_ip = src_m.group(1)
+            dst_ip = dst_m.group(1)
+            dport = int(dport_m.group(1))
+            if dport in _WEB_PORTS and _is_public_ip(dst_ip) and not _is_public_ip(src_ip):
+                is_udp = "udp" in line.lower()
+                proto = "QUIC_SNI" if (is_udp and dport == 443) else ("HTTPS" if dport in (443, 8443) else "HTTP")
+                raw_pairs.add((src_ip, dst_ip, proto))
 
     if not raw_pairs:
         return []
@@ -371,6 +388,10 @@ def build_discovered_sites_summary(
             "last_seen": entry["last_seen"],
         })
 
-    # Sort: active browsed sites with most devices/hits first, then blocked sites
-    output.sort(key=lambda x: (x["device_count"] > 0, x["hit_count"], x["is_blocked"]), reverse=True)
+    # Sort discovered sites strictly alphabetically (A -> Z, ignoring any leading www.)
+    def _alpha_key(item: dict[str, Any]) -> str:
+        d = (item.get("domain") or "").strip().lower()
+        return d[4:] if d.startswith("www.") else d
+
+    output.sort(key=_alpha_key)
     return output

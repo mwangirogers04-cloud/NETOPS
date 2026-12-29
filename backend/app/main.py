@@ -60,6 +60,10 @@ from .services.web_traffic_sniffer import (
     start_web_traffic_sniffer,
     stop_web_traffic_sniffer,
 )
+from .services.lan_web_observer import (
+    start_lan_observer,
+    stop_lan_observer,
+)
 from .services.dns_server import (
     start_dns_server,
     stop_dns_server,
@@ -347,7 +351,7 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             print(f"[DB] Table verification note: {exc}")
 
-        # Ensure per-device firewall targeting columns exist on existing databases
+        # Ensure per-device firewall targeting & web_filter_policies columns exist on existing databases
         try:
             from sqlalchemy import inspect as sa_inspect, text as sa_text
             inspector = sa_inspect(engine)
@@ -363,8 +367,16 @@ async def lifespan(app: FastAPI):
                         if col_name not in existing_cols:
                             conn.execute(sa_text(f"ALTER TABLE firewall_rules ADD COLUMN {col_name} {col_type}"))
                             print(f"[DB] Added column firewall_rules.{col_name}")
+            if inspector.has_table("web_filter_policies"):
+                wf_cols = {c["name"] for c in inspector.get_columns("web_filter_policies")}
+                if "lan_observer_enabled" not in wf_cols:
+                    with engine.begin() as conn:
+                        conn.execute(
+                            sa_text("ALTER TABLE web_filter_policies ADD COLUMN lan_observer_enabled BOOLEAN DEFAULT FALSE")
+                        )
+                        print("[DB] Added column web_filter_policies.lan_observer_enabled")
         except Exception as col_exc:
-            print(f"[DB] FirewallRule column migration note: {col_exc}")
+            print(f"[DB] Column migration note: {col_exc}")
 
         db = SessionLocal()
         try:
@@ -410,10 +422,23 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             print(f"[DNS-SERVER] Startup note: {exc}")
 
+        try:
+            from .services.web_traffic_sniffer import get_or_create_web_policy
+            with SessionLocal() as _pol_db:
+                _pol = get_or_create_web_policy(_pol_db)
+                if getattr(_pol, "lan_observer_enabled", False):
+                    start_lan_observer()
+        except Exception as exc:
+            print(f"[LAN-OBSERVER] Startup note: {exc}")
+
     yield
 
     # Shutdown tasks
     if not _is_cloud_host():
+        try:
+            await asyncio.to_thread(stop_lan_observer)
+        except Exception:
+            pass
         try:
             await asyncio.to_thread(clear_all_l2_quarantines)
         except Exception:

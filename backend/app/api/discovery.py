@@ -1251,6 +1251,20 @@ def agent_heartbeat(
             if mac_val:
                 agent_macs.append(str(mac_val).strip())
 
+    web_monitoring_cfg = {"sniffer_enabled": True, "lan_observer_enabled": False}
+    try:
+        from ..services.web_traffic_sniffer import get_or_create_web_policy
+        web_pol = get_or_create_web_policy(db)
+        web_monitoring_cfg = {
+            "sniffer_enabled": bool(web_pol.sniffer_enabled),
+            "lan_observer_enabled": bool(getattr(web_pol, "lan_observer_enabled", False)),
+        }
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
     return {
         "status": "ok",
         "agent_id": reg["agent_id"],
@@ -1263,6 +1277,7 @@ def agent_heartbeat(
         "allowed_devices": allowed_devices,
         "reboot_commands": reboot_commands,
         "update_commands": _build_linux_update_commands(db),
+        "web_monitoring": web_monitoring_cfg,
         "firewall_rules": build_agent_firewall_bundle(
             db,
             client_ip=agent_ips[0] if agent_ips else None,
@@ -1467,7 +1482,19 @@ def sync_agent_devices(
 
         from .web_activity import get_effective_blocked_domains
         from ..services.firewall_engine import build_agent_firewall_bundle
-
+        sync_web_mon = {"sniffer_enabled": True, "lan_observer_enabled": False}
+        try:
+            from ..services.web_traffic_sniffer import get_or_create_web_policy
+            sync_web_pol = get_or_create_web_policy(db)
+            sync_web_mon = {
+                "sniffer_enabled": bool(sync_web_pol.sniffer_enabled),
+                "lan_observer_enabled": bool(getattr(sync_web_pol, "lan_observer_enabled", False)),
+            }
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
         sync_agent_ips: list[str] = []
         sync_agent_macs: list[str] = []
         for iface in (getattr(request, "interfaces", None) or []):
@@ -1492,6 +1519,7 @@ def sync_agent_devices(
             "scan_commands": scan_commands,
             "update_commands": _build_linux_update_commands(db),
             "blocked_domains": get_effective_blocked_domains(db),
+            "web_monitoring": sync_web_mon,
             "firewall_rules": build_agent_firewall_bundle(
                 db,
                 client_ip=sync_agent_ips[0] if sync_agent_ips else None,

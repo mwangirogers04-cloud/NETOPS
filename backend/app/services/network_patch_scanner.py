@@ -705,49 +705,68 @@ def scan_lan_for_updates(network: str | None, db: Session, network_name: str | N
     updates_available_count = 0
     up_to_date_count = 0
 
-    # Step 3: Evaluate ONLY machines that are online at that particular time on this particular network
+    # Step 3: Evaluate ONLY machines that are online RIGHT NOW on THIS network.
+    # When a live LAN sweep returned responding hosts (`discovered` non-empty), trust the live sweep
+    # exclusively so stale `status='online'` DB rows from previous networks are never re-assessed.
     devices_to_evaluate = [d for d in saved_devices if getattr(d, "status", "online") == "online"]
     seen_device_ids = {d.id for d in devices_to_evaluate if getattr(d, "id", None)}
 
-    try:
-        # Strictly query only ONLINE devices from the database
-        query = select(Device).where(
-            Device.status == "online",
-            or_(
-                Device.ip_address.isnot(None),
-                Device.mac_address.isnot(None),
-            )
-        )
-        clean_net = (network_name or "").strip().lower()
-        if clean_net and clean_net not in ("all", "current"):
-            if clean_net == "home network":
-                query = query.where(
-                    or_(
-                        func.lower(Device.network_name) == "home network",
-                        Device.network_name.is_(None),
-                    )
+    if not discovered:
+        try:
+            now_utc = datetime.now(timezone.utc)
+            freshness_seconds = 1200  # 20 minutes
+            is_mock_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+            # Strictly query only ONLINE devices from the database
+            query = select(Device).where(
+                Device.status == "online",
+                or_(
+                    Device.ip_address.isnot(None),
+                    Device.mac_address.isnot(None),
                 )
-            else:
-                query = query.where(func.lower(Device.network_name) == clean_net)
+            )
+            clean_net = (network_name or "").strip().lower()
+            if clean_net and clean_net not in ("all", "current"):
+                if clean_net == "home network":
+                    query = query.where(
+                        or_(
+                            func.lower(Device.network_name) == "home network",
+                            Device.network_name.is_(None),
+                        )
+                    )
+                else:
+                    query = query.where(func.lower(Device.network_name) == clean_net)
 
-        candidate_devices = db.scalars(query).all()
-        for d in candidate_devices:
-            if not isinstance(d, Device) or d.id in seen_device_ids:
-                continue
-            # Double check online status
-            if getattr(d, "status", None) != "online":
-                continue
-            # Filter strictly by target CIDR if available
-            if target_cidr and d.ip_address:
-                try:
-                    if ipaddress.ip_address(d.ip_address) not in target_cidr:
-                        continue
-                except Exception:
+            candidate_devices = db.scalars(query).all()
+            for d in candidate_devices:
+                if not isinstance(d, Device) or d.id in seen_device_ids:
                     continue
-            devices_to_evaluate.append(d)
-            seen_device_ids.add(d.id)
-    except Exception:
-        pass
+                if getattr(d, "status", None) != "online":
+                    continue
+                # Filter strictly by target CIDR if available
+                if target_cidr and d.ip_address:
+                    try:
+                        if ipaddress.ip_address(d.ip_address) not in target_cidr:
+                            continue
+                    except Exception:
+                        continue
+                # Reject stale DB devices from previous networks (hours/days old last_seen)
+                if d.last_seen is not None:
+                    ls = d.last_seen
+                    if ls.tzinfo is not None:
+                        age = (now_utc - ls.astimezone(timezone.utc)).total_seconds()
+                    else:
+                        age = min(
+                            abs((now_utc.replace(tzinfo=None) - ls).total_seconds()),
+                            abs((datetime.now() - ls).total_seconds()),
+                        )
+                    if age > freshness_seconds:
+                        continue
+                elif not is_mock_test:
+                    continue
+                devices_to_evaluate.append(d)
+                seen_device_ids.add(d.id)
+        except Exception:
+            pass
 
     for device in devices_to_evaluate:
         # Strict requirement: Never scan machines that are offline

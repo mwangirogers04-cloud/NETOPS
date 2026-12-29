@@ -99,6 +99,14 @@ const ruleMatchesDeviceCard = (rule, device) => {
   return false;
 };
 
+const sortSitesAlphabetically = (list) => {
+  if (!Array.isArray(list)) return [];
+  const norm = (d) => String(d || "").trim().toLowerCase().replace(/^www\./, "");
+  return [...list].sort((a, b) =>
+    norm(a?.domain).localeCompare(norm(b?.domain), undefined, { sensitivity: "base" })
+  );
+};
+
 const getDeviceBlockStatus = (domain, device, customBlockedList, deviceBlocks) => {
   const clean = (domain || "").trim().toLowerCase();
   if (!clean) return { blocked: false, scope: null };
@@ -143,6 +151,7 @@ export default function WebActivityPage({
   const [lastRefreshedAt, setLastRefreshedAt] = useState(new Date());
   const [clearingHistory, setClearingHistory] = useState(false);
   const [scanning, setScanning] = useState(false);
+  const [togglingObserver, setTogglingObserver] = useState(false);
   const [discoveredSites, setDiscoveredSites] = useState([]);
   const [deviceBlocks, setDeviceBlocks] = useState([]);
   const [scanMeta, setScanMeta] = useState(null);
@@ -177,7 +186,7 @@ export default function WebActivityPage({
       });
       if (res.ok) {
         const data = await res.json();
-        setDiscoveredSites(Array.isArray(data.sites) ? data.sites : []);
+        setDiscoveredSites(sortSitesAlphabetically(data.sites));
       }
     } catch (err) {
       console.error("Error fetching discovered sites:", err);
@@ -317,7 +326,7 @@ export default function WebActivityPage({
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.discovered_sites)) {
-          setDiscoveredSites(data.discovered_sites);
+          setDiscoveredSites(sortSitesAlphabetically(data.discovered_sites));
         }
         setScanMeta({
           timestamp: data.timestamp,
@@ -426,6 +435,45 @@ export default function WebActivityPage({
     }
   };
 
+  // One-click toggle for Transparent L2 LAN Observer (captures peer PCs/phones without changing router DNS)
+  const handleToggleLanObserver = async (nextEnabled) => {
+    setTogglingObserver(true);
+    try {
+      const res = await fetch(`${API_URL}/web-activity/lan-observer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        body: JSON.stringify({ enabled: Boolean(nextEnabled) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setPolicy((prev) =>
+          prev
+            ? {
+                ...prev,
+                lan_observer_enabled: Boolean(data.enabled),
+                sniffer_enabled: data.enabled ? true : prev.sniffer_enabled,
+              }
+            : prev
+        );
+        const obsErr = data.lan_observer?.last_error;
+        showBanner(
+          data.message ||
+            (data.enabled
+              ? "Transparent LAN Observer enabled."
+              : "Transparent LAN Observer stopped and ARP tables restored."),
+          obsErr && data.enabled && !data.lan_observer?.cloud_mode ? "error" : "success"
+        );
+        await Promise.all([fetchDnsStatus(), fetchActiveSessions(activeMinutes)]);
+      } else {
+        showBanner(data.detail || "Failed to toggle Transparent LAN Observer (sign in required).", "error");
+      }
+    } catch (err) {
+      showBanner(`Error updating LAN Observer: ${err.message}`, "error");
+    } finally {
+      setTogglingObserver(false);
+    }
+  };
+
   // Save Policy
   const handleSavePolicy = async () => {
     if (!policy) return;
@@ -444,6 +492,7 @@ export default function WebActivityPage({
           custom_blocked_domains: policy.custom_blocked_domains || "",
           custom_allowed_domains: policy.custom_allowed_domains || "",
           sniffer_enabled: policy.sniffer_enabled,
+          lan_observer_enabled: Boolean(policy.lan_observer_enabled),
         }),
       });
       if (res.ok) {
@@ -615,9 +664,15 @@ export default function WebActivityPage({
 
   const dnsServerInfo = dnsStatus?.dns_server || {};
   const snifferInfo = dnsStatus?.sniffer || {};
+  const lanObserverInfo = dnsStatus?.lan_observer || {};
+  const visibilityDiag = dnsStatus?.visibility_diagnosis || null;
   const setupGuide = dnsStatus?.setup_guide || {};
   const displayDnsIp =
     dnsServerInfo.recommended_dns_ip || setupGuide.display_dns_ip || "192.168.0.111";
+  const lanObserverEnabled = Boolean(
+    lanObserverInfo.enabled ?? policy?.lan_observer_enabled ?? false
+  );
+  const idleDevicesCount = activeSessions.filter((s) => !s.domain || s.domain === "__idle__").length;
 
   return (
     <div
@@ -938,24 +993,26 @@ export default function WebActivityPage({
         </div>
 
         {(() => {
-          const visibleSites = discoveredSites.filter((site) => {
-            if (siteFilterStatus === "blocked" && !site.is_blocked) return false;
-            if (siteFilterStatus === "allowed" && site.is_blocked) return false;
-            if (siteSearch.trim()) {
-              const q = siteSearch.trim().toLowerCase();
-              const devMatch = (site.devices || []).some(
-                (d) =>
-                  (d.hostname || "").toLowerCase().includes(q) ||
-                  (d.ip_address || "").toLowerCase().includes(q)
-              );
-              return (
-                (site.domain || "").toLowerCase().includes(q) ||
-                (site.category || "").toLowerCase().includes(q) ||
-                devMatch
-              );
-            }
-            return true;
-          });
+          const visibleSites = sortSitesAlphabetically(
+            discoveredSites.filter((site) => {
+              if (siteFilterStatus === "blocked" && !site.is_blocked) return false;
+              if (siteFilterStatus === "allowed" && site.is_blocked) return false;
+              if (siteSearch.trim()) {
+                const q = siteSearch.trim().toLowerCase();
+                const devMatch = (site.devices || []).some(
+                  (d) =>
+                    (d.hostname || "").toLowerCase().includes(q) ||
+                    (d.ip_address || "").toLowerCase().includes(q)
+                );
+                return (
+                  (site.domain || "").toLowerCase().includes(q) ||
+                  (site.category || "").toLowerCase().includes(q) ||
+                  devMatch
+                );
+              }
+              return true;
+            })
+          );
 
           if (visibleSites.length === 0) {
             return (
@@ -1209,7 +1266,14 @@ export default function WebActivityPage({
               <span>
                 TLS SNI:{" "}
                 <strong style={{ color: snifferInfo.sni_running ? "#059669" : "var(--text-secondary)" }}>
-                  {snifferInfo.sni_running ? "Active" : dnsServerInfo.cloud_mode ? "Local Agent" : "SPAN/Gateway"}
+                  {snifferInfo.sni_running ? `Active (${snifferInfo.sni_packets_captured ?? 0})` : dnsServerInfo.cloud_mode ? "Local Agent" : "SPAN/Gateway"}
+                </strong>
+              </span>
+              <span>•</span>
+              <span>
+                QUIC/HTTP3:{" "}
+                <strong style={{ color: (snifferInfo.quic_packets_captured ?? 0) > 0 || snifferInfo.sni_running ? "#059669" : "var(--text-secondary)" }}>
+                  {snifferInfo.quic_packets_captured ?? 0}
                 </strong>
               </span>
               {dnsServerInfo.running && (
@@ -1233,6 +1297,41 @@ export default function WebActivityPage({
                 </>
               )}
             </span>
+
+            {canManageBlocks && (
+              <button
+                type="button"
+                disabled={togglingObserver}
+                onClick={() => handleToggleLanObserver(!lanObserverEnabled)}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  fontSize: "11.5px",
+                  fontWeight: "700",
+                  padding: "4px 10px",
+                  borderRadius: "999px",
+                  cursor: togglingObserver ? "wait" : "pointer",
+                  background: lanObserverEnabled
+                    ? "rgba(16, 185, 129, 0.16)"
+                    : "rgba(2, 132, 199, 0.12)",
+                  color: lanObserverEnabled ? "#059669" : "#0284c7",
+                  border: lanObserverEnabled
+                    ? "1px solid rgba(16, 185, 129, 0.45)"
+                    : "1px solid rgba(2, 132, 199, 0.35)",
+                }}
+                title="Safely forward non-quarantined LAN peer traffic through NETOPS (with IP forwarding ON) to inspect DNS, TLS SNI, QUIC/HTTP3, and HTTP without changing router settings"
+              >
+                <Radar size={12} className={togglingObserver ? "spin-active" : ""} />
+                {togglingObserver
+                  ? "Updating..."
+                  : lanObserverEnabled
+                  ? lanObserverInfo.active
+                    ? `LAN Observer ON (${lanObserverInfo.observed_devices_count ?? 0} peers)`
+                    : "LAN Observer ON (Agent Sync)"
+                  : "Enable LAN Observer"}
+              </button>
+            )}
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
@@ -1307,6 +1406,84 @@ export default function WebActivityPage({
             </button>
           </div>
         </div>
+
+        {/* Actionable Visibility Notice when peer devices show 0 sites */}
+        {((visibilityDiag?.status === "needs_setup" && idleDevicesCount > 0) ||
+          (lanObserverEnabled && lanObserverInfo.last_error && !lanObserverInfo.cloud_mode)) && (
+          <div
+            style={{
+              marginTop: "12px",
+              padding: "10px 14px",
+              borderRadius: "8px",
+              background: "rgba(245, 158, 11, 0.10)",
+              border: "1px solid rgba(245, 158, 11, 0.40)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: "10px",
+              fontSize: "12px",
+              color: "var(--text-primary)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "flex-start", gap: "8px", maxWidth: "820px" }}>
+              <AlertTriangle size={16} color="#d97706" style={{ flexShrink: 0, marginTop: "1px" }} />
+              <div>
+                <strong style={{ color: "#b45309" }}>
+                  {lanObserverEnabled && lanObserverInfo.last_error && !lanObserverInfo.cloud_mode
+                    ? "Transparent LAN Observer Notice: "
+                    : `${idleDevicesCount} connected device${idleDevicesCount === 1 ? "" : "s"} currently show 0 sites visited — `}
+                </strong>
+                <span style={{ color: "var(--text-secondary)" }}>
+                  {lanObserverEnabled && lanObserverInfo.last_error && !lanObserverInfo.cloud_mode
+                    ? lanObserverInfo.last_error
+                    : visibilityDiag?.reason ||
+                      `On a switched Wi-Fi/LAN, other computers send traffic directly to your router. Enable Transparent LAN Observer (no router login required) or set Router DHCP Primary DNS to ${displayDnsIp}.`}
+                </span>
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+              {canManageBlocks && !lanObserverEnabled && (
+                <button
+                  type="button"
+                  disabled={togglingObserver}
+                  onClick={() => handleToggleLanObserver(true)}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "5px",
+                    fontSize: "11.5px",
+                    fontWeight: "700",
+                    padding: "5px 11px",
+                    borderRadius: "6px",
+                    border: "1px solid #0284c7",
+                    background: "#0284c7",
+                    color: "#ffffff",
+                    cursor: togglingObserver ? "wait" : "pointer",
+                  }}
+                >
+                  <Radar size={12} /> Enable Transparent LAN Observer
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSetupGuide(true)}
+                style={{
+                  fontSize: "11.5px",
+                  fontWeight: "600",
+                  padding: "5px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-strong)",
+                  background: "var(--bg-surface)",
+                  color: "var(--text-primary)",
+                  cursor: "pointer",
+                }}
+              >
+                Router DNS Guide
+              </button>
+            </div>
+          </div>
+        )}
 
         {showSetupGuide && (
           <div
@@ -1489,7 +1666,7 @@ export default function WebActivityPage({
         const deviceList = Object.values(groupedDevices)
           .map((dev) => ({
             ...dev,
-            sites: Object.values(dev.sitesMap).sort((a, b) => a.seconds_ago - b.seconds_ago),
+            sites: sortSitesAlphabetically(Object.values(dev.sitesMap)),
           }))
           .sort((a, b) => a.minSecondsAgo - b.minSecondsAgo);
 
@@ -1527,42 +1704,44 @@ export default function WebActivityPage({
           (sum, d) => sum + d.sites.length,
           0
         );
-        const visibleSessions = Object.values(
-          activeSessions.reduce((map, s) => {
-            if (!s.domain || s.domain === "__idle__") return map;
-            if (hideNoise && isSystemNoise(s.domain)) return map;
-            const rootDomain = getRootDomain(s.domain) || s.domain;
-            const sessKey = `${s.ip_address || s.hostname || "unknown"}__${rootDomain}`;
-            const hits = s.hit_count || 1;
-            if (!map[sessKey]) {
-              map[sessKey] = { ...s, domain: rootDomain, hit_count: hits };
-            } else {
-              map[sessKey].hit_count += hits;
-              if (map[sessKey].category === "general" && s.category && s.category !== "general") {
-                map[sessKey].category = s.category;
+        const visibleSessions = sortSitesAlphabetically(
+          Object.values(
+            activeSessions.reduce((map, s) => {
+              if (!s.domain || s.domain === "__idle__") return map;
+              if (hideNoise && isSystemNoise(s.domain)) return map;
+              const rootDomain = getRootDomain(s.domain) || s.domain;
+              const sessKey = `${s.ip_address || s.hostname || "unknown"}__${rootDomain}`;
+              const hits = s.hit_count || 1;
+              if (!map[sessKey]) {
+                map[sessKey] = { ...s, domain: rootDomain, hit_count: hits };
+              } else {
+                map[sessKey].hit_count += hits;
+                if (map[sessKey].category === "general" && s.category && s.category !== "general") {
+                  map[sessKey].category = s.category;
+                }
+                if (s.is_violation) map[sessKey].is_violation = true;
+                if (s.action === "blocked") map[sessKey].action = "blocked";
+                if (s.seconds_ago < map[sessKey].seconds_ago) {
+                  map[sessKey].seconds_ago = s.seconds_ago;
+                  map[sessKey].status = s.status;
+                }
               }
-              if (s.is_violation) map[sessKey].is_violation = true;
-              if (s.action === "blocked") map[sessKey].action = "blocked";
-              if (s.seconds_ago < map[sessKey].seconds_ago) {
-                map[sessKey].seconds_ago = s.seconds_ago;
-                map[sessKey].status = s.status;
-              }
+              return map;
+            }, {})
+          ).filter((s) => {
+            if (categoryFilter !== "all" && s.category !== categoryFilter) return false;
+            if (violationsOnly && !s.is_violation) return false;
+            if (searchQuery) {
+              const q = searchQuery.toLowerCase().trim();
+              const match =
+                (s.domain || "").toLowerCase().includes(q) ||
+                (s.hostname || "").toLowerCase().includes(q) ||
+                (s.ip_address || "").toLowerCase().includes(q);
+              if (!match) return false;
             }
-            return map;
-          }, {})
-        ).filter((s) => {
-          if (categoryFilter !== "all" && s.category !== categoryFilter) return false;
-          if (violationsOnly && !s.is_violation) return false;
-          if (searchQuery) {
-            const q = searchQuery.toLowerCase().trim();
-            const match =
-              (s.domain || "").toLowerCase().includes(q) ||
-              (s.hostname || "").toLowerCase().includes(q) ||
-              (s.ip_address || "").toLowerCase().includes(q);
-            if (!match) return false;
-          }
-          return true;
-        });
+            return true;
+          })
+        );
 
         return (
           <div
@@ -2891,10 +3070,29 @@ export default function WebActivityPage({
                 />
                 <div>
                   <strong style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                    <Radar size={14} color="#0284c7" /> Passive Network DNS & TLS SNI Capture Active
+                    <Radar size={14} color="#0284c7" /> Passive Network DNS, TLS SNI &amp; QUIC/HTTP3 Capture Active
                   </strong>
                   <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-                    Captures live network queries across LAN & Wi-Fi interfaces
+                    Captures live IPv4 &amp; IPv6 browsing queries across LAN &amp; Wi-Fi interfaces
+                  </div>
+                </div>
+              </label>
+
+              <label style={{ display: "flex", alignItems: "flex-start", gap: "10px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(policy.lan_observer_enabled)}
+                  onChange={(e) =>
+                    setPolicy({ ...policy, lan_observer_enabled: e.target.checked })
+                  }
+                  style={{ marginTop: "3px" }}
+                />
+                <div>
+                  <strong style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                    <Network size={14} color="#059669" /> Transparent L2 LAN Observer (No Router DNS Change Needed)
+                  </strong>
+                  <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                    Safely forwards non-quarantined LAN peers through NETOPS (with kernel IP forwarding enabled) to read DNS, HTTPS TLS SNI, QUIC/HTTP3, and HTTP Host headers. Automatically restores ARP tables when disabled.
                   </div>
                 </div>
               </label>

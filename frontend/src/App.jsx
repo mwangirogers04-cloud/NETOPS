@@ -1105,7 +1105,12 @@ function App() {
     setLanScanLoading(true);
     setLanScanResult(null);
     try {
-      const targetSubnet = detectedSubnet || (selectedNetwork && selectedNetwork.includes("/") ? selectedNetwork : null);
+      const targetSubnet =
+        (detectedSubnet && isPrivateLanCidr(detectedSubnet) ? detectedSubnet : null) ||
+        (activeNetworkDetails?.default_network && isPrivateLanCidr(activeNetworkDetails.default_network)
+          ? activeNetworkDetails.default_network
+          : null) ||
+        (selectedNetwork && selectedNetwork.includes("/") ? selectedNetwork : null);
       const response = await fetch(`${API_URL}/endpoint-updates/scan-lan`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...getAuthHeaders() },
@@ -13797,12 +13802,20 @@ const Dashboard = () => {
     const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const net = netOverride !== undefined ? netOverride : selectedNetwork;
+      const effectiveSubnet =
+        (detectedSubnet && isPrivateLanCidr(detectedSubnet) ? detectedSubnet : null) ||
+        (activeNetworkDetails?.default_network && isPrivateLanCidr(activeNetworkDetails.default_network)
+          ? activeNetworkDetails.default_network
+          : null) ||
+        (activeNetworkDetails?.client_network && isPrivateLanCidr(activeNetworkDetails.client_network)
+          ? activeNetworkDetails.client_network
+          : null);
       const params = new URLSearchParams();
       if (net && net !== "all") {
         params.set("network_name", net);
       }
-      if (net === "current" && detectedSubnet) {
-        params.set("subnet", detectedSubnet);
+      if (net !== "all" && effectiveSubnet) {
+        params.set("subnet", effectiveSubnet);
       }
       params.set("online_only", "true");
 
@@ -13858,7 +13871,7 @@ const Dashboard = () => {
       window.removeEventListener("netops:refresh", onSyncTrigger);
       window.removeEventListener("focus", onSyncTrigger);
     };
-  }, [currentUser, selectedNetwork, detectedSubnet]);
+  }, [currentUser, selectedNetwork, detectedSubnet, activeNetworkDetails?.default_network]);
 
 const EndpointUpdatesPage = () => {
   const parseCheckedDate = (d) => {
@@ -13900,9 +13913,14 @@ const EndpointUpdatesPage = () => {
     return ageMinutes >= 0 && ageMinutes <= 15 ? "online" : "stale";
   };
 
-  const freshEndpointUpdates = endpointUpdates.filter(
-    (endpoint) => endpointFreshness(endpoint) === "online"
-  );
+  const freshEndpointUpdates = endpointUpdates.filter((endpoint) => {
+    if (endpointFreshness(endpoint) !== "online") return false;
+    const epIp = endpoint.ip_address || endpoint.device_ip;
+    if (!matchesSelectedNetwork({ ip_address: epIp, network_name: endpoint.network_name })) {
+      return false;
+    }
+    return true;
+  });
 
   const endpointsWithUpdates = freshEndpointUpdates.filter(
     (endpoint) =>

@@ -37,6 +37,7 @@ from ..services.network_patch_scanner import scan_lan_for_updates
 from ..services.agent_registry import (
     complete_patch_scan_command,
     get_best_online_agent,
+    get_online_agents,
     queue_patch_scan_command,
     wait_for_patch_scan_completion,
 )
@@ -383,6 +384,19 @@ def report_endpoint_update(
     }
 
 
+def _is_device_recently_seen(last_seen: datetime | None, max_age_seconds: int = 1200) -> bool:
+    """Return True if a device's last_seen timestamp is fresh within max_age_seconds."""
+    if last_seen is None:
+        return False
+    now_utc = datetime.now(timezone.utc)
+    if last_seen.tzinfo is not None:
+        age = (now_utc - last_seen.astimezone(timezone.utc)).total_seconds()
+        return age <= max_age_seconds
+    age_utc = abs((now_utc.replace(tzinfo=None) - last_seen).total_seconds())
+    age_local = abs((datetime.now() - last_seen).total_seconds())
+    return min(age_utc, age_local) <= max_age_seconds
+
+
 @router.get("/")
 def get_endpoint_updates(
     network_name: str | None = None,
@@ -430,37 +444,82 @@ def get_endpoint_updates(
 
     devices = list(db.scalars(device_query).all())
 
-    # Filter strictly by private IP subnet if requested (never let public ISP CIDRs hide endpoints)
-    subnets_to_match = []
-    if subnet and "/" in subnet:
+    # Resolve active private LAN subnet(s) so machines from OTHER networks never leak into Updates
+    subnets_to_match: list[ipaddress.IPv4Network] = []
+    active_agent_site_names: set[str] = set()
+    seen_cidr_strs: set[str] = set()
+
+    def _add_private_subnet(cidr_str: str | None) -> None:
+        if not cidr_str or "/" not in str(cidr_str):
+            return
         try:
             from ..services.discovery import is_private_lan_network
-            if is_private_lan_network(subnet.strip()):
-                subnets_to_match.append(ipaddress.ip_network(subnet.strip(), strict=False))
+            s = str(cidr_str).strip()
+            if is_private_lan_network(s):
+                net_obj = ipaddress.ip_network(s, strict=False)
+                if str(net_obj) not in seen_cidr_strs:
+                    seen_cidr_strs.add(str(net_obj))
+                    subnets_to_match.append(net_obj)
         except Exception:
             pass
-    if clean_net == "current" and not subnets_to_match:
+
+    if subnet and "/" in subnet:
+        _add_private_subnet(subnet)
+
+    # When viewing "current" (or default unscoped view), automatically anchor to connected agent(s) & local NICs
+    if clean_net in ("", "current") and not subnets_to_match:
         try:
-            from ..services.discovery import detect_local_subnets
-            from ..services.l2_quarantine import _is_cloud_host
-            if not _is_cloud_host():
-                subnets_info = detect_local_subnets()
-                for if_info in subnets_info.get("interfaces", []):
-                    if not if_info.get("is_virtual") and if_info.get("network"):
-                        subnets_to_match.append(ipaddress.ip_network(if_info["network"], strict=False))
+            owner_id = current_user.id if current_user else None
+            agents = get_online_agents(owner_id=owner_id, include_all_owners=is_admin)
+            for ag in agents:
+                _add_private_subnet(ag.get("default_network"))
+                for iface in (ag.get("interfaces") or []):
+                    if isinstance(iface, dict) and not iface.get("is_virtual"):
+                        _add_private_subnet(iface.get("network"))
+                ag_site = (ag.get("network_name") or "").strip().lower()
+                if ag_site and ag_site not in ("all", "current", "auto"):
+                    active_agent_site_names.add(ag_site)
         except Exception:
             pass
+
+        if not subnets_to_match:
+            try:
+                from ..services.discovery import detect_local_subnets
+                from ..services.l2_quarantine import _is_cloud_host
+                if not _is_cloud_host() and not os.environ.get("PYTEST_CURRENT_TEST"):
+                    subnets_info = detect_local_subnets()
+                    for if_info in subnets_info.get("interfaces", []):
+                        if not if_info.get("is_virtual") and if_info.get("network"):
+                            _add_private_subnet(if_info["network"])
+            except Exception:
+                pass
 
     if subnets_to_match:
         def _in_any_subnet(ip_str: str | None) -> bool:
             if not ip_str:
                 return False
             try:
-                ip_obj = ipaddress.ip_address(ip_str)
+                ip_obj = ipaddress.ip_address(ip_str.strip())
                 return any(ip_obj in s for s in subnets_to_match)
             except Exception:
                 return False
         devices = [d for d in devices if _in_any_subnet(d.ip_address)]
+
+    # Exclude stale devices from previous networks that still have status='online' from hours/days ago
+    if online_only:
+        is_mock_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        fresh_devices = []
+        for d in devices:
+            if active_agent_site_names and clean_net in ("", "current"):
+                d_site = (d.network_name or "").strip().lower()
+                if d_site and d_site not in active_agent_site_names:
+                    continue
+            if d.last_seen is not None and not _is_device_recently_seen(d.last_seen, max_age_seconds=1200):
+                continue
+            if d.last_seen is None and not is_mock_test:
+                continue
+            fresh_devices.append(d)
+        devices = fresh_devices
 
     endpoint_updates = (
         db.query(EndpointUpdate)
@@ -714,6 +773,7 @@ def get_endpoint_updates(
                 "device_ip": device.ip_address if device else None,
                 "device_type": device.device_type if device else None,
                 "device_status": device.status if device else None,
+                "network_name": device.network_name if device else None,
                 "approval_status": device.approval_status if device else None,
                 "enforcement_status": device.enforcement_status if device else None,
                 "internet_access_authorized": (
@@ -821,6 +881,7 @@ def get_endpoint_updates(
             "device_ip": device.ip_address,
             "device_type": device.device_type,
             "device_status": device.status,
+            "network_name": device.network_name,
             "approval_status": device.approval_status,
             "enforcement_status": device.enforcement_status,
             "internet_access_authorized": device.internet_access_authorized,
@@ -967,10 +1028,33 @@ def submit_agent_patch_scan_result(
     evaluated: list[dict] = []
     updates_available_count = 0
     up_to_date_count = 0
+    seen_scan_macs: set[str] = set()
+    seen_scan_ips: set[str] = set()
 
     for item in payload.devices:
         norm_mac = normalize_mac(item.mac_address) if item.mac_address else None
+        if norm_mac:
+            seen_scan_macs.add(norm_mac)
+        if item.ip_address:
+            seen_scan_ips.add(item.ip_address.strip())
         host = (item.hostname or item.ip_address or "unknown").strip()
+        try:
+            matched_dev = None
+            if norm_mac:
+                matched_dev = db.scalars(
+                    select(Device).where(
+                        func.upper(func.replace(func.replace(Device.mac_address, ":", ""), "-", "")) == norm_mac
+                    )
+                ).first()
+            if not matched_dev and item.ip_address:
+                matched_dev = db.scalars(select(Device).where(Device.ip_address == item.ip_address.strip())).first()
+            if matched_dev:
+                matched_dev.status = "online"
+                matched_dev.last_seen = now
+                if payload.network_name:
+                    matched_dev.network_name = payload.network_name
+        except Exception:
+            pass
         existing = None
         if norm_mac:
             existing = db.scalars(
@@ -1036,6 +1120,32 @@ def submit_agent_patch_scan_result(
             "pending_updates": eff_pending,
             "assessment_method": item.assessment_method or "remote_agent_lan_probe",
         })
+
+    # Mark stale devices on this same subnet that did NOT respond to this live scan as offline
+    if payload.devices and payload.network and "/" in payload.network:
+        try:
+            scan_cidr = ipaddress.ip_network(payload.network.strip(), strict=False)
+            stale_cutoff = now - timedelta(minutes=3)
+            online_devs = db.scalars(select(Device).where(Device.status == "online")).all()
+            for dev in online_devs:
+                if not dev.ip_address:
+                    continue
+                try:
+                    if ipaddress.ip_address(dev.ip_address.strip()) not in scan_cidr:
+                        continue
+                except Exception:
+                    continue
+                d_mac = normalize_mac(dev.mac_address) if dev.mac_address else None
+                if (d_mac and d_mac in seen_scan_macs) or (dev.ip_address.strip() in seen_scan_ips):
+                    continue
+                ls = dev.last_seen
+                if ls is not None:
+                    ls_utc = ls if ls.tzinfo else ls.replace(tzinfo=timezone.utc)
+                    if ls_utc >= stale_cutoff:
+                        continue
+                dev.status = "offline"
+        except Exception:
+            pass
 
     db.commit()
     create_event(

@@ -28,11 +28,13 @@ import argparse
 import atexit
 import concurrent.futures
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import platform
 import re
+import select as py_select
 import shutil
 import socket
 import struct
@@ -1169,33 +1171,651 @@ def _collect_local_browsed_domains(max_ips=20):
     return sorted(domains)[:60]
 
 
+_probe_lan_web_lock = threading.Lock()
+# (client_ip, protocol) -> {"mac": str|None, "domains": set[str]}
+_probe_lan_web_buffer = {}
+_probe_lan_web_dedup = {}
+_probe_lan_sniffer_started = False
+_probe_lan_sniffer_stop = threading.Event()
+_probe_force_lan_observer = False
+_probe_lan_observer_desired = False
+_probe_lan_observer_running = False
+_probe_lan_observer_stop = threading.Event()
+_probe_lan_observer_targets = {}
+_probe_lan_observer_lock = threading.Lock()
+_probe_lan_observer_saved_sysctls = {}
+_probe_lan_observer_warned_non_linux = False
+_probe_neigh_v6_to_mac = {}
+_probe_neigh_mac_to_v4 = {}
+_probe_neigh_cache_ts = 0.0
+
+_PROBE_QUIC_V1_SALT = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+_PROBE_QUIC_V2_SALT = bytes.fromhex("0dede3def700a6db819381be6e269dcbf9bd2ed9")
+_PROBE_NOISE_DOMAINS = (
+    "msftncsi.com", "msftconnecttest.com", "connectivitycheck.gstatic.com",
+    "detectportal.firefox.com", "captive.apple.com", "api.netops.co.ke", "localhost",
+)
+
+
+def _probe_is_noise_domain(domain):
+    if not domain or "." not in domain:
+        return True
+    d = domain.strip().lower().rstrip(".")
+    if d.endswith((".arpa", ".local", ".lan", ".home", ".internal", ".localdomain")):
+        return True
+    return any(d == n or d.endswith("." + n) for n in _PROBE_NOISE_DOMAINS)
+
+
+def _probe_extract_dns_query(payload):
+    try:
+        if len(payload) < 17:
+            return None
+        flags, qdcount = struct.unpack("!HH", payload[2:6])
+        if flags & 0x8000 or qdcount < 1:
+            return None
+        pos, labels = 12, []
+        while pos < len(payload):
+            n = payload[pos]
+            if n == 0:
+                break
+            if n & 0xC0 or pos + 1 + n > len(payload):
+                return None
+            labels.append(payload[pos + 1:pos + 1 + n].decode("ascii", errors="ignore"))
+            pos += 1 + n
+        name = ".".join(labels).strip().lower()
+        return name if name and "." in name else None
+    except Exception:
+        return None
+
+
+def _probe_extract_sni_body(body, start_pos=0):
+    try:
+        pos = start_pos + 34
+        if pos >= len(body):
+            return None
+        pos += 1 + body[pos]
+        if pos + 2 > len(body):
+            return None
+        pos += 2 + struct.unpack("!H", body[pos:pos + 2])[0]
+        if pos >= len(body):
+            return None
+        pos += 1 + body[pos]
+        if pos + 2 > len(body):
+            return None
+        ext_len = struct.unpack("!H", body[pos:pos + 2])[0]
+        pos += 2
+        end = min(len(body), pos + ext_len)
+        while pos + 4 <= end:
+            etype, elen = struct.unpack("!HH", body[pos:pos + 4])
+            pos += 4
+            if etype == 0x0000 and pos + 5 <= end:
+                list_len = struct.unpack("!H", body[pos:pos + 2])[0]
+                ntype = body[pos + 2]
+                nlen = struct.unpack("!H", body[pos + 3:pos + 5])[0]
+                if ntype == 0x00 and pos + 5 + nlen <= min(end, pos + 2 + list_len):
+                    host = body[pos + 5:pos + 5 + nlen].decode("ascii", errors="ignore").strip().lower()
+                    if host and "." in host and not host.replace(".", "").isdigit():
+                        return host
+                return None
+            pos += elen
+    except Exception:
+        return None
+    return None
+
+
+def _probe_extract_tls_sni(payload):
+    if len(payload) < 40:
+        return None
+    if payload[0] == 0x16 and payload[1] == 0x03 and len(payload) >= 43 and payload[5] == 0x01:
+        return _probe_extract_sni_body(payload, 9)
+    if payload[0] == 0x01:
+        return _probe_extract_sni_body(payload, 4)
+    return None
+
+
+def _probe_quic_varint(buf, pos):
+    if pos >= len(buf):
+        return None, pos
+    first = buf[pos]
+    length = 1 << (first >> 6)
+    if pos + length > len(buf):
+        return None, pos
+    val = first & 0x3F
+    for i in range(1, length):
+        val = (val << 8) | buf[pos + i]
+    return val, pos + length
+
+
+def _probe_hkdf_expand_label(secret, label, length):
+    full = b"tls13 " + label
+    hkdf_lbl = struct.pack("!HB", length, len(full)) + full + b"\x00"
+    return hmac.new(secret, hkdf_lbl + b"\x01", hashlib.sha256).digest()[:length]
+
+
+def _probe_extract_quic_sni(payload):
+    try:
+        if len(payload) < 64 or (payload[0] & 0xC0) != 0xC0:
+            return None
+        version = struct.unpack("!I", payload[1:5])[0]
+        ptype = (payload[0] & 0x30) >> 4
+        if version == 0x00000001 and ptype == 0:
+            salt, lk, li, lh = _PROBE_QUIC_V1_SALT, b"quic key", b"quic iv", b"quic hp"
+        elif version == 0x6B3343CF and ptype == 1:
+            salt, lk, li, lh = _PROBE_QUIC_V2_SALT, b"quicv2 key", b"quicv2 iv", b"quicv2 hp"
+        else:
+            return None
+        pos = 5
+        dcid_len = payload[pos]
+        pos += 1
+        if dcid_len > 20 or pos + dcid_len >= len(payload):
+            return None
+        dcid = payload[pos:pos + dcid_len]
+        pos += dcid_len
+        scid_len = payload[pos]
+        pos += 1 + scid_len
+        if scid_len > 20 or pos >= len(payload):
+            return None
+        tlen, pos = _probe_quic_varint(payload, pos)
+        if tlen is None or pos + tlen >= len(payload):
+            return None
+        pos += tlen
+        pkt_len, pos = _probe_quic_varint(payload, pos)
+        if pkt_len is None or pkt_len < 20 or pos + pkt_len > len(payload):
+            return None
+        pn_off = pos
+        if pn_off + 20 > len(payload):
+            return None
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        init_sec = hmac.new(salt, dcid, hashlib.sha256).digest()
+        c_sec = _probe_hkdf_expand_label(init_sec, b"client in", 32)
+        key = _probe_hkdf_expand_label(c_sec, lk, 16)
+        iv = _probe_hkdf_expand_label(c_sec, li, 12)
+        hp = _probe_hkdf_expand_label(c_sec, lh, 16)
+        enc = Cipher(algorithms.AES(hp), modes.ECB()).encryptor()
+        mask = enc.update(payload[pn_off + 4:pn_off + 20]) + enc.finalize()
+        unmasked_first = payload[0] ^ (mask[0] & 0x0F)
+        pn_len = (unmasked_first & 0x03) + 1
+        pn_bytes = bytes(payload[pn_off + i] ^ mask[1 + i] for i in range(pn_len))
+        pn = int.from_bytes(pn_bytes, "big")
+        aad = bytes([unmasked_first]) + payload[1:pn_off] + pn_bytes
+        pn_pad = pn.to_bytes(12, "big")
+        nonce = bytes(iv[i] ^ pn_pad[i] for i in range(12))
+        plaintext = AESGCM(key).decrypt(nonce, payload[pn_off + pn_len:pn_off + pkt_len], aad)
+        chunks = {}
+        fpos, plen = 0, len(plaintext)
+        while fpos < plen:
+            ft = plaintext[fpos]
+            fpos += 1
+            if ft in (0x00, 0x01):
+                continue
+            if ft == 0x06:
+                off, fpos = _probe_quic_varint(plaintext, fpos)
+                clen, fpos = _probe_quic_varint(plaintext, fpos)
+                if off is None or clen is None or fpos + clen > plen:
+                    break
+                chunks[off] = plaintext[fpos:fpos + clen]
+                fpos += clen
+            else:
+                break
+        if not chunks:
+            return None
+        assembled = bytearray()
+        cur = 0
+        while cur in chunks:
+            assembled.extend(chunks[cur])
+            cur += len(chunks[cur])
+        return _probe_extract_tls_sni(bytes(assembled) if assembled else chunks[min(chunks)])
+    except Exception:
+        return None
+
+
+def _probe_extract_http_host(payload):
+    try:
+        if not payload.startswith((b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ")):
+            return None
+        head = payload[:1024].decode("latin-1", errors="ignore")
+        for line in head.split("\r\n")[1:]:
+            if line.lower().startswith("host:"):
+                host = line.split(":", 1)[1].strip().split(":", 1)[0].lower()
+                if host and "." in host and not host.replace(".", "").isdigit():
+                    return host
+                return None
+    except Exception:
+        return None
+    return None
+
+
+def _probe_parse_eth_frame_web_activity(frame):
+    """Parse raw Ethernet frame for IPv4/IPv6 DNS, TLS SNI, QUIC SNI, and HTTP Host."""
+    try:
+        if len(frame) < 42:
+            return None
+        src_mac = ":".join(f"{b:02X}" for b in frame[6:12])
+        ip_start = 14
+        ethertype = struct.unpack("!H", frame[12:14])[0]
+        while ethertype in (0x8100, 0x88A8) and len(frame) >= ip_start + 4:
+            ethertype = struct.unpack("!H", frame[ip_start + 2:ip_start + 4])[0]
+            ip_start += 4
+        if ethertype == 0x0800:
+            if len(frame) < ip_start + 20 or (frame[ip_start] >> 4) != 4:
+                return None
+            ihl = (frame[ip_start] & 0x0F) * 4
+            if ihl < 20 or len(frame) < ip_start + ihl + 8:
+                return None
+            proto = frame[ip_start + 9]
+            l4_start = ip_start + ihl
+            src_ip = socket.inet_ntoa(frame[ip_start + 12:ip_start + 16])
+            if not src_ip or src_ip.startswith(("127.", "0.")):
+                return None
+        elif ethertype == 0x86DD:
+            if len(frame) < ip_start + 48 or (frame[ip_start] >> 4) != 6:
+                return None
+            proto = frame[ip_start + 6]
+            src_ip = socket.inet_ntop(socket.AF_INET6, frame[ip_start + 8:ip_start + 24])
+            if not src_ip or src_ip in ("::1", "::"):
+                return None
+            l4_start = ip_start + 40
+        else:
+            return None
+
+        dst_port = struct.unpack("!H", frame[l4_start + 2:l4_start + 4])[0]
+        host = None
+        proto_label = "HTTPS_SNI"
+        if proto == 17:
+            udp_pay = frame[l4_start + 8:]
+            if dst_port == 53:
+                host = _probe_extract_dns_query(udp_pay)
+                proto_label = "DNS"
+            elif dst_port == 443:
+                host = _probe_extract_quic_sni(udp_pay)
+                proto_label = "QUIC_SNI"
+        elif proto == 6 and dst_port in (80, 443, 8080, 8443):
+            if len(frame) < l4_start + 20:
+                return None
+            doff = ((frame[l4_start + 12] >> 4) & 0x0F) * 4
+            if doff < 20 or l4_start + doff >= len(frame):
+                return None
+            pay = frame[l4_start + doff:]
+            if dst_port in (443, 8443):
+                host = _probe_extract_tls_sni(pay)
+                proto_label = "HTTPS_SNI"
+            else:
+                host = _probe_extract_http_host(pay)
+                proto_label = "HTTP"
+        if not host or _probe_is_noise_domain(host):
+            return None
+        return src_ip, host, proto_label, src_mac
+    except Exception:
+        return None
+
+
+def _probe_record_sniffed_frame(frame):
+    """Parse a captured Ethernet frame and buffer per-device domain activity for batch sync."""
+    global _probe_neigh_cache_ts
+    parsed = _probe_parse_eth_frame_web_activity(frame)
+    if not parsed:
+        return
+    src_ip, host, proto_label, src_mac = parsed
+    if ":" in src_ip and platform.system() == "Linux":
+        now = time.time()
+        if now - _probe_neigh_cache_ts > 15.0:
+            _probe_neigh_cache_ts = now
+            try:
+                r4 = subprocess.run(["ip", "-4", "neigh", "show"], capture_output=True, text=True, check=False, timeout=1.5)
+                for line in r4.stdout.splitlines():
+                    p = line.split()
+                    if len(p) >= 5 and "lladdr" in p and p[-1].upper() not in ("FAILED", "INCOMPLETE"):
+                        _probe_neigh_mac_to_v4[p[p.index("lladdr") + 1].upper()] = p[0]
+            except Exception:
+                pass
+        if src_mac and src_mac in _probe_neigh_mac_to_v4:
+            src_ip = _probe_neigh_mac_to_v4[src_mac]
+
+    now_ts = time.time()
+    dkey = (src_ip, host)
+    if now_ts - _probe_lan_web_dedup.get(dkey, 0.0) < 15.0:
+        return
+    _probe_lan_web_dedup[dkey] = now_ts
+    if len(_probe_lan_web_dedup) > 3000:
+        cutoff = now_ts - 60.0
+        for k in [k for k, v in _probe_lan_web_dedup.items() if v <= cutoff]:
+            _probe_lan_web_dedup.pop(k, None)
+
+    with _probe_lan_web_lock:
+        bucket = _probe_lan_web_buffer.setdefault((src_ip, proto_label), {"mac": src_mac, "domains": set()})
+        if src_mac and not bucket["mac"]:
+            bucket["mac"] = src_mac
+        if len(bucket["domains"]) < 200:
+            bucket["domains"].add(host)
+
+
+def _ensure_probe_lan_sniffer(net_info):
+    """Launch background passive LAN DNS/TLS-SNI/QUIC/HTTP sniffer on Linux (AF_PACKET) or Windows/macOS (Scapy)."""
+    global _probe_lan_sniffer_started
+    if _probe_lan_sniffer_started:
+        return
+    sys_name = platform.system()
+    if sys_name == "Linux":
+        ifaces = [
+            i.get("interface") for i in (net_info or {}).get("interfaces", [])
+            if i.get("interface") and not i.get("is_virtual") and os.path.exists(f"/sys/class/net/{i.get('interface')}")
+        ]
+        if not ifaces:
+            return
+
+        def _linux_sniffer():
+            sockets = []
+            for iface in ifaces:
+                try:
+                    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+                    s.bind((iface, 0))
+                    try:
+                        mreq = struct.pack("iHH8s", socket.if_nametoindex(iface), 1, 0, b"\x00" * 8)
+                        s.setsockopt(263, 1, mreq)
+                    except Exception:
+                        pass
+                    s.setblocking(False)
+                    sockets.append(s)
+                except Exception:
+                    pass
+            if not sockets:
+                return
+            print(f"[🌐] Live LAN web activity sniffer active on {ifaces} (DNS / TLS SNI / QUIC / HTTP).")
+            try:
+                while not _probe_lan_sniffer_stop.is_set():
+                    try:
+                        readable, _, _ = py_select.select(sockets, [], [], 1.0)
+                    except Exception:
+                        time.sleep(0.5)
+                        continue
+                    for s in readable:
+                        try:
+                            frame = s.recv(4096)
+                            _probe_record_sniffed_frame(frame)
+                        except Exception:
+                            continue
+            finally:
+                for s in sockets:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+
+        _probe_lan_sniffer_started = True
+        threading.Thread(target=_linux_sniffer, daemon=True, name="ProbeLanWebSniffer").start()
+    elif sys_name in ("Windows", "Darwin"):
+        def _scapy_sniffer():
+            try:
+                if sys_name == "Windows":
+                    _ensure_windows_npcap_dll_path()
+                from scapy.all import sniff  # type: ignore
+                sniff(
+                    filter="udp port 53 or tcp port 443 or udp port 443 or tcp port 80",
+                    prn=lambda pkt: _probe_record_sniffed_frame(bytes(pkt)),
+                    store=False,
+                    stop_filter=lambda _p: _probe_lan_sniffer_stop.is_set(),
+                )
+            except Exception:
+                pass
+
+        _probe_lan_sniffer_started = True
+        threading.Thread(target=_scapy_sniffer, daemon=True, name="ProbeScapyWebSniffer").start()
+
+
+def _probe_read_sysctl(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except Exception:
+        return None
+
+
+def _probe_write_sysctl(path, value):
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(f"{value}\n")
+        return _probe_read_sysctl(path) == value
+    except Exception:
+        return False
+
+
+def _probe_run_iptables(args):
+    for prefix in (["/usr/sbin/iptables"], ["iptables"], ["sudo", "-n", "/usr/sbin/iptables"]):
+        try:
+            res = subprocess.run(prefix + args, capture_output=True, text=True, check=False, timeout=2)
+            if res.returncode == 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _probe_stop_lan_observer():
+    """Stop transparent LAN observation in netops_probe and restore authentic ARP & sysctls."""
+    global _probe_lan_observer_running
+    _probe_lan_observer_running = False
+    _probe_lan_observer_stop.set()
+    with _probe_lan_observer_lock:
+        snapshot = dict(_probe_lan_observer_targets)
+        _probe_lan_observer_targets.clear()
+    for ip, info in snapshot.items():
+        if ip in _lan_q_targets:
+            continue
+        try:
+            f1 = _build_arp_frame_probe(info["gw_mac"], info["mac"], 2, info["gw_mac"], info["gw_ip"], info["mac"], ip)
+            f2 = _build_arp_frame_probe(info["mac"], info["gw_mac"], 2, info["mac"], ip, info["gw_mac"], info["gw_ip"])
+            s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+            try:
+                s.bind((info["iface"], 0))
+                for _ in range(3):
+                    s.send(f1)
+                    s.send(f2)
+                    time.sleep(0.04)
+            finally:
+                s.close()
+        except Exception:
+            pass
+    if platform.system() == "Linux":
+        try:
+            while _probe_run_iptables(["-C", "FORWARD", "-j", "NETOPS_LAN_OBSERVER"]):
+                if not _probe_run_iptables(["-D", "FORWARD", "-j", "NETOPS_LAN_OBSERVER"]):
+                    break
+            _probe_run_iptables(["-F", "NETOPS_LAN_OBSERVER"])
+            _probe_run_iptables(["-X", "NETOPS_LAN_OBSERVER"])
+        except Exception:
+            pass
+        for path, val in list(_probe_lan_observer_saved_sysctls.items()):
+            _probe_write_sysctl(path, val)
+        _probe_lan_observer_saved_sysctls.clear()
+
+
+atexit.register(_probe_stop_lan_observer)
+
+
+def _sync_probe_lan_observer(res_body, net_info):
+    """Enable or disable safe Linux Transparent L2 LAN Observer per NETOPS dashboard policy."""
+    global _probe_lan_observer_desired, _probe_lan_observer_running, _probe_lan_observer_warned_non_linux
+    web_mon = res_body.get("web_monitoring") if isinstance(res_body, dict) else None
+    want = bool(_probe_force_lan_observer or (isinstance(web_mon, dict) and web_mon.get("lan_observer_enabled")))
+    if want == _probe_lan_observer_desired:
+        return
+    _probe_lan_observer_desired = want
+    if not want:
+        _probe_stop_lan_observer()
+        print("[🌐 LAN-OBSERVER] Stopped per dashboard policy; ARP tables restored.")
+        return
+
+    if platform.system() != "Linux":
+        if not _probe_lan_observer_warned_non_linux:
+            _probe_lan_observer_warned_non_linux = True
+            print(
+                f"[🌐 LAN-OBSERVER] Passive Npcap sniffing active on {platform.system()}. "
+                "For full switched-LAN transparent forwarding without router DNS changes, run on a Linux host or point Router DHCP DNS to NETOPS."
+            )
+        return
+
+    ip_fwd = "/proc/sys/net/ipv4/ip_forward"
+    orig_fwd = _probe_read_sysctl(ip_fwd)
+    if orig_fwd is not None and ip_fwd not in _probe_lan_observer_saved_sysctls:
+        _probe_lan_observer_saved_sysctls[ip_fwd] = orig_fwd
+    if orig_fwd != "1" and not _probe_write_sysctl(ip_fwd, "1"):
+        print("[!] [LAN-OBSERVER] Cannot enable net.ipv4.ip_forward=1 (run with sudo/root). Skipping transparent ARP forwarding safely.")
+        _probe_lan_observer_desired = False
+        return
+    if _probe_read_sysctl(ip_fwd) != "1":
+        _probe_lan_observer_desired = False
+        return
+
+    ifaces = [
+        i.get("interface") for i in (net_info or {}).get("interfaces", [])
+        if i.get("interface") and not i.get("is_virtual") and os.path.exists(f"/sys/class/net/{i.get('interface')}")
+    ]
+    for rpath in ["/proc/sys/net/ipv4/conf/all/send_redirects"] + [f"/proc/sys/net/ipv4/conf/{x}/send_redirects" for x in ifaces]:
+        if os.path.exists(rpath):
+            ov = _probe_read_sysctl(rpath)
+            if ov is not None and rpath not in _probe_lan_observer_saved_sysctls:
+                _probe_lan_observer_saved_sysctls[rpath] = ov
+            if ov != "0":
+                _probe_write_sysctl(rpath, "0")
+
+    _probe_run_iptables(["-N", "NETOPS_LAN_OBSERVER"])
+    _probe_run_iptables(["-F", "NETOPS_LAN_OBSERVER"])
+    _probe_run_iptables(["-A", "NETOPS_LAN_OBSERVER", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+    for x in ifaces:
+        _probe_run_iptables(["-A", "NETOPS_LAN_OBSERVER", "-i", x, "-o", x, "-j", "ACCEPT"])
+        _probe_run_iptables(["-A", "NETOPS_LAN_OBSERVER", "-i", x, "-j", "ACCEPT"])
+        _probe_run_iptables(["-A", "NETOPS_LAN_OBSERVER", "-o", x, "-j", "ACCEPT"])
+    if not _probe_run_iptables(["-C", "FORWARD", "-j", "NETOPS_LAN_OBSERVER"]):
+        _probe_run_iptables(["-A", "FORWARD", "-j", "NETOPS_LAN_OBSERVER"])
+
+    _probe_lan_observer_stop.clear()
+    _probe_lan_observer_running = True
+    print(f"[🌐 LAN-OBSERVER] Transparent L2 LAN Observer ACTIVE on {ifaces} (ip_forward=1).")
+
+    def _observer_loop():
+        last_refresh = 0.0
+        try:
+            while not _probe_lan_observer_stop.is_set() and _probe_lan_observer_running:
+                now = time.time()
+                if now - last_refresh >= 10.0:
+                    last_refresh = now
+                    cur_info = detect_private_interfaces()
+                    local_ips = {i.get("ip") for i in cur_info.get("interfaces", []) if i.get("ip")}
+                    local_macs = {(i.get("mac") or "").upper() for i in cur_info.get("interfaces", []) if i.get("mac")}
+                    gw_ip = cur_info.get("default_gateway")
+                    primary_iface = cur_info.get("default_interface")
+                    my_mac = None
+                    for i in cur_info.get("interfaces", []):
+                        if i.get("interface") == primary_iface and i.get("mac"):
+                            my_mac = i["mac"].upper()
+                            break
+                    gw_mac = _resolve_ip_mac_probe(gw_ip, use_cache=True) if gw_ip else None
+                    new_targets = {}
+                    if gw_ip and gw_mac and primary_iface and my_mac:
+                        prefix = ".".join(gw_ip.split(".")[:3]) + "."
+                        try:
+                            r = subprocess.run(["ip", "-4", "neigh", "show", "dev", primary_iface], capture_output=True, text=True, check=False, timeout=2)
+                            for line in r.stdout.splitlines():
+                                p = line.split()
+                                if len(p) >= 5 and "lladdr" in p and p[-1].upper() not in ("FAILED", "INCOMPLETE"):
+                                    cip = p[0]
+                                    cmac = p[p.index("lladdr") + 1].upper()
+                                    if (
+                                        cip.startswith(prefix)
+                                        and cip != gw_ip
+                                        and cip not in local_ips
+                                        and cmac not in local_macs
+                                        and cmac != gw_mac.upper()
+                                        and cip not in _lan_q_targets
+                                        and len(cmac) == 17
+                                    ):
+                                        new_targets[cip] = {
+                                            "mac": cmac, "iface": primary_iface, "iface_mac": my_mac,
+                                            "gw_ip": gw_ip, "gw_mac": gw_mac.upper(),
+                                        }
+                        except Exception:
+                            pass
+                    with _probe_lan_observer_lock:
+                        _probe_lan_observer_targets.clear()
+                        _probe_lan_observer_targets.update(new_targets)
+
+                with _probe_lan_observer_lock:
+                    snap = dict(_probe_lan_observer_targets)
+                for cip, info in snap.items():
+                    if _probe_lan_observer_stop.is_set() or cip in _lan_q_targets:
+                        continue
+                    try:
+                        f1 = _build_arp_frame_probe(info["iface_mac"], info["mac"], 2, info["iface_mac"], info["gw_ip"], info["mac"], cip)
+                        f2 = _build_arp_frame_probe(info["iface_mac"], info["gw_mac"], 2, info["iface_mac"], cip, info["gw_mac"], info["gw_ip"])
+                        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+                        try:
+                            s.bind((info["iface"], 0))
+                            s.send(f1)
+                            s.send(f2)
+                        finally:
+                            s.close()
+                    except Exception:
+                        pass
+                _probe_lan_observer_stop.wait(2.5)
+        finally:
+            _probe_stop_lan_observer()
+
+    threading.Thread(target=_observer_loop, daemon=True, name="ProbeLanObserver").start()
+
+
 def _report_local_web_activity(server_url, token, net_info):
-    """Periodically post actively browsed domains from this endpoint to /web-activity/agent-sync."""
+    """Periodically post actively browsed domains from THIS machine AND all observed LAN peers to /web-activity/agent-sync."""
     global _last_web_activity_sync_ts
     now = time.time()
-    if now - _last_web_activity_sync_ts < 30.0:
+    if now - _last_web_activity_sync_ts < 15.0:
         return
     _last_web_activity_sync_ts = now
 
-    domains = _collect_local_browsed_domains()
-    if not domains:
-        return
+    entries = []
+    # 1. Flush buffered LAN peer captures (DNS / TLS SNI / QUIC SNI / HTTP Host)
+    with _probe_lan_web_lock:
+        lan_snap = {
+            k: {"mac": v["mac"], "domains": sorted(v["domains"])}
+            for k, v in _probe_lan_web_buffer.items()
+            if v["domains"]
+        }
+        _probe_lan_web_buffer.clear()
+
+    for (client_ip, proto_label), info in lan_snap.items():
+        entries.append({
+            "ip_address": client_ip,
+            "mac_address": info["mac"],
+            "protocol": proto_label,
+            "domains": info["domains"],
+            "blocked_domains": [],
+        })
+
+    # 2. Always include this host's own active sockets / OS DNS cache
+    local_domains = _collect_local_browsed_domains()
     primary_ip = None
+    primary_mac = None
     for iface in (net_info or {}).get("interfaces", []):
         if iface.get("ip"):
             primary_ip = iface.get("ip")
+            primary_mac = iface.get("mac")
             break
-    if not primary_ip:
+    if local_domains and primary_ip:
+        entries.append({
+            "ip_address": primary_ip,
+            "hostname": socket.gethostname() or platform.node(),
+            "mac_address": primary_mac,
+            "protocol": "AGENT_CACHE",
+            "domains": local_domains,
+            "blocked_domains": [],
+        })
+
+    if not entries:
         return
 
     try:
         endpoint = f"{server_url.rstrip('/')}/web-activity/agent-sync"
-        payload = {
-            "ip_address": primary_ip,
-            "hostname": socket.gethostname() or platform.node(),
-            "domains": domains,
-            "blocked_domains": [],
-        }
+        payload = {"entries": entries}
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "NETOPS-Agent/3.0",
@@ -1208,10 +1828,15 @@ def _report_local_web_activity(server_url, token, net_info):
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=8):
+        with urllib.request.urlopen(req, timeout=10):
             pass
     except Exception:
-        pass
+        # Restore LAN peer captures on transient failure
+        if lan_snap:
+            with _probe_lan_web_lock:
+                for (client_ip, proto_label), info in lan_snap.items():
+                    b = _probe_lan_web_buffer.setdefault((client_ip, proto_label), {"mac": info["mac"], "domains": set()})
+                    b["domains"].update(info["domains"])
 
 
 _host_firewall_fetch_attempted = False
@@ -1271,7 +1896,11 @@ def _apply_host_enforcement(server_url, res_body, net_info, token=None, agent_id
     # Enforce L2 LAN quarantine/restore for OTHER quarantined devices (phones, laptops) on this remote LAN
     _sync_remote_lan_quarantine(res_body, net_info)
 
-    # Always report actively browsed sites from this machine to Web Activity Monitor
+    # Start passive LAN web sniffer + sync Transparent L2 LAN Observer toggle from dashboard
+    _ensure_probe_lan_sniffer(net_info)
+    _sync_probe_lan_observer(res_body, net_info)
+
+    # Always report actively browsed sites from this machine & all observed LAN peers
     _report_local_web_activity(server_url, token, net_info)
 
 
@@ -3167,8 +3796,11 @@ def main():
     parser.add_argument("--once", action="store_true", help="Run a single scan and exit")
     parser.add_argument("--interval", type=float, default=2.5, help="Heartbeat polling interval in seconds (default: 2.5)")
     parser.add_argument("--interactive", action="store_true", help="Prompt interactively for credentials")
+    parser.add_argument("--lan-observer", action="store_true", help="Force-enable safe Linux Transparent L2 LAN Web Observer")
 
     args = parser.parse_args()
+    global _probe_force_lan_observer
+    _probe_force_lan_observer = bool(args.lan_observer)
 
     server_url = (args.server or _default_probe_server_url()).strip().rstrip("/")
     netops_env = (os.environ.get("NETOPS_ENV") or "").strip().lower()

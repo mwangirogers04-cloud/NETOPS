@@ -1,8 +1,11 @@
+import hashlib
+import hmac
 import ipaddress
 import logging
 import os
 import re
 import select as py_select
+import shutil
 import socket
 import struct
 import subprocess
@@ -11,7 +14,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from ..database import SessionLocal
@@ -43,9 +46,18 @@ _sniffer_lock = threading.Lock()
 _sniffer_stats = {
     "dns_packets_captured": 0,
     "sni_packets_captured": 0,
+    "quic_packets_captured": 0,
     "http_packets_captured": 0,
     "last_capture_at": None,
+    "capture_interfaces": [],
+    "last_error": None,
 }
+
+# Cache for correlating IPv6 addresses -> MAC -> IPv4 via kernel neighbor tables
+_ipv6_to_mac_cache: dict[str, str] = {}
+_mac_to_ipv4_cache: dict[str, str] = {}
+_neigh_cache_ts: float = 0.0
+_neigh_cache_lock = threading.Lock()
 
 # In-memory aggregation buffer: (client_ip, domain) -> last_logged_ts
 _recent_hits_buffer: dict[tuple[str, str], float] = {}
@@ -65,6 +77,7 @@ def get_or_create_web_policy(db: Session) -> WebFilterPolicy:
             custom_blocked_domains="",
             custom_allowed_domains="",
             sniffer_enabled=True,
+            lan_observer_enabled=False,
         )
         db.add(policy)
         db.commit()
@@ -82,6 +95,7 @@ def policy_to_dict(policy: WebFilterPolicy) -> dict:
         "custom_blocked_domains": policy.custom_blocked_domains or "",
         "custom_allowed_domains": policy.custom_allowed_domains or "",
         "sniffer_enabled": bool(policy.sniffer_enabled),
+        "lan_observer_enabled": bool(getattr(policy, "lan_observer_enabled", False)),
     }
 
 
@@ -97,44 +111,36 @@ def _is_working_hours_now() -> bool:
     return 8 <= now.hour < 17
 
 
-def extract_tls_sni(payload: bytes) -> str | None:
-    """
-    Passively parse standard TLS ClientHello SNI hostname (RFC 6066) from TCP port 443 payload.
-    Does not decrypt or modify traffic; reads only the cleartext Server Name Indication extension.
-    """
+def _extract_sni_from_client_hello_body(body: bytes, start_pos: int = 0) -> str | None:
+    """Parse RFC 6066 SNI extension starting at ClientHello legacy_version (2 bytes) + random (32 bytes)."""
     try:
-        if len(payload) < 43:
+        pos = start_pos + 34  # 2 version + 32 random
+        if pos >= len(body):
             return None
-        # TLS Handshake record (0x16), major version 0x03, Handshake type ClientHello (0x01)
-        if payload[0] != 0x16 or payload[1] != 0x03 or payload[5] != 0x01:
-            return None
-        pos = 43  # 5 record hdr + 4 handshake hdr + 2 version + 32 random
-        if pos >= len(payload):
-            return None
-        session_id_len = payload[pos]
+        session_id_len = body[pos]
         pos += 1 + session_id_len
-        if pos + 2 > len(payload):
+        if pos + 2 > len(body):
             return None
-        cipher_suites_len = struct.unpack("!H", payload[pos:pos + 2])[0]
+        cipher_suites_len = struct.unpack("!H", body[pos:pos + 2])[0]
         pos += 2 + cipher_suites_len
-        if pos >= len(payload):
+        if pos >= len(body):
             return None
-        comp_methods_len = payload[pos]
+        comp_methods_len = body[pos]
         pos += 1 + comp_methods_len
-        if pos + 2 > len(payload):
+        if pos + 2 > len(body):
             return None
-        extensions_len = struct.unpack("!H", payload[pos:pos + 2])[0]
+        extensions_len = struct.unpack("!H", body[pos:pos + 2])[0]
         pos += 2
-        end = min(len(payload), pos + extensions_len)
+        end = min(len(body), pos + extensions_len)
         while pos + 4 <= end:
-            ext_type, ext_len = struct.unpack("!HH", payload[pos:pos + 2 + 2])
+            ext_type, ext_len = struct.unpack("!HH", body[pos:pos + 4])
             pos += 4
             if ext_type == 0x0000 and pos + 5 <= end:  # server_name
-                list_len = struct.unpack("!H", payload[pos:pos + 2])[0]
-                name_type = payload[pos + 2]
-                name_len = struct.unpack("!H", payload[pos + 3:pos + 5])[0]
+                list_len = struct.unpack("!H", body[pos:pos + 2])[0]
+                name_type = body[pos + 2]
+                name_len = struct.unpack("!H", body[pos + 3:pos + 5])[0]
                 if name_type == 0x00 and pos + 5 + name_len <= min(end, pos + 2 + list_len):
-                    host = payload[pos + 5:pos + 5 + name_len].decode("ascii", errors="ignore").strip().lower()
+                    host = body[pos + 5:pos + 5 + name_len].decode("ascii", errors="ignore").strip().lower()
                     if host and "." in host and not host.replace(".", "").isdigit():
                         return host
                 return None
@@ -142,6 +148,188 @@ def extract_tls_sni(payload: bytes) -> str | None:
     except Exception:
         return None
     return None
+
+
+def extract_tls_sni(payload: bytes) -> str | None:
+    """
+    Passively parse standard TLS ClientHello SNI hostname (RFC 6066) from TCP port 443 payload
+    or a raw TLS Handshake ClientHello message (as embedded inside QUIC CRYPTO frames).
+    Does not decrypt user traffic; reads only the cleartext Server Name Indication extension.
+    """
+    try:
+        if len(payload) < 40:
+            return None
+        # Standard TLS Record (0x16), major version 0x03, Handshake type ClientHello (0x01)
+        if payload[0] == 0x16 and payload[1] == 0x03 and len(payload) >= 43 and payload[5] == 0x01:
+            return _extract_sni_from_client_hello_body(payload, start_pos=9)
+        # Raw TLS Handshake message: HandshakeType=ClientHello (0x01) + 3-byte length + body (QUIC CRYPTO)
+        if payload[0] == 0x01 and len(payload) >= 40:
+            return _extract_sni_from_client_hello_body(payload, start_pos=4)
+    except Exception:
+        return None
+    return None
+
+
+_QUIC_V1_SALT = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+_QUIC_V2_SALT = bytes.fromhex("0dede3def700a6db819381be6e269dcbf9bd2ed9")
+
+
+def _quic_read_varint(buf: bytes, pos: int) -> tuple[int | None, int]:
+    """Read a QUIC RFC 9000 variable-length integer starting at pos."""
+    if pos >= len(buf):
+        return None, pos
+    first = buf[pos]
+    prefix = first >> 6
+    length = 1 << prefix
+    if pos + length > len(buf):
+        return None, pos
+    val = first & 0x3F
+    for i in range(1, length):
+        val = (val << 8) | buf[pos + i]
+    return val, pos + length
+
+
+def _hkdf_expand_label(secret: bytes, label: bytes, length: int) -> bytes:
+    """RFC 8446 / RFC 9001 HKDF-Expand-Label (SHA-256, empty context, length <= 32)."""
+    full_label = b"tls13 " + label
+    hkdf_label = struct.pack("!HB", length, len(full_label)) + full_label + b"\x00"
+    return hmac.new(secret, hkdf_label + b"\x01", hashlib.sha256).digest()[:length]
+
+
+def extract_quic_sni(payload: bytes) -> str | None:
+    """
+    Passively extract the TLS 1.3 ClientHello SNI hostname from a QUIC v1 / v2 Initial packet
+    (UDP port 443, RFC 9000 / RFC 9001 / RFC 9369).
+    Uses only the publicly known RFC initial salt and packet DCID — no private keys required.
+    """
+    try:
+        if len(payload) < 64:
+            return None
+        first_byte = payload[0]
+        # Long Header bit (0x80) and Fixed bit (0x40) must be set
+        if (first_byte & 0xC0) != 0xC0:
+            return None
+        version = struct.unpack("!I", payload[1:5])[0]
+        pkt_type = (first_byte & 0x30) >> 4
+        if version == 0x00000001 and pkt_type == 0:
+            salt = _QUIC_V1_SALT
+            lbl_key, lbl_iv, lbl_hp = b"quic key", b"quic iv", b"quic hp"
+        elif version == 0x6B3343CF and pkt_type == 1:
+            salt = _QUIC_V2_SALT
+            lbl_key, lbl_iv, lbl_hp = b"quicv2 key", b"quicv2 iv", b"quicv2 hp"
+        else:
+            return None
+
+        pos = 5
+        if pos >= len(payload):
+            return None
+        dcid_len = payload[pos]
+        pos += 1
+        if dcid_len > 20 or pos + dcid_len >= len(payload):
+            return None
+        dcid = payload[pos:pos + dcid_len]
+        pos += dcid_len
+
+        scid_len = payload[pos]
+        pos += 1
+        if scid_len > 20 or pos + scid_len >= len(payload):
+            return None
+        pos += scid_len
+
+        token_len, pos = _quic_read_varint(payload, pos)
+        if token_len is None or pos + token_len >= len(payload):
+            return None
+        pos += token_len
+
+        pkt_len, pos = _quic_read_varint(payload, pos)
+        if pkt_len is None or pkt_len < 20 or pos + pkt_len > len(payload):
+            return None
+
+        pn_offset = pos
+        sample_offset = pn_offset + 4
+        if sample_offset + 16 > len(payload):
+            return None
+
+        # Derive RFC 9001 client initial keys
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        initial_secret = hmac.new(salt, dcid, hashlib.sha256).digest()
+        client_secret = _hkdf_expand_label(initial_secret, b"client in", 32)
+        key = _hkdf_expand_label(client_secret, lbl_key, 16)
+        iv = _hkdf_expand_label(client_secret, lbl_iv, 12)
+        hp = _hkdf_expand_label(client_secret, lbl_hp, 16)
+
+        # Remove header protection (AES-128-ECB on 16-byte sample)
+        sample = payload[sample_offset:sample_offset + 16]
+        enc = Cipher(algorithms.AES(hp), modes.ECB()).encryptor()
+        mask = enc.update(sample) + enc.finalize()
+
+        unmasked_first = first_byte ^ (mask[0] & 0x0F)
+        pn_len = (unmasked_first & 0x03) + 1
+        if pn_offset + pn_len >= pn_offset + pkt_len:
+            return None
+
+        pn_bytes = bytes(payload[pn_offset + i] ^ mask[1 + i] for i in range(pn_len))
+        pn = int.from_bytes(pn_bytes, "big")
+
+        aad = bytes([unmasked_first]) + payload[1:pn_offset] + pn_bytes
+        pn_padded = pn.to_bytes(12, "big")
+        nonce = bytes(iv[i] ^ pn_padded[i] for i in range(12))
+        ciphertext = payload[pn_offset + pn_len:pn_offset + pkt_len]
+
+        plaintext = AESGCM(key).decrypt(nonce, ciphertext, aad)
+
+        # Parse QUIC frames to collect CRYPTO (0x06) payload
+        crypto_chunks: dict[int, bytes] = {}
+        fpos = 0
+        plen = len(plaintext)
+        while fpos < plen:
+            ftype = plaintext[fpos]
+            fpos += 1
+            if ftype == 0x00 or ftype == 0x01:  # PADDING or PING
+                continue
+            if ftype == 0x06:  # CRYPTO frame
+                off, fpos = _quic_read_varint(plaintext, fpos)
+                clen, fpos = _quic_read_varint(plaintext, fpos)
+                if off is None or clen is None or fpos + clen > plen:
+                    break
+                crypto_chunks[off] = plaintext[fpos:fpos + clen]
+                fpos += clen
+            elif ftype in (0x02, 0x03):  # ACK frame - skip cleanly
+                _, fpos = _quic_read_varint(plaintext, fpos)  # largest_ack
+                _, fpos = _quic_read_varint(plaintext, fpos)  # ack_delay
+                range_cnt, fpos = _quic_read_varint(plaintext, fpos)
+                _, fpos = _quic_read_varint(plaintext, fpos)  # first_ack_range
+                if range_cnt is None:
+                    break
+                for _ in range(range_cnt):
+                    _, fpos = _quic_read_varint(plaintext, fpos)
+                    _, fpos = _quic_read_varint(plaintext, fpos)
+                if ftype == 0x03:
+                    for _ in range(3):
+                        _, fpos = _quic_read_varint(plaintext, fpos)
+            else:
+                # Unknown frame in Initial packet; stop scanning frames
+                break
+
+        if not crypto_chunks:
+            return None
+
+        # Reassemble contiguous CRYPTO stream starting at offset 0
+        assembled = bytearray()
+        cursor = 0
+        while cursor in crypto_chunks:
+            chunk = crypto_chunks[cursor]
+            assembled.extend(chunk)
+            cursor += len(chunk)
+        if not assembled:
+            # Fallback to lowest offset chunk
+            assembled = bytearray(crypto_chunks[min(crypto_chunks)])
+
+        return extract_tls_sni(bytes(assembled))
+    except Exception:
+        return None
 
 
 def extract_http_host(payload: bytes) -> str | None:
@@ -187,7 +375,7 @@ def record_web_activity(
     # (allow explicit manual/blocked events immediately)
     buf_key = (client_ip, clean_d)
     now_ts = time.time()
-    if protocol in ("DNS", "HTTPS_SNI", "HTTP") and action_override != "blocked":
+    if protocol in ("DNS", "HTTPS_SNI", "QUIC_SNI", "HTTP") and action_override != "blocked":
         with _buffer_lock:
             last_ts = _recent_hits_buffer.get(buf_key, 0)
             if now_ts - last_ts < 15:
@@ -199,10 +387,22 @@ def record_web_activity(
                 for k in stale:
                     _recent_hits_buffer.pop(k, None)
 
-    # Correlate client device
+    # Correlate client device (by IP first, then fallback to normalized MAC for IPv6 / DHCP mobility)
     device = db.scalars(select(Device).where(Device.ip_address == client_ip)).first()
+    if device is None and mac_hint:
+        norm_mac = mac_hint.strip().replace("-", ":").upper()
+        norm_hex = norm_mac.replace(":", "")
+        if len(norm_hex) == 12:
+            device = db.scalars(
+                select(Device).where(
+                    func.upper(func.replace(func.replace(Device.mac_address, ":", ""), "-", "")) == norm_hex
+                )
+            ).first()
+            if device and device.ip_address and ":" in client_ip:
+                # Map IPv6 traffic back onto the device's primary IPv4 address so it groups on the same device card
+                client_ip = device.ip_address
     dev_id = device.id if device else None
-    dev_host = (device.hostname if device else None) or hostname_hint or f"HOST-{client_ip.replace('.', '-')}"
+    dev_host = (device.hostname if device else None) or hostname_hint or f"HOST-{client_ip.replace('.', '-').replace(':', '-')}"
     dev_mac = (device.mac_address if device else None) or mac_hint
 
     # Classify domain & evaluate company policy (including custom block/allow lists)
@@ -310,18 +510,96 @@ def record_web_activity(
     return entry
 
 
+def _refresh_neighbor_correlation_cache() -> None:
+    """Refresh kernel IPv6->MAC and MAC->IPv4 maps every 15s so dual-stack traffic lands on the right IPv4 device."""
+    global _neigh_cache_ts
+    now = time.time()
+    with _neigh_cache_lock:
+        if now - _neigh_cache_ts < 15.0:
+            return
+        _neigh_cache_ts = now
+
+    v6_to_mac: dict[str, str] = {}
+    mac_to_v4: dict[str, str] = {}
+    try:
+        r4 = subprocess.run(["ip", "-4", "neigh", "show"], capture_output=True, text=True, check=False, timeout=1.5)
+        for line in r4.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and "lladdr" in parts and parts[-1].upper() not in ("FAILED", "INCOMPLETE"):
+                ip4 = parts[0].strip()
+                mac = parts[parts.index("lladdr") + 1].strip().upper()
+                if len(mac) == 17:
+                    mac_to_v4[mac] = ip4
+    except Exception:
+        pass
+    try:
+        r6 = subprocess.run(["ip", "-6", "neigh", "show"], capture_output=True, text=True, check=False, timeout=1.5)
+        for line in r6.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and "lladdr" in parts and parts[-1].upper() not in ("FAILED", "INCOMPLETE"):
+                ip6 = parts[0].split("%")[0].strip().lower()
+                mac = parts[parts.index("lladdr") + 1].strip().upper()
+                if len(mac) == 17 and ":" in ip6:
+                    v6_to_mac[ip6] = mac
+    except Exception:
+        pass
+
+    with _neigh_cache_lock:
+        _ipv6_to_mac_cache.clear()
+        _ipv6_to_mac_cache.update(v6_to_mac)
+        _mac_to_ipv4_cache.clear()
+        _mac_to_ipv4_cache.update(mac_to_v4)
+
+
+def _normalize_client_ip_and_mac(src_ip: str, src_mac: str | None = None) -> tuple[str, str | None]:
+    """Map an IPv6 client address back to its LAN IPv4 address using MAC/neighbor correlation when known."""
+    mac = src_mac.strip().upper() if src_mac else None
+    if ":" not in src_ip:
+        return src_ip, mac
+    _refresh_neighbor_correlation_cache()
+    with _neigh_cache_lock:
+        if not mac:
+            mac = _ipv6_to_mac_cache.get(src_ip.split("%")[0].strip().lower())
+        if mac and mac in _mac_to_ipv4_cache:
+            return _mac_to_ipv4_cache[mac], mac
+    return src_ip, mac
+
+
+def _build_tcpdump_cmd() -> list[str] | None:
+    """Build tcpdump command without requiring sudo when already running as root."""
+    tcpdump_bin = shutil.which("tcpdump") or ("/usr/sbin/tcpdump" if os.path.exists("/usr/sbin/tcpdump") else None)
+    if not tcpdump_bin:
+        return None
+    base = [tcpdump_bin, "-l", "-n", "-i", "any", "udp dst port 53"]
+    try:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return base
+    except Exception:
+        pass
+    if shutil.which("sudo"):
+        return ["sudo", "-n"] + base
+    return base
+
+
 def _sniffer_loop():
-    """Background loop reading live DNS packets via tcpdump."""
+    """Background loop reading live IPv4 & IPv6 DNS packets via tcpdump."""
     global _sniffer_process, _sniffer_running, _recent_dns_dedup
     logger.info("[WEB_SNIFFER] Starting live passive DNS capture...")
 
-    # Pattern matches standard tcpdump DNS A/AAAA/HTTPS queries with or without EDNS flags:
-    # IP 192.168.0.104.54321 > 192.168.0.1.53: 1234+ [1au] A? youtube.com. (39)
-    dns_pattern = re.compile(
+    # Matches both IPv4 (`IP 192.168.0.104.54321 > ...`) and IPv6 (`IP6 fe80::1.54321 > ...`) DNS queries
+    dns_pattern_v4 = re.compile(
         r"IP\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+\s*>\s*[0-9\.]+\.53:\s+.*?(?:A|AAAA|HTTPS)\?\s+([a-zA-Z0-9\-\.\_]+)\."
     )
+    dns_pattern_v6 = re.compile(
+        r"IP6\s+([0-9a-fA-F:]+)\.[0-9]+\s*>\s*[0-9a-fA-F:]+\.53:\s+.*?(?:A|AAAA|HTTPS)\?\s+([a-zA-Z0-9\-\.\_]+)\."
+    )
 
-    cmd = ["sudo", "-n", "tcpdump", "-l", "-n", "-i", "any", "udp dst port 53"]
+    cmd = _build_tcpdump_cmd()
+    if not cmd:
+        _sniffer_stats["last_error"] = "tcpdump binary not found (relying on raw socket SNI/DNS/QUIC sniffer)"
+        _sniffer_running = False
+        return
+
     backoff_seconds = 5
 
     while _sniffer_running:
@@ -331,7 +609,7 @@ def _sniffer_loop():
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
             )
@@ -343,12 +621,13 @@ def _sniffer_loop():
                 if not line:
                     continue
 
-                match = dns_pattern.search(line)
+                match = dns_pattern_v4.search(line) or dns_pattern_v6.search(line)
                 if match:
-                    src_ip = match.group(1)
+                    raw_src_ip = match.group(1)
                     raw_domain = match.group(2)
 
                     if raw_domain and not is_noise_domain(raw_domain):
+                        src_ip, src_mac = _normalize_client_ip_and_mac(raw_src_ip)
                         now_ts = time.time()
                         query_key = (src_ip, raw_domain.lower())
                         last_seen = _recent_dns_dedup.get(query_key, 0.0)
@@ -365,19 +644,28 @@ def _sniffer_loop():
                         _sniffer_stats["last_capture_at"] = datetime.now(timezone.utc).isoformat()
                         try:
                             with SessionLocal() as db:
-                                record_web_activity(db, src_ip, raw_domain, protocol="DNS")
+                                record_web_activity(db, src_ip, raw_domain, protocol="DNS", mac_hint=src_mac)
                         except Exception as exc:
                             logger.error(f"[WEB_SNIFFER] Error recording web activity: {exc}")
 
         except Exception as exc:
+            _sniffer_stats["last_error"] = str(exc)
             logger.error(f"[WEB_SNIFFER] Sniffer error: {exc}")
         finally:
             if proc is not None:
                 try:
-                    if proc.stdout:
-                        proc.stdout.close()
+                    if proc.stderr and proc.poll() not in (None, 0):
+                        err_out = proc.stderr.read().strip()
+                        if err_out:
+                            _sniffer_stats["last_error"] = err_out.splitlines()[-1][:200]
                 except Exception:
                     pass
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        if pipe:
+                            pipe.close()
+                    except Exception:
+                        pass
                 try:
                     if proc.poll() is None:
                         proc.terminate()
@@ -429,6 +717,114 @@ def extract_dns_query_name(payload: bytes) -> str | None:
         return None
 
 
+_IPV6_EXT_HEADERS = {0, 43, 44, 50, 51, 60}
+
+
+def parse_ethernet_frame_web_activity(frame: bytes) -> tuple[str, str, str, str | None] | None:
+    """
+    Parse a raw Ethernet frame (with optional 802.1Q / 802.1ad VLAN tags) and extract
+    (src_ip, domain, protocol_label, src_mac) for IPv4 & IPv6 DNS (UDP 53),
+    TLS SNI (TCP 443/8443), QUIC/HTTP3 Initial SNI (UDP 443), and HTTP Host (TCP 80/8080).
+    Returns None if the frame does not carry an observable web hostname.
+    """
+    try:
+        if len(frame) < 42:
+            return None
+
+        src_mac = ":".join(f"{b:02X}" for b in frame[6:12])
+        ip_start = 14
+        ethertype = struct.unpack("!H", frame[12:14])[0]
+        while ethertype in (0x8100, 0x88A8) and len(frame) >= ip_start + 4:
+            ethertype = struct.unpack("!H", frame[ip_start + 2:ip_start + 4])[0]
+            ip_start += 4
+
+        src_ip: str | None = None
+        proto: int = 0
+        l4_start: int = 0
+
+        if ethertype == 0x0800:  # IPv4
+            if len(frame) < ip_start + 20:
+                return None
+            ver_ihl = frame[ip_start]
+            if (ver_ihl >> 4) != 4:
+                return None
+            ihl = (ver_ihl & 0x0F) * 4
+            if ihl < 20 or len(frame) < ip_start + ihl + 8:
+                return None
+            proto = frame[ip_start + 9]
+            l4_start = ip_start + ihl
+            src_ip = socket.inet_ntoa(frame[ip_start + 12:ip_start + 16])
+            if not src_ip or src_ip.startswith(("127.", "0.")):
+                return None
+        elif ethertype == 0x86DD:  # IPv6
+            if len(frame) < ip_start + 40:
+                return None
+            if (frame[ip_start] >> 4) != 6:
+                return None
+            proto = frame[ip_start + 6]
+            src_ip = socket.inet_ntop(socket.AF_INET6, frame[ip_start + 8:ip_start + 24])
+            if not src_ip or src_ip in ("::1", "::"):
+                return None
+            l4_start = ip_start + 40
+            # Skip standard IPv6 extension headers cleanly
+            for _ in range(4):
+                if proto not in _IPV6_EXT_HEADERS or l4_start + 2 > len(frame):
+                    break
+                if proto == 44:  # Fragment header (fixed 8 bytes)
+                    if l4_start + 8 > len(frame):
+                        return None
+                    proto = frame[l4_start]
+                    l4_start += 8
+                else:
+                    next_hdr = frame[l4_start]
+                    hdr_len = (frame[l4_start + 1] + 1) * 8
+                    if l4_start + hdr_len > len(frame):
+                        return None
+                    proto = next_hdr
+                    l4_start += hdr_len
+            if len(frame) < l4_start + 8:
+                return None
+        else:
+            return None
+
+        dst_port = struct.unpack("!H", frame[l4_start + 2:l4_start + 4])[0]
+        host: str | None = None
+        proto_label = "HTTPS_SNI"
+
+        if proto == 17:  # UDP
+            udp_payload = frame[l4_start + 8:]
+            if dst_port == 53:
+                host = extract_dns_query_name(udp_payload)
+                proto_label = "DNS"
+            elif dst_port == 443:
+                host = extract_quic_sni(udp_payload)
+                proto_label = "QUIC_SNI"
+            else:
+                return None
+        elif proto == 6 and dst_port in (80, 443, 8080, 8443):  # TCP
+            if len(frame) < l4_start + 20:
+                return None
+            data_offset = ((frame[l4_start + 12] >> 4) & 0x0F) * 4
+            payload_start = l4_start + data_offset
+            if data_offset < 20 or payload_start >= len(frame):
+                return None
+            payload = frame[payload_start:]
+            if dst_port in (443, 8443):
+                host = extract_tls_sni(payload)
+                proto_label = "HTTPS_SNI"
+            else:
+                host = extract_http_host(payload)
+                proto_label = "HTTP"
+        else:
+            return None
+
+        if not host or is_noise_domain(host):
+            return None
+        return src_ip, host, proto_label, src_mac
+    except Exception:
+        return None
+
+
 def _capture_interfaces() -> list[str]:
     """Physical/wireless interfaces to sniff (override with NETOPS_SNIFF_INTERFACES=eth0,eth1)."""
     env = os.environ.get("NETOPS_SNIFF_INTERFACES", "").strip()
@@ -452,12 +848,12 @@ def _enable_promiscuous(sock: socket.socket, iface: str) -> None:
 
 def _sni_sniffer_loop():
     """
-    Passive raw-socket TLS SNI (port 443) and HTTP Host (port 80) inspector.
-    Captures visited hostnames for any traffic traversing local interfaces (gateway / SPAN mirror)
-    without modifying or decrypting traffic.
+    Passive raw-socket DNS, TLS SNI (TCP 443/8443), QUIC/HTTP3 SNI (UDP 443), and HTTP Host inspector.
+    Supports IPv4, IPv6, and 802.1Q VLAN-tagged SPAN/mirror or transparently forwarded LAN traffic.
     """
     global _sni_running
     sockets: list[socket.socket] = []
+    bound_ifaces: list[str] = []
     for iface in _capture_interfaces():
         try:
             # ETH_P_ALL so 802.1Q-tagged frames from a SPAN/mirror port are received too
@@ -466,14 +862,19 @@ def _sni_sniffer_loop():
             _enable_promiscuous(sock, iface)
             sock.setblocking(False)
             sockets.append(sock)
+            bound_ifaces.append(iface)
         except Exception as exc:
+            _sniffer_stats["last_error"] = f"Raw capture on {iface}: {exc}"
             logger.debug(f"[WEB_SNIFFER] Cannot capture on {iface}: {exc}")
 
+    _sniffer_stats["capture_interfaces"] = bound_ifaces
     if not sockets:
         _sni_running = False
         return
 
-    logger.info(f"[WEB_SNIFFER] Passive TLS SNI / HTTP Host capture active on {len(sockets)} interface(s).")
+    logger.info(
+        f"[WEB_SNIFFER] Passive DNS / TLS SNI / QUIC SNI / HTTP Host capture active on {bound_ifaces}."
+    )
 
     try:
         while _sni_running:
@@ -485,76 +886,41 @@ def _sni_sniffer_loop():
 
             for s in readable:
                 try:
-                    frame = s.recv(2048)
+                    frame = s.recv(4096)
                 except (BlockingIOError, InterruptedError):
                     continue
                 except Exception:
                     continue
 
-                if len(frame) < 54:
+                parsed = parse_ethernet_frame_web_activity(frame)
+                if not parsed:
                     continue
-                # Ethernet header, skipping 802.1Q / 802.1ad VLAN tags (SPAN / trunk traffic)
-                ip_start = 14
-                ethertype = struct.unpack("!H", frame[12:14])[0]
-                while ethertype in (0x8100, 0x88A8) and len(frame) >= ip_start + 4:
-                    ethertype = struct.unpack("!H", frame[ip_start + 2:ip_start + 4])[0]
-                    ip_start += 4
-                if ethertype != 0x0800 or len(frame) < ip_start + 20:
-                    continue
-                ver_ihl = frame[ip_start]
-                if (ver_ihl >> 4) != 4:
-                    continue
-                ihl = (ver_ihl & 0x0F) * 4
-                proto = frame[ip_start + 9]
-                l4_start = ip_start + ihl
-                if len(frame) < l4_start + 8:
-                    continue
-                dst_port = struct.unpack("!H", frame[l4_start + 2:l4_start + 4])[0]
-
-                host = None
-                proto_label = "HTTPS_SNI"
-                if proto == 17 and dst_port == 53:
-                    # DNS query on the wire (any client -> any resolver)
-                    host = extract_dns_query_name(frame[l4_start + 8:])
-                    proto_label = "DNS"
-                elif proto == 6 and dst_port in (80, 443):
-                    data_offset = ((frame[l4_start + 12] >> 4) & 0x0F) * 4
-                    payload_start = l4_start + data_offset
-                    if payload_start >= len(frame):
-                        continue
-                    payload = frame[payload_start:]
-                    if dst_port == 443:
-                        host = extract_tls_sni(payload)
-                    else:
-                        host = extract_http_host(payload)
-                        proto_label = "HTTP"
-                else:
-                    continue
-
-                if not host or is_noise_domain(host):
-                    continue
-
-                src_ip = socket.inet_ntoa(frame[ip_start + 12:ip_start + 16])
-                if not src_ip or src_ip.startswith(("127.", "0.")):
-                    continue
+                raw_src_ip, host, proto_label, src_mac = parsed
+                src_ip, corr_mac = _normalize_client_ip_and_mac(raw_src_ip, src_mac)
 
                 now_ts = time.time()
                 query_key = (src_ip, host)
                 if now_ts - _recent_dns_dedup.get(query_key, 0.0) < 15.0:
                     continue
                 _recent_dns_dedup[query_key] = now_ts
+                if len(_recent_dns_dedup) > 2000:
+                    cutoff = now_ts - 60.0
+                    for k in [k for k, v in _recent_dns_dedup.items() if v <= cutoff]:
+                        _recent_dns_dedup.pop(k, None)
 
                 if proto_label == "DNS":
                     _sniffer_stats["dns_packets_captured"] += 1
                 elif proto_label == "HTTPS_SNI":
                     _sniffer_stats["sni_packets_captured"] += 1
+                elif proto_label == "QUIC_SNI":
+                    _sniffer_stats["quic_packets_captured"] += 1
                 else:
                     _sniffer_stats["http_packets_captured"] += 1
                 _sniffer_stats["last_capture_at"] = datetime.now(timezone.utc).isoformat()
 
                 try:
                     with SessionLocal() as db:
-                        record_web_activity(db, src_ip, host, protocol=proto_label)
+                        record_web_activity(db, src_ip, host, protocol=proto_label, mac_hint=corr_mac)
                 except Exception as exc:
                     logger.debug(f"[WEB_SNIFFER] SNI record note: {exc}")
     finally:

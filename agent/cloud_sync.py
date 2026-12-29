@@ -11,12 +11,15 @@ always see the real-time online status and inventory of physical network devices
 """
 
 import argparse
+import atexit
 import json
 import logging
 import os
 import platform
+import select as py_select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -55,6 +58,17 @@ from backend.app.services.l2_quarantine import (
     is_valid_quarantine_ip,
 )
 from backend.app.services.site_blocker import apply_blocked_domains
+from backend.app.services.lan_web_observer import (
+    get_lan_observer_status,
+    start_lan_observer,
+    stop_lan_observer,
+)
+from backend.app.services.web_traffic_sniffer import (
+    _capture_interfaces,
+    _enable_promiscuous,
+    _normalize_client_ip_and_mac,
+    parse_ethernet_frame_web_activity,
+)
 try:
     from . import host_firewall
 except ImportError:
@@ -762,6 +776,11 @@ def sync_to_cloud(
                     name="NetopsCloudSiteBlocker",
                 ).start()
 
+            # 2c. Sync Transparent L2 LAN Web Observer preference from cloud console
+            web_mon = body.get("web_monitoring")
+            if isinstance(web_mon, dict):
+                _apply_cloud_web_monitoring_mode(web_mon)
+
             # 3. Synchronize external hardware firewall (Sophos) & local router asynchronously
             def _sync_hardware_async(q_list, a_list):
                 global _synced_router_quarantined_ips, _synced_router_allowed_ips
@@ -880,6 +899,187 @@ def sync_to_cloud(
 _last_synced_web_log_id = 0
 _last_synced_web_ts = None
 _web_sync_lock = threading.Lock()
+_force_lan_observer = False
+_lan_observer_desired = False
+_lan_sniffer_started = False
+_lan_sniffer_stop = threading.Event()
+_live_web_buffer_lock = threading.Lock()
+# (client_ip, protocol) -> {"mac": str|None, "domains": set[str]}
+_live_web_buffer: dict[tuple[str, str], dict] = {}
+_live_web_dedup: dict[tuple[str, str], float] = {}
+
+
+def _apply_cloud_web_monitoring_mode(web_mon: dict) -> None:
+    """Start or stop local Transparent L2 LAN Observer to match the cloud WebFilterPolicy."""
+    global _lan_observer_desired
+    want_observer = bool(_force_lan_observer or web_mon.get("lan_observer_enabled", False))
+    if want_observer == _lan_observer_desired:
+        return
+    _lan_observer_desired = want_observer
+    try:
+        if want_observer:
+            st = start_lan_observer()
+            if st.get("active"):
+                logger.info(
+                    f"[🌐 LAN-OBSERVER] Activated Transparent L2 LAN Observer on {st.get('interfaces')} "
+                    "(safe IP forwarding enabled)."
+                )
+            else:
+                logger.warning(f"[🌐 LAN-OBSERVER] Could not activate: {st.get('last_error')}")
+        else:
+            stop_lan_observer()
+            logger.info("[🌐 LAN-OBSERVER] Disabled per cloud policy; client ARP tables restored.")
+    except Exception as exc:
+        logger.warning(f"[🌐 LAN-OBSERVER] Mode switch error: {exc}")
+
+
+def _cloud_sync_lan_sniffer_loop() -> None:
+    """
+    Lightweight raw-socket passive sniffer inside cloud_sync.py so LAN peer DNS,
+    TLS SNI, QUIC/HTTP3 SNI, and HTTP Host queries reach the cloud dashboard even
+    when no local NETOPS backend server or PostgreSQL instance is running.
+    """
+    sockets: list[socket.socket] = []
+    for iface in _capture_interfaces():
+        try:
+            sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
+            sock.bind((iface, 0))
+            _enable_promiscuous(sock, iface)
+            sock.setblocking(False)
+            sockets.append(sock)
+        except Exception as exc:
+            logger.debug(f"[WebSniffer] Cannot bind raw socket on {iface}: {exc}")
+
+    if not sockets:
+        return
+
+    logger.info(f"[🌐 WebSniffer] Live LAN DNS/TLS-SNI/QUIC/HTTP capture active on {len(sockets)} interface(s).")
+    try:
+        while not _lan_sniffer_stop.is_set():
+            try:
+                readable, _, _ = py_select.select(sockets, [], [], 1.0)
+            except Exception:
+                time.sleep(0.5)
+                continue
+            for s in readable:
+                try:
+                    frame = s.recv(4096)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except Exception:
+                    continue
+                parsed = parse_ethernet_frame_web_activity(frame)
+                if not parsed:
+                    continue
+                raw_ip, domain, proto_label, raw_mac = parsed
+                client_ip, corr_mac = _normalize_client_ip_and_mac(raw_ip, raw_mac)
+                if not client_ip or client_ip.startswith(("127.", "0.")):
+                    continue
+                now_ts = time.time()
+                dkey = (client_ip, domain)
+                if now_ts - _live_web_dedup.get(dkey, 0.0) < 15.0:
+                    continue
+                _live_web_dedup[dkey] = now_ts
+                if len(_live_web_dedup) > 3000:
+                    cutoff = now_ts - 60.0
+                    for k in [k for k, v in _live_web_dedup.items() if v <= cutoff]:
+                        _live_web_dedup.pop(k, None)
+
+                with _live_web_buffer_lock:
+                    bucket = _live_web_buffer.setdefault(
+                        (client_ip, proto_label),
+                        {"mac": corr_mac, "domains": set()},
+                    )
+                    if corr_mac and not bucket["mac"]:
+                        bucket["mac"] = corr_mac
+                    if len(bucket["domains"]) < 200:
+                        bucket["domains"].add(domain)
+    finally:
+        for s in sockets:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _start_cloud_sync_lan_sniffer() -> None:
+    global _lan_sniffer_started
+    if _lan_sniffer_started or platform.system().lower() != "linux":
+        return
+    _lan_sniffer_started = True
+    _lan_sniffer_stop.clear()
+    threading.Thread(
+        target=_cloud_sync_lan_sniffer_loop,
+        daemon=True,
+        name="CloudSyncLanWebSniffer",
+    ).start()
+
+
+def _flush_live_web_buffer_to_cloud(server_url: str, token: str | None = None) -> int:
+    """Post all buffered live-sniffed per-device LAN web events to /web-activity/agent-sync."""
+    with _live_web_buffer_lock:
+        if not _live_web_buffer:
+            return 0
+        snapshot = {
+            k: {"mac": v["mac"], "domains": sorted(v["domains"])}
+            for k, v in _live_web_buffer.items()
+            if v["domains"]
+        }
+        _live_web_buffer.clear()
+
+    if not snapshot:
+        return 0
+
+    # Enrich hostnames from cached discovered devices
+    ip_host_map: dict[str, tuple[str | None, str | None]] = {}
+    with _devices_lock:
+        for d in _cached_devices:
+            dip = d.get("ip_address")
+            if dip:
+                ip_host_map[dip] = (d.get("hostname"), d.get("mac_address"))
+
+    entries = []
+    for (client_ip, proto_label), info in snapshot.items():
+        cached_host, cached_mac = ip_host_map.get(client_ip, (None, None))
+        entries.append(
+            {
+                "ip_address": client_ip,
+                "hostname": cached_host,
+                "mac_address": info["mac"] or cached_mac,
+                "protocol": proto_label,
+                "domains": info["domains"],
+                "blocked_domains": [],
+            }
+        )
+
+    headers = {"Content-Type": "application/json", "User-Agent": "NETOPS-CloudSync/2.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    endpoint = f"{server_url.rstrip('/')}/web-activity/agent-sync"
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps({"entries": entries}).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=12):
+            total_doms = sum(len(e["domains"]) for e in entries)
+            logger.info(
+                f"[WebSync] Streamed {total_doms} live-captured domain(s) across {len(entries)} LAN device stream(s)."
+            )
+            return total_doms
+    except Exception as exc:
+        # Put back into buffer so transient cloud glitches don't lose observed sites
+        with _live_web_buffer_lock:
+            for (client_ip, proto_label), info in snapshot.items():
+                bucket = _live_web_buffer.setdefault(
+                    (client_ip, proto_label),
+                    {"mac": info["mac"], "domains": set()},
+                )
+                bucket["domains"].update(info["domains"])
+        logger.warning(f"[WebSync] Live LAN stream upload failed: {exc}")
+        return 0
 
 
 def _get_local_postgres_dsn() -> str:
@@ -904,24 +1104,14 @@ def _connect_local_pg(dsn: str):
         return psycopg2.connect(dsn, connect_timeout=4)
 
 
-def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
-    """Periodically push new local DNS / TLS SNI browsing queries to the cloud management console."""
-    global _last_synced_web_log_id, _last_synced_web_ts
-    if not _web_sync_lock.acquire(blocking=False):
-        return
-    try:
-        from datetime import datetime, timezone, timedelta
-        from backend.app.services.web_categorizer import is_noise_domain
-
-        dsn = _get_local_postgres_dsn()
-        if not dsn:
-            logger.debug("[WebSync] Skipping local Postgres web-log sync: LOCAL_DATABASE_URL / DATABASE_URL not configured.")
-            return
+def _fetch_local_web_activity_rows(cutoff, last_ts, last_id):
+    """Fetch new local web_activity_logs from PostgreSQL OR fallback local SQLite DB."""
+    dsn = _get_local_postgres_dsn()
+    if dsn:
         conn = _connect_local_pg(dsn)
         try:
             with conn.cursor() as cur:
-                if _last_synced_web_ts is None:
-                    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)
+                if last_ts is None:
                     cur.execute(
                         """
                         SELECT id, ip_address, domain, protocol, hostname, mac_address, action, timestamp
@@ -941,12 +1131,65 @@ def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
                         ORDER BY timestamp ASC, id ASC
                         LIMIT 500;
                         """,
-                        (_last_synced_web_ts, _last_synced_web_log_id),
+                        (last_ts, last_id),
                     )
-                rows = cur.fetchall()
+                return cur.fetchall()
         finally:
             conn.close()
 
+    # Fallback: read from local SQLite database (backend/netops.db) if present
+    sqlite_path = os.path.join(PROJECT_ROOT, "backend", "netops.db")
+    if not os.path.exists(sqlite_path):
+        return []
+    import sqlite3
+    conn = sqlite3.connect(sqlite_path, timeout=4.0)
+    try:
+        cur = conn.cursor()
+        if last_ts is None:
+            cur.execute(
+                """
+                SELECT id, ip_address, domain, protocol, hostname, mac_address, action, timestamp
+                FROM web_activity_logs
+                WHERE timestamp >= ?
+                ORDER BY timestamp ASC, id ASC
+                LIMIT 500;
+                """,
+                (cutoff.isoformat(sep=" "),),
+            )
+        else:
+            last_ts_str = last_ts.isoformat(sep=" ") if hasattr(last_ts, "isoformat") else str(last_ts)
+            cur.execute(
+                """
+                SELECT id, ip_address, domain, protocol, hostname, mac_address, action, timestamp
+                FROM web_activity_logs
+                WHERE timestamp > ? OR id > ?
+                ORDER BY timestamp ASC, id ASC
+                LIMIT 500;
+                """,
+                (last_ts_str, last_id),
+            )
+        return cur.fetchall()
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
+    """Periodically push live-sniffed LAN browsing + local DB web logs to the cloud management console."""
+    global _last_synced_web_log_id, _last_synced_web_ts
+    if not _web_sync_lock.acquire(blocking=False):
+        return
+    try:
+        # 1. Always flush in-process live LAN sniffer buffer first (works with zero local DB!)
+        _flush_live_web_buffer_to_cloud(server_url, token)
+
+        # 2. Also sync rows recorded by local backend / DNS server (Postgres or SQLite)
+        from datetime import datetime, timezone, timedelta
+        from backend.app.services.web_categorizer import is_noise_domain
+
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=30)
+        rows = _fetch_local_web_activity_rows(cutoff, _last_synced_web_ts, _last_synced_web_log_id)
         if not rows:
             return
 
@@ -990,37 +1233,33 @@ def _sync_web_activity_to_cloud(server_url: str, token: str | None = None):
             headers["Authorization"] = f"Bearer {token}"
 
         endpoint = f"{server_url.rstrip('/')}/web-activity/agent-sync"
-        success_count = 0
-        for bucket in grouped.values():
-            payload = {
-                "ip_address": bucket["ip_address"],
-                "hostname": bucket["hostname"],
-                "mac_address": bucket["mac_address"],
-                "protocol": bucket["protocol"],
-                "domains": sorted(bucket["domains"]),
-                "blocked_domains": sorted(bucket["blocked_domains"]),
+        entries = [
+            {
+                "ip_address": b["ip_address"],
+                "hostname": b["hostname"],
+                "mac_address": b["mac_address"],
+                "protocol": b["protocol"],
+                "domains": sorted(b["domains"]),
+                "blocked_domains": sorted(b["blocked_domains"]),
             }
-            req = urllib.request.Request(
-                endpoint,
-                data=json.dumps(payload).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=10):
-                    success_count += 1
-            except Exception as post_err:
-                logger.warning(f"[WebSync] Failed posting activity for {bucket['ip_address']}: {post_err}")
-
-        # Advance the cursor only when every device stream was delivered, so a failed
-        # device is retried on the next cycle instead of being silently dropped.
-        if success_count == len(grouped):
-            _last_synced_web_log_id = max(_last_synced_web_log_id, max_id)
-            if max_ts is not None:
-                _last_synced_web_ts = max_ts
-            logger.info(
-                f"[WebSync] Synced {len(rows)} local web log(s) across {success_count}/{len(grouped)} device stream(s) to cloud."
-            )
+            for b in grouped.values()
+        ]
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps({"entries": entries}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=12):
+                _last_synced_web_log_id = max(_last_synced_web_log_id, max_id)
+                if max_ts is not None:
+                    _last_synced_web_ts = max_ts
+                logger.info(
+                    f"[WebSync] Synced {len(rows)} local DB web log(s) across {len(entries)} device stream(s) to cloud."
+                )
+        except Exception as post_err:
+            logger.warning(f"[WebSync] Failed posting local web logs batch: {post_err}")
     except Exception as exc:
         logger.warning(f"[WebSync] Error syncing web activity: {exc}")
     finally:
@@ -1045,14 +1284,19 @@ def run_sync_loop(server_url: str, interval: float = 2.0, token: str | None = No
     )
     sweeper_thread.start()
 
-    # 3. Start background web activity cloud sync worker (every 15s)
+    # 3. Start live passive LAN web sniffer + background web activity cloud sync worker (every 10s)
+    _start_cloud_sync_lan_sniffer()
+    if _force_lan_observer:
+        _apply_cloud_web_monitoring_mode({"lan_observer_enabled": True})
+    atexit.register(stop_lan_observer)
+
     def _web_activity_worker():
         while True:
             try:
                 _sync_web_activity_to_cloud(server_url, token)
             except Exception:
                 pass
-            time.sleep(15)
+            time.sleep(10)
 
     threading.Thread(
         target=_web_activity_worker,
@@ -1172,7 +1416,14 @@ def main():
         action="store_true",
         help="Run once and exit immediately",
     )
+    parser.add_argument(
+        "--lan-observer",
+        action="store_true",
+        help="Force-enable safe Transparent L2 LAN Web Observer for all non-quarantined devices on this LAN",
+    )
     args = parser.parse_args()
+    global _force_lan_observer
+    _force_lan_observer = bool(args.lan_observer)
     _validate_agent_target(args.server)
 
     if args.once:

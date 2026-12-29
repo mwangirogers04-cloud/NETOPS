@@ -41,6 +41,11 @@ from ..services.web_traffic_sniffer import (
     start_web_traffic_sniffer,
     stop_web_traffic_sniffer,
 )
+from ..services.lan_web_observer import (
+    get_lan_observer_status,
+    start_lan_observer,
+    stop_lan_observer,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/web-activity", tags=["Web Activity & Policy"])
@@ -73,6 +78,7 @@ class WebFilterPolicyResponse(BaseModel):
     custom_blocked_domains: str | None
     custom_allowed_domains: str | None
     sniffer_enabled: bool
+    lan_observer_enabled: bool = False
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
@@ -87,6 +93,11 @@ class UpdateWebFilterPolicyRequest(BaseModel):
     custom_blocked_domains: str | None = None
     custom_allowed_domains: str | None = None
     sniffer_enabled: bool | None = None
+    lan_observer_enabled: bool | None = None
+
+
+class LanObserverToggleRequest(BaseModel):
+    enabled: bool
 
 
 class ManualLogRequest(BaseModel):
@@ -203,6 +214,12 @@ def update_web_policy(
             start_web_traffic_sniffer()
         else:
             stop_web_traffic_sniffer()
+    if payload.lan_observer_enabled is not None:
+        policy.lan_observer_enabled = payload.lan_observer_enabled
+        if payload.lan_observer_enabled:
+            start_lan_observer()
+        else:
+            stop_lan_observer()
 
     policy.updated_at = datetime.now(timezone.utc)
     db.commit()
@@ -210,6 +227,55 @@ def update_web_policy(
     invalidate_dns_policy_cache()
     _dispatch_local_site_block_sync(parse_domain_list(policy.custom_blocked_domains))
     return policy
+
+
+@router.post("/lan-observer")
+def toggle_lan_observer(
+    payload: LanObserverToggleRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    One-click toggle for Transparent L2 LAN Web Observer.
+    Persists the preference in WebFilterPolicy (so remote cloud_sync / netops_probe agents
+    sync it automatically) and immediately starts or stops the local observer on on-prem hosts.
+    """
+    policy = get_or_create_web_policy(db)
+    policy.lan_observer_enabled = bool(payload.enabled)
+    if payload.enabled:
+        policy.sniffer_enabled = True
+    policy.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(policy)
+
+    if payload.enabled:
+        observer_status = start_lan_observer()
+        if observer_status.get("cloud_mode"):
+            msg = (
+                "Transparent LAN Observer enabled — connected NETOPS LAN agents will activate "
+                "transparent browsing capture for all devices on your network within seconds."
+            )
+        elif observer_status.get("active"):
+            msg = (
+                "Transparent LAN Observer is now ACTIVE — NETOPS is safely forwarding and inspecting "
+                "DNS, TLS SNI, QUIC/HTTP3, and HTTP browsing for all connected LAN devices."
+            )
+        else:
+            msg = observer_status.get("last_error") or (
+                "Transparent LAN Observer preference saved, but local activation needs root/CAP_NET_ADMIN."
+            )
+    else:
+        observer_status = stop_lan_observer()
+        msg = (
+            "Transparent LAN Observer stopped — client & gateway ARP tables restored. "
+            "Passive DNS/SNI monitoring remains available."
+        )
+
+    return {
+        "enabled": bool(policy.lan_observer_enabled),
+        "lan_observer": {**observer_status, "enabled": bool(policy.lan_observer_enabled)},
+        "message": msg,
+    }
 
 
 def get_effective_blocked_domains(db: Session) -> list[str]:
@@ -315,19 +381,68 @@ def get_web_monitoring_status(
     current_user: User | None = Depends(get_optional_current_user),
 ):
     """
-    Live status of NETOPS's built-in port 53 DNS resolver, passive DNS/TLS-SNI inspectors,
-    and zero-agent Router DHCP DNS setup details for network-wide visibility.
+    Live status of NETOPS's built-in port 53 DNS resolver, passive DNS/TLS-SNI/QUIC inspectors,
+    Transparent L2 LAN Observer, and zero-agent Router DHCP DNS setup details.
     """
     dns_status = get_dns_server_status()
     sniffer_status = get_sniffer_status()
+    observer_status = get_lan_observer_status()
     policy = get_or_create_web_policy(db)
     rec_ip = dns_status.get("recommended_dns_ip") or "192.168.0.111"
+    observer_enabled = bool(getattr(policy, "lan_observer_enabled", False))
+
+    online_agents_count = 0
+    try:
+        from ..services.agent_registry import get_online_agents
+        owner_id = current_user.id if current_user else None
+        include_all = bool(not current_user or getattr(current_user, "role", None) in ("admin", "super_admin"))
+        online_agents_count = len(get_online_agents(owner_id=owner_id, include_all_owners=include_all))
+    except Exception:
+        pass
+
+    # Build actionable visibility diagnosis so admins immediately see why peer PCs show 0 sites
+    dns_clients = int(dns_status.get("unique_clients_seen") or 0)
+    if observer_enabled and (observer_status.get("active") or (dns_status.get("cloud_mode") and online_agents_count > 0)):
+        vis_diag = {
+            "status": "ok",
+            "mode": "transparent_l2",
+            "reason": (
+                "Transparent L2 LAN Observer is active — capturing DNS, TLS SNI, QUIC/HTTP3, "
+                "and HTTP browsing across connected LAN devices."
+            ),
+            "can_enable_observer": False,
+        }
+    elif dns_clients > 0:
+        vis_diag = {
+            "status": "ok",
+            "mode": "router_dns",
+            "reason": f"Router DHCP DNS is active ({dns_clients} LAN client(s) querying NETOPS DNS).",
+            "can_enable_observer": not observer_enabled,
+        }
+    else:
+        vis_diag = {
+            "status": "needs_setup",
+            "mode": "passive_only",
+            "reason": (
+                "Switched LAN / Wi-Fi traffic from other computers goes directly to your router and "
+                "does not pass through this NETOPS host yet. Enable Transparent LAN Observer (no router changes) "
+                f"or set your router's DHCP Primary DNS to {rec_ip} so other devices' browsing appears here."
+            ),
+            "can_enable_observer": not observer_enabled,
+        }
 
     return {
         "dns_server": dns_status,
         "sniffer": sniffer_status,
+        "lan_observer": {
+            **observer_status,
+            "enabled": observer_enabled,
+            "online_agents_count": online_agents_count,
+        },
+        "visibility_diagnosis": vis_diag,
         "policy_summary": {
             "sniffer_enabled": bool(policy.sniffer_enabled),
+            "lan_observer_enabled": observer_enabled,
             "enforce_schedule": bool(policy.enforce_schedule),
             "custom_blocked_count": len(parse_domain_list(policy.custom_blocked_domains)),
             "custom_allowed_count": len(parse_domain_list(policy.custom_allowed_domains)),
@@ -337,10 +452,9 @@ def get_web_monitoring_status(
             "display_dns_ip": rec_ip,
             "secondary_dns_ip": "1.1.1.1",
             "steps": [
-                f"Log into your company router admin panel (usually http://192.168.0.1 or http://192.168.1.1).",
-                f"Open DHCP Server / LAN Settings and set Primary DNS Server to {rec_ip} (leave Secondary DNS blank or set to {rec_ip} so devices don't bypass monitoring).",
-                "Save settings and reconnect Wi-Fi/LAN clients (or wait for DHCP lease renewal). Every phone, laptop, and desktop on the network will now appear here automatically without installing software on user devices.",
-                "Optional: If your managed switch supports Port Mirroring (SPAN), mirror the router uplink port to this NETOPS server so passive TLS SNI & HTTP Host capture sees traffic even if a client sets static DNS.",
+                "Fastest (No Router Login Needed): Click 'Enable Transparent LAN Observer' in the status bar above. NETOPS safely forwards LAN peer traffic with IP forwarding enabled and passively reads DNS, HTTPS TLS SNI, QUIC/HTTP3 SNI, and HTTP Host headers.",
+                f"Router-Level Alternative: Log into your company router admin panel (usually http://192.168.0.1 or http://192.168.1.1) and set DHCP Primary DNS Server to {rec_ip} (leave Secondary DNS blank or set to {rec_ip}).",
+                "Managed Switch Option: Configure Port Mirroring (SPAN) on your switch uplink port to mirror traffic to this NETOPS server so passive DNS, TLS SNI, and QUIC SNI capture sees every client automatically.",
             ],
         },
     }
@@ -782,13 +896,23 @@ def log_activity_entry(
     return entry
 
 
-class AgentWebSyncPayload(BaseModel):
+class AgentWebBatchEntry(BaseModel):
     ip_address: str
     hostname: str | None = None
     mac_address: str | None = None
     domains: list[str] = []
     blocked_domains: list[str] = []
+    protocol: str = "DNS"
+
+
+class AgentWebSyncPayload(BaseModel):
+    ip_address: str | None = None
+    hostname: str | None = None
+    mac_address: str | None = None
+    domains: list[str] = []
+    blocked_domains: list[str] = []
     protocol: str = "AGENT_CACHE"
+    entries: list[AgentWebBatchEntry] = []
 
 
 @router.post("/agent-sync")
@@ -797,47 +921,74 @@ def sync_agent_web_activity(
     db: Session = Depends(get_db),
 ):
     """
-    Endpoint for endpoint agents or the local NETOPS Cloud Sync daemon to report
-    observed DNS / TLS SNI browsing queries and blocked attempts.
+    Endpoint for endpoint agents or the local NETOPS Cloud Sync / Probe daemons to report
+    observed DNS / TLS SNI / QUIC SNI browsing queries and blocked attempts for one or many LAN devices.
     """
-    client_ip = (payload.ip_address or "").strip()
-    if not client_ip:
-        raise HTTPException(status_code=400, detail="Client IP is required.")
-
-    recorded_count = 0
-    for domain in payload.domains:
-        d = (domain or "").strip()
-        if d and "." in d:
-            entry = record_web_activity(
-                db=db,
-                ip_address=client_ip,
-                domain=d,
+    batches: list[AgentWebBatchEntry] = list(payload.entries or [])
+    if (payload.ip_address or "").strip() and (payload.domains or payload.blocked_domains):
+        batches.append(
+            AgentWebBatchEntry(
+                ip_address=payload.ip_address.strip(),
+                hostname=payload.hostname,
+                mac_address=payload.mac_address,
+                domains=payload.domains,
+                blocked_domains=payload.blocked_domains,
                 protocol=payload.protocol or "AGENT_CACHE",
-                hostname_hint=payload.hostname,
-                mac_hint=payload.mac_address,
             )
-            if entry:
-                recorded_count += 1
+        )
 
-    for domain in payload.blocked_domains:
-        d = (domain or "").strip()
-        if d and "." in d:
-            entry = record_web_activity(
-                db=db,
-                ip_address=client_ip,
-                domain=d,
-                protocol=payload.protocol or "DNS",
-                action_override="blocked",
-                hostname_hint=payload.hostname,
-                mac_hint=payload.mac_address,
-            )
-            if entry:
-                recorded_count += 1
+    if not batches:
+        client_ip = (payload.ip_address or "").strip()
+        if not client_ip:
+            raise HTTPException(status_code=400, detail="Client IP or entries batch is required.")
+        return {
+            "status": "success",
+            "ip_address": client_ip,
+            "domains_received": 0,
+            "recorded_new_entries": 0,
+        }
+
+    total_received = 0
+    recorded_count = 0
+    for item in batches[:200]:
+        client_ip = (item.ip_address or "").strip()
+        if not client_ip:
+            continue
+        total_received += len(item.domains) + len(item.blocked_domains)
+        for domain in item.domains[:200]:
+            d = (domain or "").strip()
+            if d and "." in d:
+                entry = record_web_activity(
+                    db=db,
+                    ip_address=client_ip,
+                    domain=d,
+                    protocol=item.protocol or "AGENT_CACHE",
+                    hostname_hint=item.hostname,
+                    mac_hint=item.mac_address,
+                )
+                if entry:
+                    recorded_count += 1
+
+        for domain in item.blocked_domains[:200]:
+            d = (domain or "").strip()
+            if d and "." in d:
+                entry = record_web_activity(
+                    db=db,
+                    ip_address=client_ip,
+                    domain=d,
+                    protocol=item.protocol or "DNS",
+                    action_override="blocked",
+                    hostname_hint=item.hostname,
+                    mac_hint=item.mac_address,
+                )
+                if entry:
+                    recorded_count += 1
 
     return {
         "status": "success",
-        "ip_address": client_ip,
-        "domains_received": len(payload.domains) + len(payload.blocked_domains),
+        "ip_address": (payload.ip_address or batches[0].ip_address).strip(),
+        "devices_received": len(batches),
+        "domains_received": total_received,
         "recorded_new_entries": recorded_count,
     }
 
